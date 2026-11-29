@@ -1,11 +1,27 @@
+// Test builds compile out the Tauri builder (`create_builder` and `run` are
+// `cfg(not(test))`), so every command and the state it uses looks unused there.
+// Dead code is still checked by the normal build, which Clippy also runs.
+#![cfg_attr(
+    test,
+    allow(
+        dead_code,
+        reason = "the cfg(not(test)) Tauri builder is the only caller of most commands"
+    )
+)]
+
 mod app_data_migration;
+mod clipboard;
 mod comfy_support_replay;
 mod db;
+mod drop_import;
 mod fs_commands;
+mod invoke_source;
+mod library_grants;
 mod media;
 mod metadata;
 mod scanner;
 mod security;
+mod sql_guard;
 mod startup;
 mod startup_log;
 #[cfg(windows)]
@@ -38,6 +54,13 @@ use tauri::Manager;
 #[cfg(not(test))]
 use watcher::WatcherState;
 
+// One smoke session's log must survive rotation, so the active file and the
+// rotated files together hold about 10 MB: 2 MB each, active file plus 4 rotated.
+#[cfg(not(test))]
+const LOG_MAX_FILE_BYTES: u128 = 2 * 1024 * 1024;
+#[cfg(not(test))]
+const LOG_ROTATED_FILES_KEPT: usize = 4;
+
 /// Create the Specta builder with all commands registered.
 /// This is shared between the app runtime and the export test.
 #[cfg(not(test))]
@@ -56,6 +79,8 @@ pub fn create_builder() -> tauri_specta::Builder<tauri::Wry> {
             db::commands::image_commands::move_image_path_identities,
             db::commands::image_commands::mark_image_path_identities_missing,
             db::commands::maintenance::get_main_database_url,
+            db::commands::maintenance::get_pending_migration_count,
+            db::readonly_select::select_readonly,
             db::commands::maintenance::get_db_diagnostics,
             db::commands::maintenance::show_app_log_folder,
             db::commands::maintenance::resolve_exact_duplicate_groups,
@@ -85,6 +110,7 @@ pub fn create_builder() -> tauri_specta::Builder<tauri::Wry> {
             db::facets::rebuild_facet_cache_incremental,
             db::facets::rebuild_facet_cache_incremental_batch,
             db::facets::refresh_facet_cache_for_resources,
+            db::facets::stop_facet_build,
             db::facets::get_valid_facet_names,
             db::commands::image_commands::mark_images_corrupt,
             db::commands::image_commands::set_image_source_kind,
@@ -92,6 +118,7 @@ pub fn create_builder() -> tauri_specta::Builder<tauri::Wry> {
             // db reparse commands
             db::reparse::start_reparse_job,
             db::reparse::cancel_reparse_job,
+            db::reparse::set_metadata_refresh_paused,
             db::commands::reparse_commands::get_images_needing_reparse,
             db::commands::reparse_commands::get_reparse_count,
             db::commands::reparse_commands::reparse_metadata_batch,
@@ -103,6 +130,8 @@ pub fn create_builder() -> tauri_specta::Builder<tauri::Wry> {
             db::backup::check_and_run_autobackup,
             // startup readiness commands
             startup::record_startup_diagnostic,
+            startup::log_frontend_error,
+            startup::log_frontend_warning,
             startup::record_startup_heartbeat,
             startup::record_startup_lifecycle,
             startup::get_startup_launch,
@@ -111,22 +140,21 @@ pub fn create_builder() -> tauri_specta::Builder<tauri::Wry> {
             scanner::scan_image,
             scanner::scan_images_bulk,
             scanner::scan_image_workflow,
-            scanner::read_image_metadata,
             scanner::get_file_sizes_bulk,
             scanner::probe_file_metadata_bulk,
             scanner::verify_image_paths,
             scanner::audit_invokeai_folder,
             scanner::list_invokeai_images,
-            scanner::scan_directory_recursive,
             scanner::open_file,
             scanner::show_in_folder,
+            clipboard::copy_image_to_clipboard,
             scanner::scan_directory_with_stats,
             scanner::scan_directory_since,
             scanner::a1111::discover_a1111_folders,
-            thumb::optimizer::start_thumbnail_optimization_job,
+            thumb::optimizer::start_thumbnail_optimization_job::<tauri::Wry>,
             thumb::optimizer::begin_thumbnail_repair_operation,
             thumb::optimizer::finish_thumbnail_repair_operation,
-            thumb::optimizer::repair_thumbnail_batch,
+            thumb::optimizer::repair_thumbnail_batch::<tauri::Wry>,
             thumb::optimizer::cancel_thumbnail_optimization_job,
             thumb::optimizer::set_thumbnail_optimization_throttled,
             thumb::optimizer::get_thumbnail_optimization_failures,
@@ -134,10 +162,10 @@ pub fn create_builder() -> tauri_specta::Builder<tauri::Wry> {
             // watcher commands
             watcher::start_native_folder_watcher,
             // metadata commands
-            metadata::civitai::import_a1111_cache,
             metadata::civitai::resolve_hashes_online,
             metadata::comfyui::inspect_comfyui_metadata_chunks,
             metadata::comfyui::workflow_inspector::inspect_comfyui_workflow_graph,
+            metadata::comfyui::workflow_canvas::inspect_workflow_canvas,
             metadata::models::clear_model_cache,
             metadata::models::cancel_model_resolution,
             metadata::models::cancel_model_discovery,
@@ -159,12 +187,21 @@ pub fn create_builder() -> tauri_specta::Builder<tauri::Wry> {
             fs_commands::delete_removed_images_from_disk,
             fs_commands::delete_thumbnail,
             fs_commands::register_library_path,
+            fs_commands::read_library_file,
+            fs_commands::library_paths_exist,
+            library_grants::pick_library_folder,
+            library_grants::pick_library_files,
+            library_grants::request_library_folder_grant,
+            library_grants::revoke_library_grant,
+            library_grants::wait_for_library_grants,
             fs_commands::get_invoke_db_snapshot,
+            invoke_source::select_invoke_source,
         ])
         .events(tauri_specta::collect_events![
             watcher::FolderChangeEvent,
             thumb::optimizer::ThumbnailOptimizationProgress,
-            thumb::optimizer::ThumbnailOptimizationComplete
+            thumb::optimizer::ThumbnailOptimizationComplete,
+            drop_import::LibraryDropResult
         ])
 }
 
@@ -175,6 +212,16 @@ pub fn run() {
     let builder = create_builder();
     let context = tauri::generate_context!();
     let active_identifier = context.config().identifier.clone();
+    // A harness binary must run under the disposable identifier it was built for, never the production one
+    // (the config identifier decides every profile path).
+    #[cfg(feature = "perf-harness")]
+    if active_identifier != env!("AMBIT_PERF_HARNESS_ID") {
+        eprintln!(
+            "perf-harness build refuses to start: config identifier {active_identifier:?} does not match AMBIT_PERF_HARNESS_ID {:?}",
+            env!("AMBIT_PERF_HARNESS_ID")
+        );
+        std::process::exit(78);
+    }
     let startup_journal = startup_log::install(process_started, &active_identifier);
     // Move legacy production app-data before the SQL plugin resolves images.db.
     if !cfg!(debug_assertions) {
@@ -231,14 +278,22 @@ pub fn run() {
         .plugin(
             tauri_plugin_log::Builder::default()
                 .level(log_level)
+                .max_file_size(LOG_MAX_FILE_BYTES)
+                .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepSome(
+                    LOG_ROTATED_FILES_KEPT,
+                ))
                 .build(),
         )
-        .plugin(sql_builder.build())
+        .plugin(sql_guard::SqlPluginGuard::new(
+            sql_builder.build(),
+            sql_guard::library_db,
+        ))
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_http::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .manage(WatcherState::default())
         .manage(ModelResolutionState::default())
@@ -247,6 +302,7 @@ pub fn run() {
         .manage(FileHashBackfillState::default())
         .manage(VideoImportState::new())
         .manage(thumb::optimizer::ThumbnailOptimizationState::default())
+        .manage(library_grants::LibraryGrantState::default())
         .manage(StartupState::with_journal(
             process_started,
             startup_journal.clone(),
@@ -257,6 +313,12 @@ pub fn run() {
                 PageLoadEvent::Started => "page-loading",
                 PageLoadEvent::Finished => "page-loaded",
             };
+            // A new document in the main window (first load, F5, or a reload the
+            // app asks for) means the previous page's background work has no
+            // reader. HMR and in-app navigation do not start a new document.
+            if payload.event() == PageLoadEvent::Started && webview.label() == "main" {
+                db::background_work::begin_page();
+            }
             webview
                 .state::<StartupState>()
                 .journal
@@ -272,6 +334,7 @@ pub fn run() {
                 );
                 if let Some(window) = app.get_webview_window("main") {
                     observer.register(&window);
+                    drop_import::register(&window);
                 } else {
                     observer.registration_unavailable();
                 }
@@ -287,6 +350,12 @@ pub fn run() {
             });
             builder.mount_events(app);
             // Fork: updater plugin removed; upstream releases would replace the local-AI build.
+
+            // Grant the folders and files the user chose in earlier sessions.
+            let handle_for_grants = app.handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                library_grants::restore_grants_at_start(&handle_for_grants);
+            });
 
             // 1. Initialize DB settings (WAL mode, etc.)
             let handle_for_db = app.handle().clone();
@@ -352,9 +421,16 @@ pub fn run() {
                 app_handle.state::<StartupState>().journal.request_end();
             }
             if let tauri::RunEvent::ExitRequested { .. } = event {
+                // Stop background rebuilds first. They only roll back, so nothing
+                // committed is lost, and their write locks no longer hold up exit.
+                db::background_work::stop_earlier_work();
                 if let Err(e) = db::optimize_on_shutdown(app_handle) {
                     log::error!("[DB] Failed to run shutdown optimization: {}", e);
                 }
+                app_handle
+                    .state::<StartupState>()
+                    .journal
+                    .webview_observation("shutdown-optimize-completed");
             }
         });
 }
@@ -368,12 +444,33 @@ mod startup_order_tests {
             .find("tauri_plugin_single_instance::init")
             .expect("same-profile process guard should be registered");
         let sql = source
-            .find(".plugin(sql_builder.build())")
+            .find(".plugin(sql_guard::SqlPluginGuard::new(")
             .expect("SQL plugin should be registered");
 
         assert!(
             single_instance < sql,
             "same-profile process exclusion must be active before SQLite opens"
+        );
+    }
+
+    #[test]
+    fn sql_plugin_is_registered_only_through_the_guard() {
+        let source = include_str!("lib.rs");
+        // Built with concat! so this test's own text does not match.
+        let built_plugin = concat!("sql_builder", ".build()");
+        assert_eq!(
+            source.matches(built_plugin).count(),
+            1,
+            "the SQL plugin must be built exactly once"
+        );
+        let guard = concat!(".plugin(sql_guard::SqlPluginGuard", "::new(");
+        let guarded = source
+            .find(guard)
+            .map(|start| source[start + guard.len()..].trim_start())
+            .expect("SQL plugin must be wrapped in SqlPluginGuard");
+        assert!(
+            guarded.starts_with(built_plugin),
+            "SqlPluginGuard must wrap the built SQL plugin"
         );
     }
 
@@ -973,6 +1070,10 @@ mod migration_history_tests {
     fn rejects_mixed_unknown_failed_and_bad_checksum_histories_without_mutating_them() {
         let old_specs = old_invoke_specs();
         let current_specs = current_specs();
+        #[allow(
+            clippy::type_complexity,
+            reason = "the tuple mirrors the SELECT row it reads"
+        )]
         let cases: Vec<Vec<(i64, String, i64, Vec<u8>)>> = vec![
             vec![
                 (
@@ -1430,6 +1531,10 @@ fn relocate_photography_migration_history(conn: &rusqlite::Connection) -> Result
     )];
     final_upper_history.extend(final_photo_history.iter().cloned());
 
+    #[allow(
+        clippy::type_complexity,
+        reason = "the tuple mirrors the SELECT row it reads"
+    )]
     let read_rows = |versions: &[i64]| -> Result<Vec<(i64, String, i64, Vec<u8>)>, String> {
         let placeholders = versions.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
         conn.prepare(&format!(

@@ -45,7 +45,7 @@ export const useGalleryMotion = ({
     isScrolling = false,
     layoutDurationMs = DEFAULT_LAYOUT_DURATION_MS,
     gridDurationMs = DEFAULT_GRID_DURATION_MS,
-    maxLayoutItems = DEFAULT_MAX_LAYOUT_ITEMS
+    maxLayoutItems = DEFAULT_MAX_LAYOUT_ITEMS,
 }: UseGalleryMotionOptions): GalleryMotionState => {
     const [prefersReducedMotion, setPrefersReducedMotion] = useState(readPrefersReducedMotion);
     const [layoutWindowActive, setLayoutWindowActive] = useState(false);
@@ -56,9 +56,25 @@ export const useGalleryMotion = ({
     const layoutTimerRef = useRef<number | null>(null);
     const gridTimerRef = useRef<number | null>(null);
 
-    const keyChangedThisRender = mountedRef.current && transitionKey !== previousKeyRef.current;
+    const [renderedKey, setRenderedKey] = useState(transitionKey);
     const motionAllowed = !prefersReducedMotion;
     const withinLayoutCap = visibleItemCount > 0 && visibleItemCount <= maxLayoutItems;
+
+    // Open the motion windows during render, so the first commit after a key change already
+    // animates. React re-runs this render before committing; the layout effect starts the timers.
+    if (transitionKey !== renderedKey) {
+        setRenderedKey(transitionKey);
+        if (motionAllowed) {
+            setLayoutWindowActive(true);
+            setGridWindowActive(true);
+        }
+    }
+
+    // Reduced motion closes both windows; the layout effect clears their timers.
+    if (!motionAllowed && (layoutWindowActive || gridWindowActive)) {
+        setLayoutWindowActive(false);
+        setGridWindowActive(false);
+    }
 
     useEffect(() => {
         if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
@@ -93,8 +109,6 @@ export const useGalleryMotion = ({
         if (prefersReducedMotion) {
             clearWindowTimer(layoutTimerRef);
             clearWindowTimer(gridTimerRef);
-            setLayoutWindowActive(false);
-            setGridWindowActive(false);
             return;
         }
 
@@ -104,9 +118,6 @@ export const useGalleryMotion = ({
 
         clearWindowTimer(layoutTimerRef);
         clearWindowTimer(gridTimerRef);
-
-        setLayoutWindowActive(true);
-        setGridWindowActive(true);
 
         layoutTimerRef.current = window.setTimeout(() => {
             layoutTimerRef.current = null;
@@ -127,14 +138,14 @@ export const useGalleryMotion = ({
     }, []);
 
     return {
-        shouldAnimateLayout: motionAllowed && !isScrolling && withinLayoutCap && (keyChangedThisRender || layoutWindowActive),
-        shouldAnimateGrid: motionAllowed && (keyChangedThisRender || gridWindowActive),
+        shouldAnimateLayout: motionAllowed && !isScrolling && withinLayoutCap && layoutWindowActive,
+        shouldAnimateGrid: motionAllowed && gridWindowActive,
         motionAllowed,
         layoutTransition: [
             `transform ${layoutDurationMs}ms cubic-bezier(0.2, 1.12, 0.22, 1)`,
             `width ${DEFAULT_LAYOUT_SIZE_DURATION_MS}ms cubic-bezier(0.16, 1, 0.3, 1)`,
-            `height ${DEFAULT_LAYOUT_SIZE_DURATION_MS}ms cubic-bezier(0.16, 1, 0.3, 1)`
+            `height ${DEFAULT_LAYOUT_SIZE_DURATION_MS}ms cubic-bezier(0.16, 1, 0.3, 1)`,
         ].join(', '),
-        gridTransition: `opacity ${gridDurationMs}ms ease-out`
+        gridTransition: `opacity ${gridDurationMs}ms ease-out`,
     };
 };

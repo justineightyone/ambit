@@ -3,9 +3,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen } from '../../../../test/testUtils';
 import type { AppSettings, AppSettingsUpdate } from '../../../../types';
 import { SettingsModal } from '../SettingsModal';
+import type { InvokeOwnerDiscoverySession } from '../../hooks/useInvokeOwnerDiscovery';
 
 vi.mock('../../../../hooks/useAppVersion', () => ({
-    useAppVersion: () => 'test'
+    useAppVersion: () => 'test',
 }));
 
 const motionTestState = vi.hoisted(() => ({
@@ -26,17 +27,16 @@ vi.mock('framer-motion', () => {
         transition?: unknown;
     };
 
-    const MotionDiv = React.forwardRef<HTMLDivElement, MotionDivProps>(({
-        initial,
-        animate,
-        exit,
-        transition,
-        children,
-        ...props
-    }, ref) => {
-        motionTestState.divProps.push({ initial, animate, exit, transition });
-        return <div ref={ref} {...props}>{children}</div>;
-    });
+    const MotionDiv = React.forwardRef<HTMLDivElement, MotionDivProps>(
+        ({ initial, animate, exit, transition, children, ...props }, ref) => {
+            motionTestState.divProps.push({ initial, animate, exit, transition });
+            return (
+                <div ref={ref} {...props}>
+                    {children}
+                </div>
+            );
+        }
+    );
     MotionDiv.displayName = 'MotionDiv';
 
     return {
@@ -46,7 +46,7 @@ vi.mock('framer-motion', () => {
     };
 });
 vi.mock('../DevTab', () => ({
-    DevTab: () => <div>Dev panel</div>
+    DevTab: () => <div>Dev panel</div>,
 }));
 
 vi.mock('..', () => ({
@@ -55,7 +55,7 @@ vi.mock('..', () => ({
             <button
                 type="button"
                 onClick={() =>
-                    setSettings(prev => ({
+                    setSettings((prev) => ({
                         ...prev,
                         monitoredFolders: [
                             ...prev.monitoredFolders,
@@ -64,9 +64,9 @@ vi.mock('..', () => ({
                                 path: 'D:/AmbitFixtures/Linked',
                                 isActive: true,
                                 imageCount: 0,
-                                initialScanPending: true
-                            }
-                        ]
+                                initialScanPending: true,
+                            },
+                        ],
                     }))
                 }
             >
@@ -75,13 +75,11 @@ vi.mock('..', () => ({
             <button
                 type="button"
                 onClick={() =>
-                    setSettings(prev => ({
+                    setSettings((prev) => ({
                         ...prev,
-                        monitoredFolders: prev.monitoredFolders.map(folder =>
-                            folder.id === 'folder-1'
-                                ? { ...folder, initialScanPending: false, lastScanned: 123 }
-                                : folder
-                        )
+                        monitoredFolders: prev.monitoredFolders.map((folder) =>
+                            folder.id === 'folder-1' ? { ...folder, initialScanPending: false, lastScanned: 123 } : folder
+                        ),
                     }))
                 }
             >
@@ -92,7 +90,27 @@ vi.mock('..', () => ({
     PrivacyTab: () => null,
     IntelligenceTab: () => null,
     AdvancedTab: () => <div>Advanced panel</div>,
-    ConnectionsTab: () => null
+    ConnectionsTab: ({
+        invokeDraftSession,
+        invokeOwnerDiscoverySession,
+    }: {
+        invokeDraftSession?: { draft: { invokeAiPath: string }; update: (update: { invokeAiPath: string }) => void };
+        invokeOwnerDiscoverySession: InvokeOwnerDiscoverySession;
+    }) => (
+        <div>
+            <span data-testid="invoke-draft-path">{invokeDraftSession?.draft.invokeAiPath}</span>
+            <span data-testid="invoke-applied-discovery-allowed">{String(invokeOwnerDiscoverySession.canUseAppliedDiscovery)}</span>
+            <button
+                type="button"
+                onClick={() => {
+                    invokeDraftSession?.update({ invokeAiPath: 'D:/Draft' });
+                    invokeOwnerDiscoverySession.invalidate('D:/Draft');
+                }}
+            >
+                Edit Invoke draft
+            </button>
+        </div>
+    ),
 }));
 
 const createSettings = (): AppSettings => ({
@@ -105,7 +123,7 @@ const createSettings = (): AppSettings => ({
     promptMaskingEnabled: true,
     maskedKeywords: [],
     maskingMode: 'blur',
-    enableAI: false
+    enableAI: false,
 });
 
 describe('SettingsModal', () => {
@@ -155,8 +173,38 @@ describe('SettingsModal', () => {
             id: 'folder-1',
             path: 'D:/AmbitFixtures/Linked',
             initialScanPending: false,
-            lastScanned: 123
+            lastScanned: 123,
         });
+    });
+
+    it('retains an InvokeAI draft across navigation and discards it when the modal closes', () => {
+        const modalProps = {
+            onClose: vi.fn(),
+            settings: createSettings(),
+            onSave: vi.fn(),
+            canCheckForUpdates: false,
+            initialTab: 'invokeai' as const,
+            hasPendingUpdate: false,
+            pendingUpdateVersion: null,
+            updateErrorMessage: null,
+            updateStatus: 'idle' as const,
+            onCheckForUpdates: vi.fn(),
+            onOpenUpdatePrompt: vi.fn(),
+            onNavigateToMaintenance: vi.fn(),
+        };
+        const { rerender } = render(<SettingsModal isOpen={true} {...modalProps} />);
+
+        fireEvent.click(screen.getByRole('button', { name: 'Edit Invoke draft' }));
+        expect(screen.getByTestId('invoke-draft-path').textContent).toBe('D:/Draft');
+        expect(screen.getByTestId('invoke-applied-discovery-allowed').textContent).toBe('false');
+        fireEvent.click(screen.getByRole('button', { name: 'General' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Connections' }));
+        expect(screen.getByTestId('invoke-draft-path').textContent).toBe('D:/Draft');
+
+        rerender(<SettingsModal isOpen={false} {...modalProps} />);
+        rerender(<SettingsModal isOpen={true} {...modalProps} />);
+        expect(screen.getByTestId('invoke-draft-path').textContent).toBe('');
+        expect(screen.getByTestId('invoke-applied-discovery-allowed').textContent).toBe('true');
     });
 
     it('claims focus on its named close control when opened', () => {

@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { createContext, useContext, useEffect, useRef, ReactNode } from 'react';
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, ReactNode } from 'react';
 import { AppSettings, AppSettingsUpdate } from '../types';
 import { useSettingsStore } from '../stores/settingsStore';
 import { isTauriRuntime } from '../services/runtime';
@@ -20,17 +20,17 @@ const SettingsContext = createContext<SettingsContextType | undefined>(undefined
 
 export const SettingsProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
     // Connect to Store
-    const settings = useSettingsStore(s => s.settings);
-    const isLoaded = useSettingsStore(s => s.isLoaded);
-    const privacyEnabled = useSettingsStore(s => s.privacyEnabled);
-    const setSettings = useSettingsStore(s => s.setSettings);
-    const setPrivacyEnabled = useSettingsStore(s => s.setPrivacyEnabled);
-    const flushSettings = useSettingsStore(s => s.flushSettings);
-    const initialize = useSettingsStore(s => s.initialize);
+    const settings = useSettingsStore((s) => s.settings);
+    const isLoaded = useSettingsStore((s) => s.isLoaded);
+    const privacyEnabled = useSettingsStore((s) => s.privacyEnabled);
+    const setSettings = useSettingsStore((s) => s.setSettings);
+    const setPrivacyEnabled = useSettingsStore((s) => s.setPrivacyEnabled);
+    const flushSettings = useSettingsStore((s) => s.flushSettings);
+    const initialize = useSettingsStore((s) => s.initialize);
 
     // Initialize Store
     useEffect(() => {
-        initialize();
+        initialize().catch((error) => console.error('[Settings] Failed to initialize settings', error));
     }, [initialize]);
 
     useEffect(() => {
@@ -98,19 +98,24 @@ export const SettingsProvider: React.FC<{ children: ReactNode }> = ({ children }
 
     // Maintain ref for backward compat
     const settingsRef = useRef<AppSettings>(settings);
-    settingsRef.current = settings;
+    // Sync before paint; all readers are SyncContext callbacks that run after commit.
+    useLayoutEffect(() => {
+        settingsRef.current = settings;
+    }, [settings]);
 
     // Note: Auto-save logic is now inside the Store.
 
     return (
-        <SettingsContext.Provider value={{
-            settings,
-            setSettings,
-            settingsRef,
-            privacyEnabled,
-            setPrivacyEnabled,
-            isLoaded
-        }}>
+        <SettingsContext.Provider
+            value={{
+                settings,
+                setSettings,
+                settingsRef,
+                privacyEnabled,
+                setPrivacyEnabled,
+                isLoaded,
+            }}
+        >
             {children}
         </SettingsContext.Provider>
     );

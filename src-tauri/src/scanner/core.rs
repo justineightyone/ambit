@@ -158,6 +158,7 @@ pub fn scan_image_internal(
                         chunks: HashMap::new(),
                         metadata: None,
                         error: Some(format!("Failed to read image dimensions: {}", e)),
+                        thumbnail_error: None,
                     });
                 }
                 // No thumbnail and no dimensions - this is a real failure
@@ -308,7 +309,8 @@ pub fn scan_image_internal(
         capture_wall_time_ms,
         chunks: chunks_to_return,
         metadata: metadata_obj,
-        error: thumbnail_error,
+        error: None,
+        thumbnail_error,
     })
 }
 
@@ -343,50 +345,6 @@ pub fn scan_image_workflow(path: String) -> Result<Option<String>, String> {
     }
 
     Ok(None)
-}
-
-pub fn read_image_metadata(
-    path: String,
-    default_tool: Option<String>,
-) -> Result<metadata::ImageMetadata, String> {
-    let path_obj = std::path::Path::new(&path);
-    if !path_obj.exists() {
-        return Err("File not found".to_string());
-    }
-
-    let chunks = scan_metadata_chunks_for_path(path_obj, true)?;
-
-    let mut parsed_metadata = metadata::ImageMetadata::default();
-
-    // 1. A1111/Forge (Compatibility)
-    if let Some(params) = chunks
-        .get("parameters")
-        .or_else(|| chunks.get("Parameters"))
-    {
-        parsed_metadata = metadata::extract_a1111_metadata(params, default_tool.clone());
-    }
-
-    // 2. InvokeAI (Cumulative Merge)
-    if let Some(content) = chunks
-        .get("invokeai_metadata")
-        .or_else(|| chunks.get("sd-metadata"))
-        .or_else(|| chunks.get("dream_metadata"))
-    {
-        if let Ok(json) = serde_json::from_str::<serde_json::Value>(content) {
-            let invoke_meta = metadata::extract_invokeai_metadata(&json);
-            metadata::merge_metadata(&mut parsed_metadata, invoke_meta);
-        }
-    }
-
-    // 3. ComfyUI (Cumulative Merge & Tool Finalization)
-    if chunks.contains_key("prompt") || chunks.contains_key("workflow") {
-        metadata::comfyui::merge_comfyui_metadata(&mut parsed_metadata, &chunks);
-
-        // Finalize tool label: ComfyUI chunks exist, so it's a ComfyUI generation
-        parsed_metadata.tool = "ComfyUI".to_string();
-    }
-
-    Ok(parsed_metadata)
 }
 
 #[cfg(test)]
@@ -510,7 +468,7 @@ mod tests {
     }
 
     fn png_or_webp_with_exif(extension: &str, fields: &[Field]) -> Vec<u8> {
-        let pixels = [24_u8; 2 * 1 * 3];
+        let pixels = [24_u8; 2 * 3];
         let exif = raw_exif_fields_payload(fields);
         let mut encoded = Vec::new();
         match extension {
@@ -802,6 +760,38 @@ mod tests {
         );
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_dir_all(thumbnail_dir);
+    }
+
+    #[test]
+    fn thumbnail_failure_keeps_the_scan_successful_so_the_image_still_imports() {
+        let path = unique_test_path("thumbnail_failure.png");
+        let image = image::RgbImage::from_pixel(3, 2, image::Rgb([8, 16, 24]));
+        image
+            .save_with_format(&path, image::ImageFormat::Png)
+            .expect("write source png");
+        // A file where the thumbnail folder should be: the thumbnail cannot be saved.
+        let blocked_dir = unique_test_path("thumbnail_failure_blocked_dir");
+        std::fs::write(&blocked_dir, b"not a folder").expect("write blocking file");
+
+        let result = scan_image_internal(
+            path.to_string_lossy().to_string(),
+            Some(blocked_dir.to_string_lossy().to_string()),
+            false,
+            true,
+            None,
+        )
+        .expect("scan image whose thumbnail cannot be saved");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&blocked_dir);
+
+        assert_eq!(
+            result.error, None,
+            "a thumbnail failure must not fail the scan, or Live Watch drops the image"
+        );
+        assert!(result.thumbnail_error.is_some());
+        assert!(result.thumbnail.is_empty());
+        assert_eq!(result.thumbnail_source, None);
+        assert_eq!((result.width, result.height), (3, 2));
     }
 
     #[test]

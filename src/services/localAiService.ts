@@ -4,19 +4,14 @@
  *
  * Mirrors the geminiService function surface so aiService can route between them.
  */
-import { FilterState, RecoveryStyle, ImageMetadata } from "../types";
-import { AI_PROMPTS, AIPromptKey, RECOVERY_STYLES } from "../constants/aiPrompts";
-import {
-    GeminiFilterResponseSchema,
-    GeminiMetadataResponseSchema,
-    PromptVariationsSchema,
-    safeParse
-} from "../utils/validation";
-import { formatDateInputValue } from "../utils/dateFilters";
+import { FilterState, RecoveryStyle, ImageMetadata } from '../types';
+import { AI_PROMPTS, AIPromptKey, RECOVERY_STYLES } from '../constants/aiPrompts';
+import { GeminiFilterResponseSchema, GeminiMetadataResponseSchema, PromptVariationsSchema, safeParse } from '../utils/validation';
+import { formatDateInputValue } from '../utils/dateFilters';
 
 export interface LocalAiConfig {
-    baseUrl: string;      // e.g. http://localhost:11434/v1
-    model: string;        // text model, e.g. "gemma-3-12b-it-abliterated.q4_k_m:latest"
+    baseUrl: string; // e.g. http://localhost:11434/v1
+    model: string; // text model, e.g. "gemma-3-12b-it-abliterated.q4_k_m:latest"
     visionModel?: string; // model used for image-based recovery; falls back to `model`
 }
 
@@ -36,19 +31,14 @@ const resolvePrompt = (key: AIPromptKey, overrides?: Record<string, string>): st
 };
 
 const requireModel = (config: LocalAiConfig, vision = false): string => {
-    const model = vision ? (config.visionModel || config.model) : config.model;
+    const model = vision ? config.visionModel || config.model : config.model;
     if (!model) {
-        throw new Error("No local model selected. Pick one in Settings > Intelligence.");
+        throw new Error('No local model selected. Pick one in Settings > Intelligence.');
     }
     return model;
 };
 
-type MessageContent =
-    | string
-    | Array<
-        | { type: 'text'; text: string }
-        | { type: 'image_url'; image_url: { url: string } }
-    >;
+type MessageContent = string | Array<{ type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }>;
 
 interface ChatMessage {
     role: 'system' | 'user' | 'assistant';
@@ -76,9 +66,13 @@ export const extractJsonText = (raw: string): string => {
     let open = '';
     let close = '';
     if (objStart !== -1 && (arrStart === -1 || objStart < arrStart)) {
-        start = objStart; open = '{'; close = '}';
+        start = objStart;
+        open = '{';
+        close = '}';
     } else if (arrStart !== -1) {
-        start = arrStart; open = '['; close = ']';
+        start = arrStart;
+        open = '[';
+        close = ']';
     }
     if (start === -1) return text;
 
@@ -103,8 +97,17 @@ export const extractJsonText = (raw: string): string => {
     return text.slice(start);
 };
 
-const stripReasoning = (raw: string): string =>
-    raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+/** The parts of an OpenAI-compatible /chat/completions reply this service reads. */
+interface ChatCompletionResponse {
+    choices?: { message?: { content?: unknown } }[];
+}
+
+/** The parts of an OpenAI-compatible /models reply this service reads. */
+interface ModelListResponse {
+    data?: ({ id?: unknown } | null)[];
+}
+
+const stripReasoning = (raw: string): string => raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
 
 /**
  * Inside Tauri, use the native HTTP plugin: requests go through Rust, so the
@@ -115,21 +118,18 @@ const stripReasoning = (raw: string): string =>
 const getFetch = async (): Promise<typeof globalThis.fetch> => {
     if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
         const { fetch: tauriFetch } = await import('@tauri-apps/plugin-http');
-        return tauriFetch as typeof globalThis.fetch;
+        return tauriFetch;
     }
     return globalThis.fetch.bind(globalThis);
 };
 
-const postChat = async (
-    baseUrl: string,
-    body: Record<string, unknown>
-): Promise<Response> => {
+const postChat = async (baseUrl: string, body: Record<string, unknown>): Promise<Response> => {
     const doFetch = await getFetch();
     return doFetch(`${baseUrl}/chat/completions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
 };
 
@@ -159,9 +159,9 @@ const chatCompletion = async (
                     type: 'json_schema',
                     json_schema: {
                         name: options.schemaName || 'response',
-                        schema: options.schema
-                    }
-                }
+                        schema: options.schema,
+                    },
+                },
             });
             if (!response.ok && response.status >= 400 && response.status < 500) {
                 // Server likely doesn't support json_schema — retry unconstrained.
@@ -173,9 +173,11 @@ const chatCompletion = async (
     } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
         if (/abort|timeout/i.test(msg)) {
-            throw new Error(`Local AI request timed out after ${REQUEST_TIMEOUT_MS / 1000}s. The model may still be loading.`);
+            throw new Error(`Local AI request timed out after ${REQUEST_TIMEOUT_MS / 1000}s. The model may still be loading.`, {
+                cause: error,
+            });
         }
-        throw new Error(`Cannot reach local AI server at ${baseUrl}. Is it running?`);
+        throw new Error(`Cannot reach local AI server at ${baseUrl}. Is it running?`, { cause: error });
     }
 
     if (!response.ok) {
@@ -183,10 +185,10 @@ const chatCompletion = async (
         throw new Error(`Local AI server error (${response.status}): ${detail.slice(0, 300)}`);
     }
 
-    const data = await response.json();
+    const data = (await response.json()) as ChatCompletionResponse | null;
     const content: unknown = data?.choices?.[0]?.message?.content;
     if (typeof content !== 'string' || !content.trim()) {
-        throw new Error("Local AI server returned an empty response.");
+        throw new Error('Local AI server returned an empty response.');
     }
     return content;
 };
@@ -194,21 +196,19 @@ const chatCompletion = async (
 /**
  * Verifies the endpoint is reachable and returns its model list.
  */
-export const verifyLocalEndpoint = async (
-    baseUrl: string
-): Promise<{ valid: boolean; error?: string; models: string[] }> => {
+export const verifyLocalEndpoint = async (baseUrl: string): Promise<{ valid: boolean; error?: string; models: string[] }> => {
     const normalized = normalizeBaseUrl(baseUrl);
     try {
         const doFetch = await getFetch();
         const response = await doFetch(`${normalized}/models`, {
-            signal: AbortSignal.timeout(10_000)
+            signal: AbortSignal.timeout(10_000),
         });
         if (!response.ok) {
             return { valid: false, error: `Server responded with HTTP ${response.status}`, models: [] };
         }
-        const data = await response.json();
+        const data = (await response.json()) as ModelListResponse | null;
         const models: string[] = Array.isArray(data?.data)
-            ? data.data.map((m: { id?: string }) => m?.id).filter((id: unknown): id is string => typeof id === 'string')
+            ? data.data.map((m) => m?.id).filter((id): id is string => typeof id === 'string')
             : [];
         return { valid: true, models };
     } catch {
@@ -224,7 +224,7 @@ export const analyzePromptAndSuggest = async (
     const template = resolvePrompt('ANALYSIS', prompts);
     const prompt = template.replace('{{prompt}}', currentPrompt);
     const text = await chatCompletion(config, [{ role: 'user', content: prompt }]);
-    return stripReasoning(text) || "No suggestions available.";
+    return stripReasoning(text) || 'No suggestions available.';
 };
 
 export const generatePromptVariations = async (
@@ -237,14 +237,12 @@ export const generatePromptVariations = async (
 
     const text = await chatCompletion(config, [{ role: 'user', content: prompt }], {
         schemaName: 'prompt_variations',
-        schema: { type: 'array', items: { type: 'string' } }
+        schema: { type: 'array', items: { type: 'string' } },
     });
 
     const parsedJson: unknown = JSON.parse(extractJsonText(text));
     // Some servers force an object root; accept {"variations": [...]} too.
-    const candidate = Array.isArray(parsedJson)
-        ? parsedJson
-        : (parsedJson as Record<string, unknown>)?.variations;
+    const candidate = Array.isArray(parsedJson) ? parsedJson : (parsedJson as Record<string, unknown>)?.variations;
     return safeParse(PromptVariationsSchema, candidate) || [];
 };
 
@@ -257,9 +255,9 @@ export const generateTitleFromPrompt = async (
         const template = resolvePrompt('TITLE', prompts);
         const prompt = template.replace('{{prompt}}', promptText);
         const text = await chatCompletion(config, [{ role: 'user', content: prompt }]);
-        return stripReasoning(text).replace(/^["']|["']$/g, '') || "Untitled Creation";
+        return stripReasoning(text).replace(/^["']|["']$/g, '') || 'Untitled Creation';
     } catch {
-        return "Untitled";
+        return 'Untitled';
     }
 };
 
@@ -270,9 +268,7 @@ export const generateFiltersFromQuery = async (
 ): Promise<Partial<FilterState>> => {
     try {
         const template = resolvePrompt('FILTERS', prompts);
-        const prompt = template
-            .replace('{{query}}', query)
-            .replace('{{today}}', formatDateInputValue(new Date()));
+        const prompt = template.replace('{{query}}', query).replace('{{today}}', formatDateInputValue(new Date()));
 
         const text = await chatCompletion(config, [{ role: 'user', content: prompt }], {
             schemaName: 'library_filters',
@@ -287,9 +283,9 @@ export const generateFiltersFromQuery = async (
                     dateTo: { type: 'string' },
                     favoritesOnly: { type: 'boolean' },
                     minSteps: { type: 'number' },
-                    minCfg: { type: 'number' }
-                }
-            }
+                    minCfg: { type: 'number' },
+                },
+            },
         });
 
         const parsed = safeParse(GeminiFilterResponseSchema, JSON.parse(extractJsonText(text)));
@@ -298,7 +294,7 @@ export const generateFiltersFromQuery = async (
         }
         return { searchQuery: query };
     } catch (error) {
-        console.error("Local NL Search Error:", error);
+        console.error('Local NL Search Error:', error);
         return { searchQuery: query }; // Fallback to raw text search
     }
 };
@@ -313,19 +309,19 @@ export const recoverImageMetadata = async (
     const template = resolvePrompt('RECOVERY_GENERIC', prompts);
     const prompt = template.replace('{{stylePrompt}}', stylePrompt);
 
-    const dataUrl = base64Image.startsWith('data:')
-        ? base64Image
-        : `data:image/png;base64,${base64Image}`;
+    const dataUrl = base64Image.startsWith('data:') ? base64Image : `data:image/png;base64,${base64Image}`;
 
     const text = await chatCompletion(
         config,
-        [{
-            role: 'user',
-            content: [
-                { type: 'image_url', image_url: { url: dataUrl } },
-                { type: 'text', text: prompt }
-            ]
-        }],
+        [
+            {
+                role: 'user',
+                content: [
+                    { type: 'image_url', image_url: { url: dataUrl } },
+                    { type: 'text', text: prompt },
+                ],
+            },
+        ],
         {
             schemaName: 'recovered_metadata',
             schema: {
@@ -337,10 +333,10 @@ export const recoverImageMetadata = async (
                     steps: { type: 'number' },
                     seed: { type: 'number' },
                     model: { type: 'string' },
-                    tool: { type: 'string' }
+                    tool: { type: 'string' },
                 },
-                required: ["positivePrompt"]
-            }
+                required: ['positivePrompt'],
+            },
         },
         true // vision model
     );
@@ -348,11 +344,11 @@ export const recoverImageMetadata = async (
     const rawData: unknown = JSON.parse(extractJsonText(text));
     const validated = safeParse(GeminiMetadataResponseSchema, rawData);
     if (!validated) {
-        throw new Error("Failed to validate local AI response");
+        throw new Error('Failed to validate local AI response');
     }
 
     // SCOPE REDUCTION: Only return positivePrompt (matches geminiService behavior).
     return {
-        positivePrompt: validated.positivePrompt
+        positivePrompt: validated.positivePrompt,
     };
 };

@@ -13,14 +13,13 @@ pub mod utils;
 pub mod video;
 
 pub use a1111::extract_a1111_metadata;
-pub use comfyui::extract_comfyui_metadata;
 pub use invokeai::extract_invokeai_metadata;
 pub use parsers::{extract_png_chunks, scan_jpeg_metadata, scan_webp_metadata};
 
 /// Current parser version. Increment when any parser logic changes.
 /// Images with parser_version < CURRENT_PARSER_VERSION will be queued
 /// for background re-parsing from their stored original_metadata_json.
-pub const CURRENT_PARSER_VERSION: u32 = 46;
+pub const CURRENT_PARSER_VERSION: u32 = 48;
 
 /// Video metadata evolves independently from the mature image parsers.
 pub const VIDEO_PARSER_VERSION: u32 = 1;
@@ -64,6 +63,11 @@ pub struct ImageMetadata {
     pub positive_prompt: String,
     #[serde(rename = "negativePrompt")]
     pub negative_prompt: String,
+    /// The positive prompt is the user's request typed into a prompt enhancer
+    /// (for example ComfyUI `TextGenerate`), not the enhanced text the model
+    /// used, because that text is not stored in the image.
+    #[serde(rename = "positivePromptBeforeEnhancer", default)]
+    pub positive_prompt_before_enhancer: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub loras: Vec<String>,
     #[serde(rename = "controlNets", skip_serializing_if = "Vec::is_empty")]
@@ -137,6 +141,8 @@ impl ImageMetadata {
         }
         if is_missing_prompt_value(&self.positive_prompt) {
             self.positive_prompt = other.positive_prompt;
+            self.positive_prompt_before_enhancer = other.positive_prompt_before_enhancer
+                && !is_missing_prompt_value(&self.positive_prompt);
         }
         if is_missing_prompt_value(&self.negative_prompt) {
             self.negative_prompt = other.negative_prompt;
@@ -193,6 +199,7 @@ impl Default for ImageMetadata {
             sampler: "Unknown".to_string(),
             positive_prompt: String::new(),
             negative_prompt: String::new(),
+            positive_prompt_before_enhancer: false,
             loras: Vec::new(),
             control_nets: Vec::new(),
             ip_adapters: Vec::new(),
@@ -258,6 +265,8 @@ pub fn merge_metadata(base: &mut ImageMetadata, secondary: ImageMetadata) {
 
     if is_missing_prompt_value(&base.positive_prompt) {
         base.positive_prompt = secondary.positive_prompt;
+        base.positive_prompt_before_enhancer = secondary.positive_prompt_before_enhancer
+            && !is_missing_prompt_value(&base.positive_prompt);
     }
 
     if is_missing_prompt_value(&base.negative_prompt) {
@@ -402,17 +411,21 @@ mod tests {
     }
     #[test]
     fn test_merge_metadata_override() {
-        let mut base = ImageMetadata::default();
-        base.tool = "A1111".to_string();
-        base.sampler = "_".to_string(); // Simulate bad A1111 param
-        base.steps = 0;
-        base.cfg = 0.0;
+        let mut base = ImageMetadata {
+            tool: "A1111".to_string(),
+            sampler: "_".to_string(), // Simulate bad A1111 param
+            steps: 0,
+            cfg: 0.0,
+            ..Default::default()
+        };
 
-        let mut secondary = ImageMetadata::default();
-        secondary.tool = "ComfyUI".to_string();
-        secondary.sampler = "euler".to_string();
-        secondary.steps = 20;
-        secondary.cfg = 3.5;
+        let secondary = ImageMetadata {
+            tool: "ComfyUI".to_string(),
+            sampler: "euler".to_string(),
+            steps: 20,
+            cfg: 3.5,
+            ..Default::default()
+        };
 
         merge_metadata(&mut base, secondary);
 
@@ -426,8 +439,10 @@ mod tests {
         let unknown = serde_json::to_value(ImageMetadata::default()).expect("serialize metadata");
         assert!(unknown.get("seed").is_none());
 
-        let mut zero = ImageMetadata::default();
-        zero.seed = Some(0);
+        let mut zero = ImageMetadata {
+            seed: Some(0),
+            ..Default::default()
+        };
         zero.loras.push("lora".to_string());
         zero.control_nets.push("control".to_string());
         zero.ip_adapters.push("ip-adapter".to_string());
@@ -446,10 +461,14 @@ mod tests {
 
     #[test]
     fn merge_only_fills_an_unknown_seed() {
-        let mut known_zero = ImageMetadata::default();
-        known_zero.seed = Some(0);
-        let mut secondary = ImageMetadata::default();
-        secondary.seed = Some(42);
+        let mut known_zero = ImageMetadata {
+            seed: Some(0),
+            ..Default::default()
+        };
+        let secondary = ImageMetadata {
+            seed: Some(42),
+            ..Default::default()
+        };
 
         known_zero.merge_if_missing(secondary.clone());
         assert_eq!(known_zero.seed, Some(0));

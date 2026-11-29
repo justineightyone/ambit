@@ -2,18 +2,10 @@ import * as React from 'react';
 import { FlaskConical, Cpu, Server, Cloud, RefreshCw, Eye } from 'lucide-react';
 import { AppSettings, type AiThinkingMode } from '../../../types';
 import { useToast } from '../../../hooks/useToast';
-import {
-    AI_MODELS,
-    getSupportedThinkingModes,
-    normalizeAiThinkingMode
-} from '../../../constants/aiModels';
+import { AI_MODELS, getSupportedThinkingModes, normalizeAiThinkingMode } from '../../../constants/aiModels';
 import { ApiKeyInput } from '../../../components/ui/ApiKeyInput';
 import { useSettingsStore } from '../../../stores/settingsStore';
-import {
-    areDeveloperFeaturesEnabled,
-    getEffectiveAiModel,
-    getEffectiveAiThinkingMode
-} from '../../../utils/settingsUtils';
+import { areDeveloperFeaturesEnabled, getEffectiveAiModel, getEffectiveAiThinkingMode } from '../../../utils/settingsUtils';
 import { verifyLocalEndpoint, DEFAULT_LOCAL_AI_BASE_URL } from '../../../services/localAiService';
 
 interface TabProps {
@@ -31,7 +23,8 @@ const THINKING_MODE_LABELS: Record<AiThinkingMode, string> = {
     dynamic: 'Dynamic',
 };
 
-const selectClassName = "w-full rounded-xl border border-gray-200 bg-gray-50 p-3 text-sm text-gray-700 outline-none transition-colors focus:border-amethyst-500 dark:border-white/10 dark:bg-black/20 dark:text-gray-300";
+const selectClassName =
+    'w-full rounded-xl border border-gray-200 bg-gray-50 p-3 text-sm text-gray-700 outline-none transition-colors focus:border-amethyst-500 dark:border-white/10 dark:bg-black/20 dark:text-gray-300';
 
 export const IntelligenceTab: React.FC<TabProps> = React.memo(({ settings, setSettings }) => {
     const { addToast } = useToast();
@@ -40,11 +33,8 @@ export const IntelligenceTab: React.FC<TabProps> = React.memo(({ settings, setSe
     const [isVerifying, setIsVerifying] = React.useState(false);
     const [verificationStatus, setVerificationStatus] = React.useState<'idle' | 'success' | 'error'>('idle');
     const [verificationError, setVerificationError] = React.useState<string | null>(null);
-    const apiKeyInputStatus = verificationStatus === 'idle'
-        && !!geminiApiKey
-        && localApiKey.trim() === geminiApiKey
-        ? 'configured'
-        : verificationStatus;
+    const apiKeyInputStatus =
+        verificationStatus === 'idle' && !!geminiApiKey && localApiKey.trim() === geminiApiKey ? 'configured' : verificationStatus;
     const developerFeaturesEnabled = areDeveloperFeaturesEnabled(settings);
     const effectiveAiModel = getEffectiveAiModel(settings);
     const effectiveAiThinkingMode = getEffectiveAiThinkingMode(settings);
@@ -58,13 +48,11 @@ export const IntelligenceTab: React.FC<TabProps> = React.memo(({ settings, setSe
     const [localError, setLocalError] = React.useState<string | null>(null);
     // Dedicated input state: deriving the field from settings with a || fallback
     // made it impossible to clear (every deletion snapped back to the default).
-    const [baseUrlInput, setBaseUrlInput] = React.useState(
-        settings.localAiBaseUrl ?? DEFAULT_LOCAL_AI_BASE_URL
-    );
+    const [baseUrlInput, setBaseUrlInput] = React.useState(settings.localAiBaseUrl ?? DEFAULT_LOCAL_AI_BASE_URL);
 
     const handleBaseUrlChange = (value: string) => {
         setBaseUrlInput(value);
-        setSettings(prev => ({ ...prev, localAiBaseUrl: value }));
+        setSettings((prev) => ({ ...prev, localAiBaseUrl: value }));
     };
 
     // Update local state if global key changes (e.g. from init)
@@ -74,26 +62,29 @@ export const IntelligenceTab: React.FC<TabProps> = React.memo(({ settings, setSe
 
     const isEnvKey = !!process.env.API_KEY;
 
-    const connectLocalServer = React.useCallback(async (baseUrl: string, silent = false) => {
-        setIsConnecting(true);
-        setLocalError(null);
-        const result = await verifyLocalEndpoint(baseUrl);
-        setIsConnecting(false);
-        if (result.valid) {
-            setLocalStatus('success');
-            setLocalModels(result.models);
-            if (!silent) {
-                addToast(`Connected — ${result.models.length} model${result.models.length === 1 ? '' : 's'} available`, 'success');
+    const connectLocalServer = React.useCallback(
+        async (baseUrl: string, silent = false) => {
+            setIsConnecting(true);
+            setLocalError(null);
+            const result = await verifyLocalEndpoint(baseUrl);
+            setIsConnecting(false);
+            if (result.valid) {
+                setLocalStatus('success');
+                setLocalModels(result.models);
+                if (!silent) {
+                    addToast(`Connected — ${result.models.length} model${result.models.length === 1 ? '' : 's'} available`, 'success');
+                }
+            } else {
+                setLocalStatus('error');
+                setLocalModels([]);
+                setLocalError(result.error || 'Connection failed');
+                if (!silent) {
+                    addToast(result.error || 'Connection failed', 'error');
+                }
             }
-        } else {
-            setLocalStatus('error');
-            setLocalModels([]);
-            setLocalError(result.error || 'Connection failed');
-            if (!silent) {
-                addToast(result.error || 'Connection failed', 'error');
-            }
-        }
-    }, [addToast]);
+        },
+        [addToast]
+    );
 
     // Auto-connect once when the tab opens with local provider active
     const hasAutoConnected = React.useRef(false);
@@ -106,13 +97,13 @@ export const IntelligenceTab: React.FC<TabProps> = React.memo(({ settings, setSe
 
     const handleAIToggle = () => {
         const newValue = !settings.enableAI;
-        setSettings(prev => ({ ...prev, enableAI: newValue }));
+        setSettings((prev) => ({ ...prev, enableAI: newValue }));
         addToast(newValue ? 'AI features enabled' : 'AI features disabled', 'success');
     };
 
     const handleProviderChange = (newProvider: 'local' | 'gemini') => {
         if (newProvider === provider) return;
-        setSettings(prev => ({ ...prev, aiProvider: newProvider }));
+        setSettings((prev) => ({ ...prev, aiProvider: newProvider }));
         addToast(newProvider === 'local' ? 'Using local AI server' : 'Using Gemini API', 'success');
     };
 
@@ -124,11 +115,11 @@ export const IntelligenceTab: React.FC<TabProps> = React.memo(({ settings, setSe
 
     const handleModelChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
         const modelId = e.target.value;
-        const model = AI_MODELS.find(m => m.id === modelId);
-        setSettings(prev => ({
+        const model = AI_MODELS.find((m) => m.id === modelId);
+        setSettings((prev) => ({
             ...prev,
             aiModel: modelId,
-            aiThinkingMode: normalizeAiThinkingMode(modelId, prev.aiThinkingMode)
+            aiThinkingMode: normalizeAiThinkingMode(modelId, prev.aiThinkingMode),
         }));
         setVerificationStatus('idle');
         setVerificationError(null);
@@ -141,7 +132,7 @@ export const IntelligenceTab: React.FC<TabProps> = React.memo(({ settings, setSe
         const thinkingMode = e.target.value as AiThinkingMode;
         if (!supportedThinkingModes.includes(thinkingMode)) return;
 
-        setSettings(prev => ({ ...prev, aiThinkingMode: thinkingMode }));
+        setSettings((prev) => ({ ...prev, aiThinkingMode: thinkingMode }));
         addToast(`Thinking effort set to ${THINKING_MODE_LABELS[thinkingMode]}`, 'success');
     };
 
@@ -183,10 +174,20 @@ export const IntelligenceTab: React.FC<TabProps> = React.memo(({ settings, setSe
         if (current && !options.includes(current)) options.unshift(current);
         return (
             <>
-                {includeInherit && <option value="" className="dark:bg-zinc-900">Same as text model</option>}
-                {!includeInherit && !current && <option value="" className="dark:bg-zinc-900">Select a model…</option>}
-                {options.map(id => (
-                    <option key={id} value={id} className="dark:bg-zinc-900">{id}</option>
+                {includeInherit && (
+                    <option value="" className="dark:bg-zinc-900">
+                        Same as text model
+                    </option>
+                )}
+                {!includeInherit && !current && (
+                    <option value="" className="dark:bg-zinc-900">
+                        Select a model…
+                    </option>
+                )}
+                {options.map((id) => (
+                    <option key={id} value={id} className="dark:bg-zinc-900">
+                        {id}
+                    </option>
                 ))}
             </>
         );
@@ -200,13 +201,15 @@ export const IntelligenceTab: React.FC<TabProps> = React.memo(({ settings, setSe
                 </h4>
 
                 <div className="space-y-6">
-                    <div
-                        onClick={handleAIToggle}
-                        className="flex items-center justify-between cursor-pointer group"
-                    >
+                    <div onClick={handleAIToggle} className="flex items-center justify-between cursor-pointer group">
                         <div className="min-w-0 pr-4">
-                            <div className="text-base font-medium text-gray-900 transition-colors group-hover:text-amethyst-600 dark:text-gray-200 dark:group-hover:text-amethyst-300">Enable AI Features</div>
-                            <div className="text-sm text-gray-500">Unlocks natural language search, prompt analysis, and metadata recovery via a local AI server or the Gemini API.</div>
+                            <div className="text-base font-medium text-gray-900 transition-colors group-hover:text-amethyst-600 dark:text-gray-200 dark:group-hover:text-amethyst-300">
+                                Enable AI Features
+                            </div>
+                            <div className="text-sm text-gray-500">
+                                Unlocks natural language search, prompt analysis, and metadata recovery via a local AI server or the Gemini
+                                API.
+                            </div>
                         </div>
                         <button
                             type="button"
@@ -215,7 +218,9 @@ export const IntelligenceTab: React.FC<TabProps> = React.memo(({ settings, setSe
                             aria-label="Enable AI Features"
                             className={`relative h-7 w-12 shrink-0 rounded-full transition-colors ${settings.enableAI ? 'bg-amethyst-600' : 'bg-gray-200 dark:bg-white/10'}`}
                         >
-                            <div className={`absolute top-1 w-5 h-5 bg-white rounded-full shadow-sm transition-all ${settings.enableAI ? 'left-6' : 'left-1'}`} />
+                            <div
+                                className={`absolute top-1 w-5 h-5 bg-white rounded-full shadow-sm transition-all ${settings.enableAI ? 'left-6' : 'left-1'}`}
+                            />
                         </button>
                     </div>
 
@@ -227,18 +232,22 @@ export const IntelligenceTab: React.FC<TabProps> = React.memo(({ settings, setSe
                                     <button
                                         type="button"
                                         onClick={() => handleProviderChange('local')}
-                                        className={`flex items-center justify-center gap-2 p-3 rounded-xl border text-sm font-medium transition-all ${provider === 'local'
-                                            ? 'border-amethyst-500 bg-amethyst-500/10 text-amethyst-600 dark:text-amethyst-300'
-                                            : 'border-gray-200 dark:border-white/10 text-gray-500 hover:border-amethyst-500/50'}`}
+                                        className={`flex items-center justify-center gap-2 p-3 rounded-xl border text-sm font-medium transition-all ${
+                                            provider === 'local'
+                                                ? 'border-amethyst-500 bg-amethyst-500/10 text-amethyst-600 dark:text-amethyst-300'
+                                                : 'border-gray-200 dark:border-white/10 text-gray-500 hover:border-amethyst-500/50'
+                                        }`}
                                     >
                                         <Server className="w-4 h-4" /> Local Server
                                     </button>
                                     <button
                                         type="button"
                                         onClick={() => handleProviderChange('gemini')}
-                                        className={`flex items-center justify-center gap-2 p-3 rounded-xl border text-sm font-medium transition-all ${provider === 'gemini'
-                                            ? 'border-amethyst-500 bg-amethyst-500/10 text-amethyst-600 dark:text-amethyst-300'
-                                            : 'border-gray-200 dark:border-white/10 text-gray-500 hover:border-amethyst-500/50'}`}
+                                        className={`flex items-center justify-center gap-2 p-3 rounded-xl border text-sm font-medium transition-all ${
+                                            provider === 'gemini'
+                                                ? 'border-amethyst-500 bg-amethyst-500/10 text-amethyst-600 dark:text-amethyst-300'
+                                                : 'border-gray-200 dark:border-white/10 text-gray-500 hover:border-amethyst-500/50'
+                                        }`}
                                     >
                                         <Cloud className="w-4 h-4" /> Gemini API
                                     </button>
@@ -253,7 +262,7 @@ export const IntelligenceTab: React.FC<TabProps> = React.memo(({ settings, setSe
                                             <input
                                                 type="text"
                                                 value={baseUrlInput}
-                                                onChange={e => handleBaseUrlChange(e.target.value)}
+                                                onChange={(e) => handleBaseUrlChange(e.target.value)}
                                                 placeholder={DEFAULT_LOCAL_AI_BASE_URL}
                                                 spellCheck={false}
                                                 className="flex-1 rounded-xl border border-gray-200 bg-gray-50 p-3 font-mono text-sm text-gray-700 outline-none transition-colors focus:border-amethyst-500 dark:border-white/10 dark:bg-black/20 dark:text-gray-300"
@@ -269,13 +278,16 @@ export const IntelligenceTab: React.FC<TabProps> = React.memo(({ settings, setSe
                                             </button>
                                         </div>
                                         <p className="text-[10px] text-gray-500 mt-2 ml-1">
-                                            Any OpenAI-compatible server: Ollama (http://localhost:11434/v1), LM Studio (http://localhost:1234/v1), llama.cpp, vLLM.
+                                            Any OpenAI-compatible server: Ollama (http://localhost:11434/v1), LM Studio
+                                            (http://localhost:1234/v1), llama.cpp, vLLM.
                                         </p>
                                         {localStatus === 'error' && localError && (
                                             <p className="text-xs text-red-500 mt-2 ml-1">{localError}</p>
                                         )}
                                         {localStatus === 'success' && (
-                                            <p className="text-xs text-amethyst-600 dark:text-amethyst-300 mt-2 ml-1">Connected — {localModels.length} model{localModels.length === 1 ? '' : 's'} available.</p>
+                                            <p className="text-xs text-amethyst-600 dark:text-amethyst-300 mt-2 ml-1">
+                                                Connected — {localModels.length} model{localModels.length === 1 ? '' : 's'} available.
+                                            </p>
                                         )}
                                     </div>
 
@@ -285,8 +297,8 @@ export const IntelligenceTab: React.FC<TabProps> = React.memo(({ settings, setSe
                                         </label>
                                         <select
                                             value={settings.localAiModel || ''}
-                                            onChange={e => {
-                                                setSettings(prev => ({ ...prev, localAiModel: e.target.value }));
+                                            onChange={(e) => {
+                                                setSettings((prev) => ({ ...prev, localAiModel: e.target.value }));
                                                 if (e.target.value) addToast(`Text model set to ${e.target.value}`, 'success');
                                             }}
                                             className={selectClassName}
@@ -304,8 +316,8 @@ export const IntelligenceTab: React.FC<TabProps> = React.memo(({ settings, setSe
                                         </label>
                                         <select
                                             value={settings.localAiVisionModel || ''}
-                                            onChange={e => {
-                                                setSettings(prev => ({ ...prev, localAiVisionModel: e.target.value || undefined }));
+                                            onChange={(e) => {
+                                                setSettings((prev) => ({ ...prev, localAiVisionModel: e.target.value || undefined }));
                                                 if (e.target.value) addToast(`Vision model set to ${e.target.value}`, 'success');
                                             }}
                                             className={selectClassName}
@@ -313,7 +325,8 @@ export const IntelligenceTab: React.FC<TabProps> = React.memo(({ settings, setSe
                                             {renderModelOptions(settings.localAiVisionModel, true)}
                                         </select>
                                         <p className="text-[10px] text-gray-500 mt-2 ml-1">
-                                            Used for image-based prompt recovery. Pick a vision-capable model (e.g. a LLaVA/JoyCaption, Gemma 3 or GLM-V variant).
+                                            Used for image-based prompt recovery. Pick a vision-capable model (e.g. a LLaVA/JoyCaption,
+                                            Gemma 3 or GLM-V variant).
                                         </p>
                                     </div>
 
@@ -336,7 +349,8 @@ export const IntelligenceTab: React.FC<TabProps> = React.memo(({ settings, setSe
                                         onTestEnvKey={() => {
                                             const keyToTest = process.env.API_KEY || '';
                                             if (keyToTest) {
-                                                (async () => {
+                                                // Errors are caught inside and shown as the verification status.
+                                                void (async () => {
                                                     setIsVerifying(true);
                                                     setVerificationStatus('idle');
                                                     try {
@@ -366,12 +380,8 @@ export const IntelligenceTab: React.FC<TabProps> = React.memo(({ settings, setSe
                                                 <label className="text-sm font-bold text-gray-900 dark:text-white block mb-2 flex items-center gap-2">
                                                     <Cpu className="w-4 h-4 text-gray-400" /> AI Model (Dev Mode)
                                                 </label>
-                                                <select
-                                                    value={effectiveAiModel}
-                                                    onChange={handleModelChange}
-                                                    className={selectClassName}
-                                                >
-                                                    {AI_MODELS.map(model => (
+                                                <select value={effectiveAiModel} onChange={handleModelChange} className={selectClassName}>
+                                                    {AI_MODELS.map((model) => (
                                                         <option key={model.id} value={model.id} className="dark:bg-zinc-900">
                                                             {model.name}
                                                             {model.isExperimental ? ' (Preview)' : ''}
@@ -380,7 +390,7 @@ export const IntelligenceTab: React.FC<TabProps> = React.memo(({ settings, setSe
                                                     ))}
                                                 </select>
                                                 <p className="text-[10px] text-gray-500 mt-2 ml-1">
-                                                    {AI_MODELS.find(m => m.id === effectiveAiModel)?.description}
+                                                    {AI_MODELS.find((m) => m.id === effectiveAiModel)?.description}
                                                 </p>
                                             </div>
 
@@ -393,14 +403,15 @@ export const IntelligenceTab: React.FC<TabProps> = React.memo(({ settings, setSe
                                                     onChange={handleThinkingModeChange}
                                                     className={selectClassName}
                                                 >
-                                                    {supportedThinkingModes.map(mode => (
+                                                    {supportedThinkingModes.map((mode) => (
                                                         <option key={mode} value={mode} className="dark:bg-zinc-900">
                                                             {THINKING_MODE_LABELS[mode]}
                                                         </option>
                                                     ))}
                                                 </select>
                                                 <p className="text-[10px] text-gray-500 mt-2 ml-1">
-                                                    Changes the reasoning effort used by Ambit AI requests so response quality and speed can be compared.
+                                                    Changes the reasoning effort used by Ambit AI requests so response quality and speed can
+                                                    be compared.
                                                 </p>
                                             </div>
                                         </div>

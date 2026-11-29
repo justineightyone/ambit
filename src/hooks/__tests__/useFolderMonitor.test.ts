@@ -1,5 +1,4 @@
-﻿
-import { act, renderHook, waitFor } from '../../test/testUtils';
+﻿import { act, renderHook, waitFor } from '../../test/testUtils';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { useFolderMonitor } from '../useFolderMonitor';
 import type { AppSettings, MonitoredFolder } from '../../types';
@@ -11,26 +10,26 @@ const mocks = vi.hoisted(() => ({
     refreshStartupFacetCache: vi.fn(),
     startDiagnostic: vi.fn(),
     finishDiagnostic: vi.fn(),
-    browserMockMode: false
+    browserMockMode: false,
 }));
 
 vi.mock('../../services/runtime', async (importOriginal) => ({
-    ...await importOriginal<typeof import('../../services/runtime')>(),
-    isBrowserMockMode: () => mocks.browserMockMode
+    ...(await importOriginal<typeof import('../../services/runtime')>()),
+    isBrowserMockMode: () => mocks.browserMockMode,
 }));
 
 vi.mock('../../bindings', () => ({
     commands: {
-        scanDirectorySince: mocks.scanDirectorySince
-    }
+        scanDirectorySince: mocks.scanDirectorySince,
+    },
 }));
 
 vi.mock('../../utils/startupFacetRefresh', () => ({
-    refreshStartupFacetCache: mocks.refreshStartupFacetCache
+    refreshStartupFacetCache: mocks.refreshStartupFacetCache,
 }));
 
 vi.mock('../../utils/startupDiagnostics', () => ({
-    startupDiagnostics: { start: mocks.startDiagnostic }
+    startupDiagnostics: { start: mocks.startDiagnostic },
 }));
 
 vi.mock('../../contexts/WatcherContext', () => ({
@@ -38,9 +37,17 @@ vi.mock('../../contexts/WatcherContext', () => ({
         watchedFolders: [],
         scanFolder: vi.fn(),
         isScanning: false,
-        lastWatcherEvent: 0
-    })
+        lastWatcherEvent: 0,
+    }),
 }));
+
+function deferred() {
+    let resolve!: (value: unknown) => void;
+    const promise = new Promise<unknown>((res) => {
+        resolve = res;
+    });
+    return { promise, resolve };
+}
 
 describe('useFolderMonitor', () => {
     const mockOnScan = vi.fn();
@@ -55,7 +62,7 @@ describe('useFolderMonitor', () => {
         promptMaskingEnabled: true,
         maskedKeywords: [],
         maskingMode: 'blur',
-        enableAI: false
+        enableAI: false,
     };
     const cancelledImportResult = {
         images: [],
@@ -70,16 +77,16 @@ describe('useFolderMonitor', () => {
             hypernetworks: [],
             controlNets: [],
             ipAdapters: [],
-            tools: []
+            tools: [],
         },
         wasCancelled: true,
         completedSourcePaths: [],
-        cancelledSourcePaths: []
+        cancelledSourcePaths: [],
     };
     const completedImportResult = {
         ...cancelledImportResult,
         stats: { processed: 1, imported: 1, skipped: 0, errors: 0 },
-        wasCancelled: false
+        wasCancelled: false,
     };
 
     beforeEach(() => {
@@ -94,7 +101,7 @@ describe('useFolderMonitor', () => {
             importProgress: null,
             importAbortController: null,
             importRunId: null,
-            importRunOwner: null
+            importRunOwner: null,
         });
         mocks.scanDirectorySince.mockResolvedValue({ status: 'ok', data: [] });
         mocks.refreshStartupFacetCache.mockResolvedValue({
@@ -102,21 +109,25 @@ describe('useFolderMonitor', () => {
             reason: 'small-known-delta',
             entryCount: 1,
             touchedFacetTypes: ['loras'],
-            touchedResourceCount: 1
+            touchedResourceCount: 1,
         });
         useSettingsStore.setState({ settings: baseSettings });
     });
 
     it('bypasses startup and live scans in browser mock mode while tracking folder changes', () => {
         mocks.browserMockMode = true;
-        const { rerender } = renderHook(({ folders }) => useFolderMonitor({
-            isLoaded: true,
-            monitoredFolders: folders,
-            onScan: mockOnScan,
-            addToast: mockAddToast,
-            handleImportPaths: vi.fn(),
-            refreshMetadata: vi.fn()
-        }), { initialProps: { folders: [] as MonitoredFolder[] } });
+        const { rerender } = renderHook(
+            ({ folders }) =>
+                useFolderMonitor({
+                    isLoaded: true,
+                    monitoredFolders: folders,
+                    onScan: mockOnScan,
+                    addToast: mockAddToast,
+                    handleImportPaths: vi.fn(),
+                    refreshMetadata: vi.fn(),
+                }),
+            { initialProps: { folders: [] as MonitoredFolder[] } }
+        );
 
         rerender({ folders: [{ id: 'browser', path: '/browser', isActive: true, imageCount: 0 }] });
         act(() => useLibraryStore.setState({ isLiveWatching: true }));
@@ -127,36 +138,39 @@ describe('useFolderMonitor', () => {
 
     it('should NOT scan if not loaded', () => {
         const folders: MonitoredFolder[] = [{ id: '1', path: '/test', isActive: true, imageCount: 0 }];
-        renderHook(() => useFolderMonitor({
-            isLoaded: false,
-            monitoredFolders: folders,
-            onScan: mockOnScan,
-            addToast: mockAddToast,
-            handleImportPaths: vi.fn(),
-            refreshMetadata: vi.fn()
-        }));
+        renderHook(() =>
+            useFolderMonitor({
+                isLoaded: false,
+                monitoredFolders: folders,
+                onScan: mockOnScan,
+                addToast: mockAddToast,
+                handleImportPaths: vi.fn(),
+                refreshMetadata: vi.fn(),
+            })
+        );
 
         expect(mockOnScan).not.toHaveBeenCalled();
     });
 
     it('should scan new active folders', () => {
         const initialFolders: MonitoredFolder[] = [{ id: '1', path: '/test1', isActive: true, imageCount: 0 }];
-        const { rerender } = renderHook(({ folders }) => useFolderMonitor({
-            isLoaded: true,
-            monitoredFolders: folders,
-            onScan: mockOnScan,
-            addToast: mockAddToast,
-            handleImportPaths: vi.fn(),
-            refreshMetadata: vi.fn()
-        }), {
-            initialProps: { folders: initialFolders }
-        });
+        const { rerender } = renderHook(
+            ({ folders }) =>
+                useFolderMonitor({
+                    isLoaded: true,
+                    monitoredFolders: folders,
+                    onScan: mockOnScan,
+                    addToast: mockAddToast,
+                    handleImportPaths: vi.fn(),
+                    refreshMetadata: vi.fn(),
+                }),
+            {
+                initialProps: { folders: initialFolders },
+            }
+        );
 
         // Add new folder
-        const updatedFolders = [
-            ...initialFolders,
-            { id: '2', path: '/test2', isActive: true, imageCount: 0 }
-        ];
+        const updatedFolders = [...initialFolders, { id: '2', path: '/test2', isActive: true, imageCount: 0 }];
 
         rerender({ folders: updatedFolders });
 
@@ -166,24 +180,25 @@ describe('useFolderMonitor', () => {
 
     it('should not auto-scan newly added folders that already have a scan timestamp', () => {
         const initialFolders: MonitoredFolder[] = [{ id: '1', path: '/test1', isActive: true, imageCount: 0 }];
-        const { rerender } = renderHook(({ folders }) => useFolderMonitor({
-            isLoaded: true,
-            monitoredFolders: folders,
-            onScan: mockOnScan,
-            addToast: mockAddToast,
-            handleImportPaths: vi.fn(),
-            refreshMetadata: vi.fn()
-        }), {
-            initialProps: { folders: initialFolders }
-        });
+        const { rerender } = renderHook(
+            ({ folders }) =>
+                useFolderMonitor({
+                    isLoaded: true,
+                    monitoredFolders: folders,
+                    onScan: mockOnScan,
+                    addToast: mockAddToast,
+                    handleImportPaths: vi.fn(),
+                    refreshMetadata: vi.fn(),
+                }),
+            {
+                initialProps: { folders: initialFolders },
+            }
+        );
 
         vi.clearAllMocks();
 
         rerender({
-            folders: [
-                ...initialFolders,
-                { id: '2', path: '/test2', isActive: true, imageCount: 0, lastScanned: Date.now() }
-            ]
+            folders: [...initialFolders, { id: '2', path: '/test2', isActive: true, imageCount: 0, lastScanned: Date.now() }],
         });
 
         expect(mockOnScan).not.toHaveBeenCalled();
@@ -192,24 +207,25 @@ describe('useFolderMonitor', () => {
 
     it('should not auto-scan newly added folders whose first scan is already queued', () => {
         const initialFolders: MonitoredFolder[] = [{ id: '1', path: '/test1', isActive: true, imageCount: 0 }];
-        const { rerender } = renderHook(({ folders }) => useFolderMonitor({
-            isLoaded: true,
-            monitoredFolders: folders,
-            onScan: mockOnScan,
-            addToast: mockAddToast,
-            handleImportPaths: vi.fn(),
-            refreshMetadata: vi.fn()
-        }), {
-            initialProps: { folders: initialFolders }
-        });
+        const { rerender } = renderHook(
+            ({ folders }) =>
+                useFolderMonitor({
+                    isLoaded: true,
+                    monitoredFolders: folders,
+                    onScan: mockOnScan,
+                    addToast: mockAddToast,
+                    handleImportPaths: vi.fn(),
+                    refreshMetadata: vi.fn(),
+                }),
+            {
+                initialProps: { folders: initialFolders },
+            }
+        );
 
         vi.clearAllMocks();
 
         rerender({
-            folders: [
-                ...initialFolders,
-                { id: '2', path: '/test2', isActive: true, imageCount: 0, initialScanPending: true }
-            ]
+            folders: [...initialFolders, { id: '2', path: '/test2', isActive: true, imageCount: 0, initialScanPending: true }],
         });
 
         expect(mockOnScan).not.toHaveBeenCalled();
@@ -217,21 +233,23 @@ describe('useFolderMonitor', () => {
     });
 
     it('does not restart startup scanning for the first queued folder added after an empty startup', () => {
-        const { rerender } = renderHook(({ folders }) => useFolderMonitor({
-            isLoaded: true,
-            monitoredFolders: folders,
-            onScan: mockOnScan,
-            addToast: mockAddToast,
-            handleImportPaths: vi.fn(),
-            refreshMetadata: vi.fn()
-        }), {
-            initialProps: { folders: [] as MonitoredFolder[] }
-        });
+        const { rerender } = renderHook(
+            ({ folders }) =>
+                useFolderMonitor({
+                    isLoaded: true,
+                    monitoredFolders: folders,
+                    onScan: mockOnScan,
+                    addToast: mockAddToast,
+                    handleImportPaths: vi.fn(),
+                    refreshMetadata: vi.fn(),
+                }),
+            {
+                initialProps: { folders: [] as MonitoredFolder[] },
+            }
+        );
 
         rerender({
-            folders: [
-                { id: 'queued', path: '/queued', isActive: true, imageCount: 0, initialScanPending: true }
-            ]
+            folders: [{ id: 'queued', path: '/queued', isActive: true, imageCount: 0, initialScanPending: true }],
         });
 
         expect(mockOnScan).not.toHaveBeenCalled();
@@ -240,24 +258,25 @@ describe('useFolderMonitor', () => {
 
     it('should not auto-scan newly added folders whose initial import was cancelled', () => {
         const initialFolders: MonitoredFolder[] = [{ id: '1', path: '/test1', isActive: true, imageCount: 0 }];
-        const { rerender } = renderHook(({ folders }) => useFolderMonitor({
-            isLoaded: true,
-            monitoredFolders: folders,
-            onScan: mockOnScan,
-            addToast: mockAddToast,
-            handleImportPaths: vi.fn(),
-            refreshMetadata: vi.fn()
-        }), {
-            initialProps: { folders: initialFolders }
-        });
+        const { rerender } = renderHook(
+            ({ folders }) =>
+                useFolderMonitor({
+                    isLoaded: true,
+                    monitoredFolders: folders,
+                    onScan: mockOnScan,
+                    addToast: mockAddToast,
+                    handleImportPaths: vi.fn(),
+                    refreshMetadata: vi.fn(),
+                }),
+            {
+                initialProps: { folders: initialFolders },
+            }
+        );
 
         vi.clearAllMocks();
 
         rerender({
-            folders: [
-                ...initialFolders,
-                { id: '2', path: '/test2', isActive: true, imageCount: 0, initialScanCancelled: true }
-            ]
+            folders: [...initialFolders, { id: '2', path: '/test2', isActive: true, imageCount: 0, initialScanCancelled: true }],
         });
 
         expect(mockOnScan).not.toHaveBeenCalled();
@@ -265,16 +284,20 @@ describe('useFolderMonitor', () => {
     });
 
     it('should detect startup scan (prevFolders empty)', () => {
-        const { rerender } = renderHook(({ folders, isLoaded }) => useFolderMonitor({
-            isLoaded,
-            monitoredFolders: folders,
-            onScan: mockOnScan,
-            addToast: mockAddToast,
-            handleImportPaths: vi.fn(),
-            refreshMetadata: vi.fn()
-        }), {
-            initialProps: { folders: [] as MonitoredFolder[], isLoaded: false }
-        });
+        const { rerender } = renderHook(
+            ({ folders, isLoaded }) =>
+                useFolderMonitor({
+                    isLoaded,
+                    monitoredFolders: folders,
+                    onScan: mockOnScan,
+                    addToast: mockAddToast,
+                    handleImportPaths: vi.fn(),
+                    refreshMetadata: vi.fn(),
+                }),
+            {
+                initialProps: { folders: [] as MonitoredFolder[], isLoaded: false },
+            }
+        );
 
         // Set loaded and add folder
         rerender({ folders: [{ id: '1', path: '/test', isActive: true, imageCount: 0 }], isLoaded: true });
@@ -287,17 +310,19 @@ describe('useFolderMonitor', () => {
     it('skips cancelled initial imports during startup scans', async () => {
         const handleImportPaths = vi.fn();
 
-        renderHook(() => useFolderMonitor({
-            isLoaded: true,
-            monitoredFolders: [
-                { id: 'watch-1', path: 'C:/cancelled', isActive: true, imageCount: 0, initialScanCancelled: true },
-                { id: 'watch-2', path: 'C:/ready', isActive: true, imageCount: 0 }
-            ],
-            onScan: mockOnScan,
-            addToast: mockAddToast,
-            handleImportPaths,
-            refreshMetadata: vi.fn()
-        }));
+        renderHook(() =>
+            useFolderMonitor({
+                isLoaded: true,
+                monitoredFolders: [
+                    { id: 'watch-1', path: 'C:/cancelled', isActive: true, imageCount: 0, initialScanCancelled: true },
+                    { id: 'watch-2', path: 'C:/ready', isActive: true, imageCount: 0 },
+                ],
+                onScan: mockOnScan,
+                addToast: mockAddToast,
+                handleImportPaths,
+                refreshMetadata: vi.fn(),
+            })
+        );
 
         await waitFor(() => {
             expect(mockOnScan).toHaveBeenCalledTimes(1);
@@ -309,24 +334,26 @@ describe('useFolderMonitor', () => {
     it('marks startup full-scan cancellation as an initial import cancellation', async () => {
         const folders: MonitoredFolder[] = [
             { id: 'watch-1', path: 'C:/watch-a', isActive: true, imageCount: 0 },
-            { id: 'watch-2', path: 'C:/watch-b', isActive: true, imageCount: 0 }
+            { id: 'watch-2', path: 'C:/watch-b', isActive: true, imageCount: 0 },
         ];
         useSettingsStore.setState({
             settings: {
                 ...baseSettings,
-                monitoredFolders: folders
-            }
+                monitoredFolders: folders,
+            },
         });
         mockOnScan.mockResolvedValue(cancelledImportResult);
 
-        renderHook(() => useFolderMonitor({
-            isLoaded: true,
-            monitoredFolders: folders,
-            onScan: mockOnScan,
-            addToast: mockAddToast,
-            handleImportPaths: vi.fn(),
-            refreshMetadata: vi.fn()
-        }));
+        renderHook(() =>
+            useFolderMonitor({
+                isLoaded: true,
+                monitoredFolders: folders,
+                onScan: mockOnScan,
+                addToast: mockAddToast,
+                handleImportPaths: vi.fn(),
+                refreshMetadata: vi.fn(),
+            })
+        );
 
         await waitFor(() => {
             expect(useSettingsStore.getState().settings.monitoredFolders[0].initialScanCancelled).toBe(true);
@@ -348,32 +375,36 @@ describe('useFolderMonitor', () => {
                 hypernetworks: [],
                 controlNets: [],
                 ipAdapters: [],
-                tools: []
+                tools: [],
             },
             wasCancelled: false,
             completedSourcePaths: [],
-            cancelledSourcePaths: []
+            cancelledSourcePaths: [],
         });
         const refreshMetadata = vi.fn().mockResolvedValue(undefined);
         mocks.scanDirectorySince.mockResolvedValueOnce({
             status: 'ok',
-            data: [{ path: 'C:/watch/new.png', modified: 100, size: 10 }]
+            data: [{ path: 'C:/watch/new.png', modified: 100, size: 10 }],
         });
 
-        renderHook(() => useFolderMonitor({
-            isLoaded: true,
-            monitoredFolders: [{
-                id: 'watch-1',
-                path: 'C:/watch',
-                isActive: true,
-                imageCount: 0,
-                lastScanned: 10
-            }],
-            onScan: mockOnScan,
-            addToast: mockAddToast,
-            handleImportPaths,
-            refreshMetadata
-        }));
+        renderHook(() =>
+            useFolderMonitor({
+                isLoaded: true,
+                monitoredFolders: [
+                    {
+                        id: 'watch-1',
+                        path: 'C:/watch',
+                        isActive: true,
+                        imageCount: 0,
+                        lastScanned: 10,
+                    },
+                ],
+                onScan: mockOnScan,
+                addToast: mockAddToast,
+                handleImportPaths,
+                refreshMetadata,
+            })
+        );
 
         await waitFor(() => {
             expect(handleImportPaths).toHaveBeenCalledWith(
@@ -384,23 +415,116 @@ describe('useFolderMonitor', () => {
                     skipStateManagement: true,
                     forceRescan: true,
                     waitForStableFiles: true,
-                    deferFacetCacheRefresh: true
+                    deferFacetCacheRefresh: true,
                 })
             );
         });
 
         await waitFor(() => {
-            expect(mocks.refreshStartupFacetCache).toHaveBeenCalledWith(expect.objectContaining({
-                source: 'folder',
-                totalProcessed: 1,
-                touchedFacetTypes: ['loras'],
-                touchedFacetResources: expect.objectContaining({
-                    loras: ['CinematicDetail']
+            expect(mocks.refreshStartupFacetCache).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    source: 'folder',
+                    totalProcessed: 1,
+                    touchedFacetTypes: ['loras'],
+                    touchedFacetResources: expect.objectContaining({
+                        loras: ['CinematicDetail'],
+                    }),
                 })
-            }));
+            );
         });
         expect(refreshMetadata).toHaveBeenCalled();
         expect(mockOnScan).not.toHaveBeenCalled();
+    });
+
+    describe('startup catch-up and the owner cache (#430, #426)', () => {
+        const folder: MonitoredFolder = { id: 'watch-1', path: 'C:/watch', isActive: true, imageCount: 0, lastScanned: 10 };
+        const renderCatchUp = (overrides: Partial<Parameters<typeof useFolderMonitor>[0]>) => {
+            mocks.scanDirectorySince.mockResolvedValueOnce({
+                status: 'ok',
+                data: [{ path: 'C:/watch/new.png', modified: 100, size: 10 }],
+            });
+            const props = {
+                isLoaded: true,
+                monitoredFolders: [folder],
+                onScan: mockOnScan,
+                addToast: mockAddToast,
+                handleImportPaths: vi.fn().mockResolvedValue(completedImportResult),
+                refreshMetadata: vi.fn().mockResolvedValue(undefined),
+                invokeAiPath: 'D:/Invoke',
+                startInvokeSync: vi.fn().mockResolvedValue({ status: 'completed' }),
+                ...overrides,
+            };
+            renderHook(() => useFolderMonitor(props));
+            return props;
+        };
+
+        it('imports nothing until the startup cache repair has settled', async () => {
+            let settleRepair!: () => void;
+            const waitForOwnerCacheRepair = vi.fn(() => new Promise<void>((resolve) => (settleRepair = resolve)));
+            const props = renderCatchUp({ waitForOwnerCacheRepair, repairOwnerCacheAfterImport: vi.fn().mockResolvedValue(true) });
+
+            await waitFor(() => expect(waitForOwnerCacheRepair).toHaveBeenCalledOnce());
+            // An import now would bump the cache generation and make the running repair start over.
+            expect(props.handleImportPaths).not.toHaveBeenCalled();
+            expect(props.startInvokeSync).not.toHaveBeenCalled();
+
+            await act(async () => settleRepair());
+            await waitFor(() => expect(props.startInvokeSync).toHaveBeenCalledWith({ mode: 'startup' }));
+            expect(props.handleImportPaths).toHaveBeenCalledOnce();
+        });
+
+        it('commits the owner cache after the import run has ended, so the next start restores it', async () => {
+            let runActiveDuringRepair: boolean | undefined;
+            const repairOwnerCacheAfterImport = vi.fn(async () => {
+                runActiveDuringRepair = useLibraryStore.getState().isImporting;
+                return true;
+            });
+            const props = renderCatchUp({ waitForOwnerCacheRepair: vi.fn().mockResolvedValue(undefined), repairOwnerCacheAfterImport });
+
+            await waitFor(() => expect(props.startInvokeSync).toHaveBeenCalled());
+            expect(repairOwnerCacheAfterImport).toHaveBeenCalledOnce();
+            // The dock's import entry is finished, so it cannot offer Cancel for the filter refresh.
+            expect(runActiveDuringRepair).toBe(false);
+            expect(mocks.refreshStartupFacetCache).not.toHaveBeenCalled();
+            expect(props.refreshMetadata).toHaveBeenCalled();
+        });
+
+        // #603: the startup run stays open through the library refresh, and the dock shows it, not "Importing N / N".
+        it('shows the startup refresh phase while the imported files refresh', async () => {
+            const refresh = deferred();
+            const handleImportPaths = vi.fn().mockImplementation(async (_paths, _variant, options) => {
+                options.onProgress(1);
+                options.onRefreshStart?.();
+                await refresh.promise;
+                return completedImportResult;
+            });
+            const props = renderCatchUp({ handleImportPaths, waitForOwnerCacheRepair: vi.fn().mockResolvedValue(undefined) });
+
+            try {
+                await waitFor(() => expect(handleImportPaths).toHaveBeenCalledOnce());
+                expect(useLibraryStore.getState()).toEqual(
+                    expect.objectContaining({
+                        isImporting: true,
+                        importRunOwner: 'startup-folder-catchup',
+                        importProgress: expect.objectContaining({ message: 'Startup: Refreshing library...', phase: 'refreshing' }),
+                    })
+                );
+            } finally {
+                await act(async () => refresh.resolve(undefined));
+            }
+            await waitFor(() => expect(props.startInvokeSync).toHaveBeenCalled());
+            expect(useLibraryStore.getState().isImporting).toBe(false);
+        });
+
+        it('falls back to the plain filter refresh when the owner cache cannot be committed', async () => {
+            const props = renderCatchUp({
+                waitForOwnerCacheRepair: vi.fn().mockResolvedValue(undefined),
+                repairOwnerCacheAfterImport: vi.fn().mockResolvedValue(false),
+            });
+
+            await waitFor(() => expect(props.startInvokeSync).toHaveBeenCalled());
+            expect(mocks.refreshStartupFacetCache).toHaveBeenCalledWith(expect.objectContaining({ source: 'folder' }));
+        });
     });
 
     it('passes one parent abort signal through aggregated startup imports and stops after cancellation', async () => {
@@ -420,47 +544,49 @@ describe('useFolderMonitor', () => {
                     hypernetworks: [],
                     controlNets: [],
                     ipAdapters: [],
-                    tools: []
+                    tools: [],
                 },
                 wasCancelled: true,
                 completedSourcePaths: [],
-                cancelledSourcePaths: []
+                cancelledSourcePaths: [],
             };
         });
         const refreshMetadata = vi.fn().mockResolvedValue(undefined);
         mocks.scanDirectorySince
             .mockResolvedValueOnce({
                 status: 'ok',
-                data: [{ path: 'C:/watch-a/new.png', modified: 100, size: 10 }]
+                data: [{ path: 'C:/watch-a/new.png', modified: 100, size: 10 }],
             })
             .mockResolvedValueOnce({
                 status: 'ok',
-                data: [{ path: 'C:/watch-b/new.png', modified: 100, size: 10 }]
+                data: [{ path: 'C:/watch-b/new.png', modified: 100, size: 10 }],
             });
 
-        renderHook(() => useFolderMonitor({
-            isLoaded: true,
-            monitoredFolders: [
-                {
-                    id: 'watch-1',
-                    path: 'C:/watch-a',
-                    isActive: true,
-                    imageCount: 0,
-                    lastScanned: 10
-                },
-                {
-                    id: 'watch-2',
-                    path: 'C:/watch-b',
-                    isActive: true,
-                    imageCount: 0,
-                    lastScanned: 10
-                }
-            ],
-            onScan: mockOnScan,
-            addToast: mockAddToast,
-            handleImportPaths,
-            refreshMetadata
-        }));
+        renderHook(() =>
+            useFolderMonitor({
+                isLoaded: true,
+                monitoredFolders: [
+                    {
+                        id: 'watch-1',
+                        path: 'C:/watch-a',
+                        isActive: true,
+                        imageCount: 0,
+                        lastScanned: 10,
+                    },
+                    {
+                        id: 'watch-2',
+                        path: 'C:/watch-b',
+                        isActive: true,
+                        imageCount: 0,
+                        lastScanned: 10,
+                    },
+                ],
+                onScan: mockOnScan,
+                addToast: mockAddToast,
+                handleImportPaths,
+                refreshMetadata,
+            })
+        );
 
         await waitFor(() => {
             expect(handleImportPaths).toHaveBeenCalledTimes(1);
@@ -474,7 +600,7 @@ describe('useFolderMonitor', () => {
                 mode: 'startup',
                 abortSignal: firstAbortSignal,
                 skipStateManagement: true,
-                forceRescan: true
+                forceRescan: true,
             })
         );
         expect(mocks.refreshStartupFacetCache).not.toHaveBeenCalled();
@@ -483,11 +609,11 @@ describe('useFolderMonitor', () => {
 
     it('uses stable startup progress for aggregated imports', async () => {
         const progressMessages: Array<{ message?: string; detail?: string }> = [];
-        const unsubscribe = useLibraryStore.subscribe(state => {
+        const unsubscribe = useLibraryStore.subscribe((state) => {
             if (state.importProgress) {
                 progressMessages.push({
                     message: state.importProgress.message,
-                    detail: state.importProgress.detail
+                    detail: state.importProgress.detail,
                 });
             }
         });
@@ -506,58 +632,62 @@ describe('useFolderMonitor', () => {
                     hypernetworks: [],
                     controlNets: [],
                     ipAdapters: [],
-                    tools: []
+                    tools: [],
                 },
                 wasCancelled: false,
                 completedSourcePaths: [],
-                cancelledSourcePaths: []
+                cancelledSourcePaths: [],
             };
         });
         mocks.scanDirectorySince
             .mockResolvedValueOnce({
                 status: 'ok',
-                data: [{ path: 'C:/watch-a/new.png', modified: 100, size: 10 }]
+                data: [{ path: 'C:/watch-a/new.png', modified: 100, size: 10 }],
             })
             .mockResolvedValueOnce({
                 status: 'ok',
-                data: [{ path: 'C:/watch-b/new.png', modified: 100, size: 10 }]
+                data: [{ path: 'C:/watch-b/new.png', modified: 100, size: 10 }],
             });
 
         try {
-            renderHook(() => useFolderMonitor({
-                isLoaded: true,
-                monitoredFolders: [
-                    {
-                        id: 'watch-1',
-                        path: 'C:/watch-a',
-                        isActive: true,
-                        imageCount: 0,
-                        lastScanned: 10
-                    },
-                    {
-                        id: 'watch-2',
-                        path: 'C:/watch-b',
-                        isActive: true,
-                        imageCount: 0,
-                        lastScanned: 20
-                    }
-                ],
-                onScan: mockOnScan,
-                addToast: mockAddToast,
-                handleImportPaths,
-                refreshMetadata: vi.fn()
-            }));
+            renderHook(() =>
+                useFolderMonitor({
+                    isLoaded: true,
+                    monitoredFolders: [
+                        {
+                            id: 'watch-1',
+                            path: 'C:/watch-a',
+                            isActive: true,
+                            imageCount: 0,
+                            lastScanned: 10,
+                        },
+                        {
+                            id: 'watch-2',
+                            path: 'C:/watch-b',
+                            isActive: true,
+                            imageCount: 0,
+                            lastScanned: 20,
+                        },
+                    ],
+                    onScan: mockOnScan,
+                    addToast: mockAddToast,
+                    handleImportPaths,
+                    refreshMetadata: vi.fn(),
+                })
+            );
 
             await waitFor(() => {
                 expect(handleImportPaths).toHaveBeenCalledTimes(2);
             });
 
-            expect(progressMessages).toEqual(expect.arrayContaining([
-                { message: 'Startup: Importing images from 2 folders...', detail: undefined },
-                { message: 'Startup: Importing images from 2 folders...', detail: 'Folder 1 of 2' },
-                { message: 'Startup: Importing images from 2 folders...', detail: 'Folder 2 of 2' }
-            ]));
-            expect(progressMessages.some(progress => progress.message === 'Extracting Metadata')).toBe(false);
+            expect(progressMessages).toEqual(
+                expect.arrayContaining([
+                    { message: 'Startup: Importing media from 2 folders...', detail: undefined },
+                    { message: 'Startup: Importing media from 2 folders...', detail: 'Folder 1 of 2' },
+                    { message: 'Startup: Importing media from 2 folders...', detail: 'Folder 2 of 2' },
+                ])
+            );
+            expect(progressMessages.some((progress) => progress.message === 'Extracting Metadata')).toBe(false);
         } finally {
             unsubscribe();
         }
@@ -567,22 +697,24 @@ describe('useFolderMonitor', () => {
         mockOnScan.mockResolvedValue(cancelledImportResult);
         const handleImportPaths = vi.fn();
 
-        renderHook(() => useFolderMonitor({
-            isLoaded: true,
-            monitoredFolders: [
-                { id: 'watch-1', path: 'C:/watch-a', isActive: true, imageCount: 0 },
-                { id: 'watch-2', path: 'C:/watch-b', isActive: true, imageCount: 0 }
-            ],
-            onScan: mockOnScan,
-            addToast: mockAddToast,
-            handleImportPaths,
-            refreshMetadata: vi.fn()
-        }));
+        renderHook(() =>
+            useFolderMonitor({
+                isLoaded: true,
+                monitoredFolders: [
+                    { id: 'watch-1', path: 'C:/watch-a', isActive: true, imageCount: 0 },
+                    { id: 'watch-2', path: 'C:/watch-b', isActive: true, imageCount: 0 },
+                ],
+                onScan: mockOnScan,
+                addToast: mockAddToast,
+                handleImportPaths,
+                refreshMetadata: vi.fn(),
+            })
+        );
 
         await waitFor(() => {
             expect(mockOnScan).toHaveBeenCalledTimes(1);
         });
-        await new Promise(resolve => setTimeout(resolve, 0));
+        await new Promise((resolve) => setTimeout(resolve, 0));
 
         expect(mockOnScan).toHaveBeenCalledWith([{ path: 'C:/watch-a', variant: undefined }], { mode: 'startup' });
         expect(handleImportPaths).not.toHaveBeenCalled();
@@ -592,38 +724,40 @@ describe('useFolderMonitor', () => {
         mockOnScan.mockResolvedValue(cancelledImportResult);
         mocks.scanDirectorySince.mockResolvedValueOnce({
             status: 'ok',
-            data: [{ path: 'C:/watch-a/new.png', modified: 100, size: 10 }]
+            data: [{ path: 'C:/watch-a/new.png', modified: 100, size: 10 }],
         });
         const handleImportPaths = vi.fn();
         const refreshMetadata = vi.fn().mockResolvedValue(undefined);
 
-        renderHook(() => useFolderMonitor({
-            isLoaded: true,
-            monitoredFolders: [
-                {
-                    id: 'watch-1',
-                    path: 'C:/watch-a',
-                    isActive: true,
-                    imageCount: 0,
-                    lastScanned: 10
-                },
-                {
-                    id: 'watch-2',
-                    path: 'C:/watch-b',
-                    isActive: true,
-                    imageCount: 0
-                }
-            ],
-            onScan: mockOnScan,
-            addToast: mockAddToast,
-            handleImportPaths,
-            refreshMetadata
-        }));
+        renderHook(() =>
+            useFolderMonitor({
+                isLoaded: true,
+                monitoredFolders: [
+                    {
+                        id: 'watch-1',
+                        path: 'C:/watch-a',
+                        isActive: true,
+                        imageCount: 0,
+                        lastScanned: 10,
+                    },
+                    {
+                        id: 'watch-2',
+                        path: 'C:/watch-b',
+                        isActive: true,
+                        imageCount: 0,
+                    },
+                ],
+                onScan: mockOnScan,
+                addToast: mockAddToast,
+                handleImportPaths,
+                refreshMetadata,
+            })
+        );
 
         await waitFor(() => {
             expect(mockOnScan).toHaveBeenCalledWith([{ path: 'C:/watch-b', variant: undefined }], { mode: 'startup' });
         });
-        await new Promise(resolve => setTimeout(resolve, 0));
+        await new Promise((resolve) => setTimeout(resolve, 0));
 
         expect(handleImportPaths).not.toHaveBeenCalled();
         expect(mocks.refreshStartupFacetCache).not.toHaveBeenCalled();
@@ -636,24 +770,28 @@ describe('useFolderMonitor', () => {
         mockOnScan.mockResolvedValue(cancelledImportResult);
         const initialProps = {
             folders: [] as MonitoredFolder[],
-            invokeAiPath: 'C:/invokeai'
+            invokeAiPath: 'C:/invokeai',
         };
 
-        const { rerender } = renderHook(({ folders, invokeAiPath }) => useFolderMonitor({
-            isLoaded: true,
-            monitoredFolders: folders,
-            onScan: mockOnScan,
-            addToast: mockAddToast,
-            handleImportPaths,
-            refreshMetadata,
-            invokeAiPath
-        }), { initialProps });
+        const { rerender } = renderHook(
+            ({ folders, invokeAiPath }) =>
+                useFolderMonitor({
+                    isLoaded: true,
+                    monitoredFolders: folders,
+                    onScan: mockOnScan,
+                    addToast: mockAddToast,
+                    handleImportPaths,
+                    refreshMetadata,
+                    invokeAiPath,
+                }),
+            { initialProps }
+        );
 
-        await new Promise(resolve => setTimeout(resolve, 0));
+        await new Promise((resolve) => setTimeout(resolve, 0));
         vi.clearAllMocks();
         mocks.scanDirectorySince.mockResolvedValueOnce({
             status: 'ok',
-            data: [{ path: 'C:/watch-a/new.png', modified: 100, size: 10 }]
+            data: [{ path: 'C:/watch-a/new.png', modified: 100, size: 10 }],
         });
 
         rerender({
@@ -663,17 +801,17 @@ describe('useFolderMonitor', () => {
                     path: 'C:/watch-a',
                     isActive: true,
                     imageCount: 0,
-                    lastScanned: 10
+                    lastScanned: 10,
                 },
                 {
                     id: 'watch-2',
                     path: 'C:/watch-b',
                     isActive: true,
                     imageCount: 0,
-                    initialScanPending: true
-                }
+                    initialScanPending: true,
+                },
             ],
-            invokeAiPath: 'C:/invokeai'
+            invokeAiPath: 'C:/invokeai',
         });
 
         useLibraryStore.setState({ isLiveWatching: true });
@@ -681,7 +819,7 @@ describe('useFolderMonitor', () => {
         await waitFor(() => {
             expect(mockOnScan).toHaveBeenCalledWith([{ path: 'C:/watch-b', variant: undefined }], { mode: 'background' });
         });
-        await new Promise(resolve => setTimeout(resolve, 0));
+        await new Promise((resolve) => setTimeout(resolve, 0));
 
         expect(handleImportPaths).not.toHaveBeenCalled();
         expect(refreshMetadata).not.toHaveBeenCalled();
@@ -689,11 +827,11 @@ describe('useFolderMonitor', () => {
 
     it('uses stable catch-up progress for aggregated imports', async () => {
         const progressMessages: Array<{ message?: string; detail?: string }> = [];
-        const unsubscribe = useLibraryStore.subscribe(state => {
+        const unsubscribe = useLibraryStore.subscribe((state) => {
             if (state.importProgress) {
                 progressMessages.push({
                     message: state.importProgress.message,
-                    detail: state.importProgress.detail
+                    detail: state.importProgress.detail,
                 });
             }
         });
@@ -712,39 +850,43 @@ describe('useFolderMonitor', () => {
                     hypernetworks: [],
                     controlNets: [],
                     ipAdapters: [],
-                    tools: []
+                    tools: [],
                 },
                 wasCancelled: false,
                 completedSourcePaths: [],
-                cancelledSourcePaths: []
+                cancelledSourcePaths: [],
             };
         });
         const refreshMetadata = vi.fn().mockResolvedValue(undefined);
         const initialProps = {
             folders: [] as MonitoredFolder[],
-            invokeAiPath: 'C:/invokeai'
+            invokeAiPath: 'C:/invokeai',
         };
 
-        const { rerender } = renderHook(({ folders, invokeAiPath }) => useFolderMonitor({
-            isLoaded: true,
-            monitoredFolders: folders,
-            onScan: mockOnScan,
-            addToast: mockAddToast,
-            handleImportPaths,
-            refreshMetadata,
-            invokeAiPath
-        }), { initialProps });
+        const { rerender } = renderHook(
+            ({ folders, invokeAiPath }) =>
+                useFolderMonitor({
+                    isLoaded: true,
+                    monitoredFolders: folders,
+                    onScan: mockOnScan,
+                    addToast: mockAddToast,
+                    handleImportPaths,
+                    refreshMetadata,
+                    invokeAiPath,
+                }),
+            { initialProps }
+        );
 
-        await new Promise(resolve => setTimeout(resolve, 0));
+        await new Promise((resolve) => setTimeout(resolve, 0));
         vi.clearAllMocks();
         mocks.scanDirectorySince
             .mockResolvedValueOnce({
                 status: 'ok',
-                data: [{ path: 'C:/watch-a/new.png', modified: 100, size: 10 }]
+                data: [{ path: 'C:/watch-a/new.png', modified: 100, size: 10 }],
             })
             .mockResolvedValueOnce({
                 status: 'ok',
-                data: [{ path: 'C:/watch-b/new.png', modified: 100, size: 10 }]
+                data: [{ path: 'C:/watch-b/new.png', modified: 100, size: 10 }],
             });
 
         try {
@@ -755,17 +897,17 @@ describe('useFolderMonitor', () => {
                         path: 'C:/watch-a',
                         isActive: true,
                         imageCount: 0,
-                        lastScanned: 10
+                        lastScanned: 10,
                     },
                     {
                         id: 'watch-2',
                         path: 'C:/watch-b',
                         isActive: true,
                         imageCount: 0,
-                        lastScanned: 20
-                    }
+                        lastScanned: 20,
+                    },
                 ],
-                invokeAiPath: 'C:/invokeai'
+                invokeAiPath: 'C:/invokeai',
             });
 
             useLibraryStore.setState({ isLiveWatching: true });
@@ -774,15 +916,134 @@ describe('useFolderMonitor', () => {
                 expect(handleImportPaths).toHaveBeenCalledTimes(2);
             });
 
-            expect(progressMessages).toEqual(expect.arrayContaining([
-                { message: 'Catch-up: Importing images from 2 folders...', detail: undefined },
-                { message: 'Catch-up: Importing images from 2 folders...', detail: 'Folder 1 of 2' },
-                { message: 'Catch-up: Importing images from 2 folders...', detail: 'Folder 2 of 2' }
-            ]));
-            expect(progressMessages.some(progress => progress.message === 'Extracting Metadata')).toBe(false);
+            expect(progressMessages).toEqual(
+                expect.arrayContaining([
+                    { message: 'Catch-up: Importing media from 2 folders...', detail: undefined },
+                    { message: 'Catch-up: Importing media from 2 folders...', detail: 'Folder 1 of 2' },
+                    { message: 'Catch-up: Importing media from 2 folders...', detail: 'Folder 2 of 2' },
+                ])
+            );
+            expect(progressMessages.some((progress) => progress.message === 'Extracting Metadata')).toBe(false);
         } finally {
             unsubscribe();
         }
+    });
+
+    // #603: the catch-up run stays open through each folder's library refresh (it holds off other imports), but
+    // the dock shows the refresh rather than "Importing N / N", and the next folder's import takes the dock back.
+    it('shows the refresh phase while a catch-up folder refreshes, then the next folder import', async () => {
+        const refreshes = [deferred(), deferred()];
+        const handleImportPaths = vi.fn().mockImplementation(async (_paths, _variant, options) => {
+            const call = handleImportPaths.mock.calls.length - 1;
+            options.onProgress(0);
+            options.onProgress(1);
+            options.onRefreshStart?.();
+            await refreshes[call].promise;
+            return completedImportResult;
+        });
+        const folders: MonitoredFolder[] = [
+            { id: 'watch-1', path: 'C:/watch-a', isActive: true, imageCount: 0, lastScanned: 10 },
+            { id: 'watch-2', path: 'C:/watch-b', isActive: true, imageCount: 0, lastScanned: 20 },
+        ];
+        useSettingsStore.setState({ settings: { ...baseSettings, monitoredFolders: folders } });
+        const { rerender } = renderHook(
+            ({ monitored }) =>
+                useFolderMonitor({
+                    isLoaded: true,
+                    monitoredFolders: monitored,
+                    onScan: mockOnScan,
+                    addToast: mockAddToast,
+                    handleImportPaths,
+                    refreshMetadata: vi.fn().mockResolvedValue(undefined),
+                }),
+            { initialProps: { monitored: [] as MonitoredFolder[] } }
+        );
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        mocks.scanDirectorySince
+            .mockResolvedValueOnce({ status: 'ok', data: [{ path: 'C:/watch-a/new.png', modified: 100, size: 10 }] })
+            .mockResolvedValueOnce({ status: 'ok', data: [{ path: 'C:/watch-b/new.png', modified: 100, size: 10 }] });
+
+        rerender({ monitored: folders });
+        useLibraryStore.setState({ isLiveWatching: true });
+
+        try {
+            await waitFor(() => expect(handleImportPaths).toHaveBeenCalledTimes(1));
+            await waitFor(() => expect(useLibraryStore.getState().importProgress?.phase).toBe('refreshing'));
+            expect(useLibraryStore.getState()).toEqual(
+                expect.objectContaining({
+                    isImporting: true,
+                    importRunOwner: 'catch-up-folder-catchup',
+                    importProgress: expect.objectContaining({ message: 'Catch-up: Refreshing library...', mode: 'indeterminate' }),
+                })
+            );
+
+            await act(async () => refreshes[0].resolve(undefined));
+            await waitFor(() => expect(handleImportPaths).toHaveBeenCalledTimes(2));
+            await waitFor(() => expect(useLibraryStore.getState().importProgress?.phase).toBe('refreshing'));
+        } finally {
+            // Settle every refresh, so a failed assertion does not leave the catch-up run open for later tests.
+            await act(async () => refreshes.forEach((refresh) => refresh.resolve(undefined)));
+        }
+
+        await waitFor(() => expect(useLibraryStore.getState().isImporting).toBe(false));
+        // The #595 cursor rule is unchanged: each folder's cursor moves to the scan start once its files are written.
+        const cursors = useSettingsStore.getState().settings.monitoredFolders.map((folder) => folder.lastScanned);
+        expect(cursors.every((cursor) => (cursor ?? 0) > 20)).toBe(true);
+    });
+
+    it('lets the next catch-up folder import replace the refresh phase', async () => {
+        const secondImportStarted = deferred();
+        const releaseSecond = deferred();
+        let progressBeforeSecondImport: string | undefined;
+        const handleImportPaths = vi.fn().mockImplementation(async (_paths, _variant, options) => {
+            const call = handleImportPaths.mock.calls.length - 1;
+            if (call === 1) progressBeforeSecondImport = useLibraryStore.getState().importProgress?.message;
+            options.onProgress(0);
+            if (call === 0) {
+                options.onRefreshStart?.();
+                return completedImportResult;
+            }
+            secondImportStarted.resolve(undefined);
+            await releaseSecond.promise;
+            return completedImportResult;
+        });
+        const folders: MonitoredFolder[] = [
+            { id: 'watch-1', path: 'C:/watch-a', isActive: true, imageCount: 0, lastScanned: 10 },
+            { id: 'watch-2', path: 'C:/watch-b', isActive: true, imageCount: 0, lastScanned: 20 },
+        ];
+        const { rerender } = renderHook(
+            ({ monitored }) =>
+                useFolderMonitor({
+                    isLoaded: true,
+                    monitoredFolders: monitored,
+                    onScan: mockOnScan,
+                    addToast: mockAddToast,
+                    handleImportPaths,
+                    refreshMetadata: vi.fn().mockResolvedValue(undefined),
+                }),
+            { initialProps: { monitored: [] as MonitoredFolder[] } }
+        );
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        mocks.scanDirectorySince
+            .mockResolvedValueOnce({ status: 'ok', data: [{ path: 'C:/watch-a/new.png', modified: 100, size: 10 }] })
+            .mockResolvedValueOnce({ status: 'ok', data: [{ path: 'C:/watch-b/new.png', modified: 100, size: 10 }] });
+
+        rerender({ monitored: folders });
+        useLibraryStore.setState({ isLiveWatching: true });
+        try {
+            await act(async () => secondImportStarted.promise);
+
+            // Folder 1's refresh phase was on the dock when folder 2 began, and folder 2's import replaced it.
+            expect(progressBeforeSecondImport).toBe('Catch-up: Refreshing library...');
+            const state = useLibraryStore.getState();
+            expect(state.importProgress).toEqual(
+                expect.objectContaining({ message: 'Catch-up: Importing media from 2 folders...', detail: 'Folder 2 of 2' })
+            );
+            expect(state.importAbortController).not.toBeNull();
+        } finally {
+            await act(async () => releaseSecond.resolve(undefined));
+        }
+        await waitFor(() => expect(useLibraryStore.getState().isImporting).toBe(false));
     });
 
     it('passes background mode through queued catch-up incremental imports', async () => {
@@ -790,24 +1051,28 @@ describe('useFolderMonitor', () => {
         const refreshMetadata = vi.fn().mockResolvedValue(undefined);
         const initialProps = {
             folders: [] as MonitoredFolder[],
-            invokeAiPath: 'C:/invokeai'
+            invokeAiPath: 'C:/invokeai',
         };
 
-        const { rerender } = renderHook(({ folders, invokeAiPath }) => useFolderMonitor({
-            isLoaded: true,
-            monitoredFolders: folders,
-            onScan: mockOnScan,
-            addToast: mockAddToast,
-            handleImportPaths,
-            refreshMetadata,
-            invokeAiPath
-        }), { initialProps });
+        const { rerender } = renderHook(
+            ({ folders, invokeAiPath }) =>
+                useFolderMonitor({
+                    isLoaded: true,
+                    monitoredFolders: folders,
+                    onScan: mockOnScan,
+                    addToast: mockAddToast,
+                    handleImportPaths,
+                    refreshMetadata,
+                    invokeAiPath,
+                }),
+            { initialProps }
+        );
 
-        await new Promise(resolve => setTimeout(resolve, 0));
+        await new Promise((resolve) => setTimeout(resolve, 0));
         vi.clearAllMocks();
         mocks.scanDirectorySince.mockResolvedValueOnce({
             status: 'ok',
-            data: [{ path: 'C:/watch-a/new.png', modified: 100, size: 10 }]
+            data: [{ path: 'C:/watch-a/new.png', modified: 100, size: 10 }],
         });
 
         rerender({
@@ -817,10 +1082,10 @@ describe('useFolderMonitor', () => {
                     path: 'C:/watch-a',
                     isActive: true,
                     imageCount: 0,
-                    lastScanned: 10
-                }
+                    lastScanned: 10,
+                },
             ],
-            invokeAiPath: 'C:/invokeai'
+            invokeAiPath: 'C:/invokeai',
         });
 
         useLibraryStore.setState({ isLiveWatching: true });
@@ -833,7 +1098,7 @@ describe('useFolderMonitor', () => {
                     mode: 'background',
                     skipStateManagement: true,
                     forceRescan: true,
-                    waitForStableFiles: true
+                    waitForStableFiles: true,
                 })
             );
         });
@@ -846,20 +1111,24 @@ describe('useFolderMonitor', () => {
         const refreshMetadata = vi.fn().mockResolvedValue(undefined);
         const initialProps = {
             folders: [] as MonitoredFolder[],
-            invokeAiPath: 'C:/invokeai'
+            invokeAiPath: 'C:/invokeai',
         };
 
-        const { rerender } = renderHook(({ folders, invokeAiPath }) => useFolderMonitor({
-            isLoaded: true,
-            monitoredFolders: folders,
-            onScan: mockOnScan,
-            addToast: mockAddToast,
-            handleImportPaths,
-            refreshMetadata,
-            invokeAiPath
-        }), { initialProps });
+        const { rerender } = renderHook(
+            ({ folders, invokeAiPath }) =>
+                useFolderMonitor({
+                    isLoaded: true,
+                    monitoredFolders: folders,
+                    onScan: mockOnScan,
+                    addToast: mockAddToast,
+                    handleImportPaths,
+                    refreshMetadata,
+                    invokeAiPath,
+                }),
+            { initialProps }
+        );
 
-        await new Promise(resolve => setTimeout(resolve, 0));
+        await new Promise((resolve) => setTimeout(resolve, 0));
         vi.clearAllMocks();
 
         rerender({
@@ -869,14 +1138,14 @@ describe('useFolderMonitor', () => {
                     path: 'C:/watch-a',
                     isActive: true,
                     imageCount: 0,
-                    initialScanCancelled: true
-                }
+                    initialScanCancelled: true,
+                },
             ],
-            invokeAiPath: 'C:/invokeai'
+            invokeAiPath: 'C:/invokeai',
         });
 
         useLibraryStore.setState({ isLiveWatching: true });
-        await new Promise(resolve => setTimeout(resolve, 0));
+        await new Promise((resolve) => setTimeout(resolve, 0));
 
         expect(mockOnScan).not.toHaveBeenCalled();
         expect(handleImportPaths).not.toHaveBeenCalled();
@@ -887,33 +1156,89 @@ describe('useFolderMonitor', () => {
         const folders: MonitoredFolder[] = [
             { id: 'empty', path: 'C:/empty', isActive: true, imageCount: 0, lastScanned: 1 },
             { id: 'broken', path: 'C:/broken', isActive: true, imageCount: 0, lastScanned: 2 },
-            { id: 'full', path: 'C:/full', isActive: true, imageCount: 0 }
+            { id: 'full', path: 'C:/full', isActive: true, imageCount: 0 },
         ];
-        mocks.scanDirectorySince
-            .mockResolvedValueOnce({ status: 'ok', data: [] })
-            .mockRejectedValueOnce(new Error('scan failed'));
+        mocks.scanDirectorySince.mockResolvedValueOnce({ status: 'ok', data: [] }).mockRejectedValueOnce(new Error('scan failed'));
         mockOnScan.mockResolvedValue({
             ...completedImportResult,
-            completedSourcePaths: ['C:/full']
+            completedSourcePaths: ['C:/full'],
         });
         const startInvokeSync = vi.fn().mockRejectedValue(new Error('sync failed'));
         const updateFolderLastScanned = vi.spyOn(useSettingsStore.getState(), 'updateFolderLastScanned');
 
-        renderHook(() => useFolderMonitor({
-            isLoaded: true,
-            monitoredFolders: folders,
-            onScan: mockOnScan,
-            addToast: mockAddToast,
-            handleImportPaths: vi.fn(),
-            refreshMetadata: vi.fn(),
-            invokeAiPath: 'C:/invokeai',
-            startInvokeSync
-        }));
+        renderHook(() =>
+            useFolderMonitor({
+                isLoaded: true,
+                monitoredFolders: folders,
+                onScan: mockOnScan,
+                addToast: mockAddToast,
+                handleImportPaths: vi.fn(),
+                refreshMetadata: vi.fn(),
+                invokeAiPath: 'C:/invokeai',
+                startInvokeSync,
+            })
+        );
 
         await waitFor(() => expect(startInvokeSync).toHaveBeenCalledWith({ mode: 'startup' }));
         expect(updateFolderLastScanned).toHaveBeenCalledWith('empty', expect.any(Number));
         expect(updateFolderLastScanned).toHaveBeenCalledWith('full', expect.any(Number));
         expect(mockOnScan).toHaveBeenCalledWith([{ path: 'C:/full', variant: undefined }], { mode: 'startup' });
+    });
+
+    // Review of #402: a drive root scanned before #384 keeps its scan cursor, so every
+    // launch takes the incremental scan, which the scope check refuses and only logs.
+    const rootWarning = "Ambit can't scan a whole drive (D:/). In Settings → Connections → Folders, replace it with a subfolder.";
+
+    it('warns instead of incrementally scanning a monitored drive root at startup', async () => {
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        const startInvokeSync = vi.fn().mockResolvedValue({ status: 'completed' });
+
+        renderHook(() =>
+            useFolderMonitor({
+                isLoaded: true,
+                monitoredFolders: [
+                    { id: 'root', path: 'D:\\', isActive: true, imageCount: 0, lastScanned: 1 },
+                    { id: 'watch', path: 'C:/watch', isActive: true, imageCount: 0, lastScanned: 1 },
+                ],
+                onScan: mockOnScan,
+                addToast: mockAddToast,
+                handleImportPaths: vi.fn(),
+                refreshMetadata: vi.fn(),
+                invokeAiPath: 'C:/invokeai',
+                startInvokeSync,
+            })
+        );
+
+        await waitFor(() => expect(startInvokeSync).toHaveBeenCalled());
+        expect(mockAddToast).toHaveBeenCalledWith(rootWarning, 'warning');
+        expect(mocks.scanDirectorySince.mock.calls.map(([path]) => path)).toEqual(['C:/watch']);
+        warn.mockRestore();
+    });
+
+    it('warns instead of incrementally scanning a monitored drive root during Live Watch catch-up', async () => {
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        const { rerender } = renderHook(
+            ({ folders }) =>
+                useFolderMonitor({
+                    isLoaded: true,
+                    monitoredFolders: folders,
+                    onScan: mockOnScan,
+                    addToast: mockAddToast,
+                    handleImportPaths: vi.fn(),
+                    refreshMetadata: vi.fn(),
+                    invokeAiPath: 'C:/invokeai',
+                }),
+            { initialProps: { folders: [] as MonitoredFolder[] } }
+        );
+
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        vi.clearAllMocks();
+        rerender({ folders: [{ id: 'root', path: 'D:/', isActive: true, imageCount: 0, lastScanned: 10 }] });
+        useLibraryStore.setState({ isLiveWatching: true });
+
+        await waitFor(() => expect(mockAddToast).toHaveBeenCalledWith(rootWarning, 'warning'));
+        expect(mocks.scanDirectorySince).not.toHaveBeenCalled();
+        warn.mockRestore();
     });
 
     it.each([
@@ -927,16 +1252,18 @@ describe('useFolderMonitor', () => {
         const startInvokeSync = vi.fn().mockResolvedValue(outcome);
 
         try {
-            renderHook(() => useFolderMonitor({
-                isLoaded: true,
-                monitoredFolders: [],
-                onScan: mockOnScan,
-                addToast: mockAddToast,
-                handleImportPaths: vi.fn(),
-                refreshMetadata: vi.fn(),
-                invokeAiPath: 'C:/invokeai',
-                startInvokeSync
-            }));
+            renderHook(() =>
+                useFolderMonitor({
+                    isLoaded: true,
+                    monitoredFolders: [],
+                    onScan: mockOnScan,
+                    addToast: mockAddToast,
+                    handleImportPaths: vi.fn(),
+                    refreshMetadata: vi.fn(),
+                    invokeAiPath: 'C:/invokeai',
+                    startInvokeSync,
+                })
+            );
 
             await waitFor(() => expect(startInvokeSync).toHaveBeenCalledWith({ mode: 'startup' }));
             await waitFor(() => expect(useLibraryStore.getState().isStartupCatchupPending).toBe(false));
@@ -945,15 +1272,17 @@ describe('useFolderMonitor', () => {
             const completeCall = consoleInfo.mock.calls.find(([message]) => message === '[Startup Catch-up] Workflow ended.');
             expect(invokeEndedCall).toBeDefined();
             expect(completeCall).toBeDefined();
-            expect(invokeEndedCall?.slice(1).every(value => typeof value === 'string')).toBe(true);
-            expect(completeCall?.slice(1).every(value => typeof value === 'string')).toBe(true);
+            expect(invokeEndedCall?.slice(1).every((value) => typeof value === 'string')).toBe(true);
+            expect(completeCall?.slice(1).every((value) => typeof value === 'string')).toBe(true);
             expect(invokeEndedCall?.join(' ')).toContain(`status=${status}`);
             expect(invokeEndedCall?.join(' ')).toContain(`successful=${status === 'completed'}`);
             expect(completeCall?.join(' ')).toContain(`status=${status}`);
             expect(completeCall?.join(' ')).toContain(`successful=${status === 'completed'}`);
             expect(JSON.stringify(consoleInfo.mock.calls)).not.toContain('private');
             expect(mocks.startDiagnostic).toHaveBeenCalledWith('invoke-catch-up');
-            expect(mocks.finishDiagnostic).toHaveBeenCalledWith(status === 'completed' ? 'completed' : status === 'failed' ? 'failed' : 'cancelled');
+            expect(mocks.finishDiagnostic).toHaveBeenCalledWith(
+                status === 'completed' ? 'completed' : status === 'failed' ? 'failed' : 'cancelled'
+            );
         } finally {
             consoleInfo.mockRestore();
         }
@@ -965,16 +1294,18 @@ describe('useFolderMonitor', () => {
         const startInvokeSync = vi.fn().mockRejectedValue(new Error('private rejection detail'));
 
         try {
-            renderHook(() => useFolderMonitor({
-                isLoaded: true,
-                monitoredFolders: [],
-                onScan: mockOnScan,
-                addToast: mockAddToast,
-                handleImportPaths: vi.fn(),
-                refreshMetadata: vi.fn(),
-                invokeAiPath: 'C:/invokeai',
-                startInvokeSync
-            }));
+            renderHook(() =>
+                useFolderMonitor({
+                    isLoaded: true,
+                    monitoredFolders: [],
+                    onScan: mockOnScan,
+                    addToast: mockAddToast,
+                    handleImportPaths: vi.fn(),
+                    refreshMetadata: vi.fn(),
+                    invokeAiPath: 'C:/invokeai',
+                    startInvokeSync,
+                })
+            );
 
             await waitFor(() => expect(startInvokeSync).toHaveBeenCalledWith({ mode: 'startup' }));
             await waitFor(() => expect(useLibraryStore.getState().isStartupCatchupPending).toBe(false));
@@ -986,7 +1317,7 @@ describe('useFolderMonitor', () => {
             expect(completeCall?.join(' ')).toContain('status=rejected');
             expect(mocks.finishDiagnostic).toHaveBeenCalledWith('failed');
             expect(completeCall?.join(' ')).toContain('successful=false');
-            expect(consoleError.mock.calls.every(call => call.every(value => typeof value === 'string'))).toBe(true);
+            expect(consoleError.mock.calls.every((call) => call.every((value) => typeof value === 'string'))).toBe(true);
             expect(JSON.stringify([...consoleInfo.mock.calls, ...consoleError.mock.calls])).not.toContain('private rejection detail');
         } finally {
             consoleInfo.mockRestore();
@@ -997,22 +1328,24 @@ describe('useFolderMonitor', () => {
     it('skips a startup incremental import when another owner holds the import run', async () => {
         mocks.scanDirectorySince.mockResolvedValue({
             status: 'ok',
-            data: [{ path: 'C:/watch/new.png', modified: 1, size: 1 }]
+            data: [{ path: 'C:/watch/new.png', modified: 1, size: 1 }],
         });
         useLibraryStore.setState({ isImporting: true, importRunId: 'existing', importRunOwner: 'manual' });
         const handleImportPaths = vi.fn();
 
-        renderHook(() => useFolderMonitor({
-            isLoaded: true,
-            monitoredFolders: [{ id: 'watch', path: 'C:/watch', isActive: true, imageCount: 0, lastScanned: 1 }],
-            onScan: mockOnScan,
-            addToast: mockAddToast,
-            handleImportPaths,
-            refreshMetadata: vi.fn()
-        }));
+        renderHook(() =>
+            useFolderMonitor({
+                isLoaded: true,
+                monitoredFolders: [{ id: 'watch', path: 'C:/watch', isActive: true, imageCount: 0, lastScanned: 1 }],
+                onScan: mockOnScan,
+                addToast: mockAddToast,
+                handleImportPaths,
+                refreshMetadata: vi.fn(),
+            })
+        );
 
         await waitFor(() => expect(mocks.scanDirectorySince).toHaveBeenCalled());
-        await new Promise(resolve => setTimeout(resolve, 0));
+        await new Promise((resolve) => setTimeout(resolve, 0));
         expect(handleImportPaths).not.toHaveBeenCalled();
     });
 
@@ -1025,17 +1358,19 @@ describe('useFolderMonitor', () => {
             return completedImportResult;
         });
 
-        renderHook(() => useFolderMonitor({
-            isLoaded: true,
-            monitoredFolders: [
-                { id: 'a', path: 'C:/a', isActive: true, imageCount: 0, lastScanned: 1 },
-                { id: 'b', path: 'C:/b', isActive: true, imageCount: 0, lastScanned: 1 }
-            ],
-            onScan: mockOnScan,
-            addToast: mockAddToast,
-            handleImportPaths,
-            refreshMetadata: vi.fn()
-        }));
+        renderHook(() =>
+            useFolderMonitor({
+                isLoaded: true,
+                monitoredFolders: [
+                    { id: 'a', path: 'C:/a', isActive: true, imageCount: 0, lastScanned: 1 },
+                    { id: 'b', path: 'C:/b', isActive: true, imageCount: 0, lastScanned: 1 },
+                ],
+                onScan: mockOnScan,
+                addToast: mockAddToast,
+                handleImportPaths,
+                refreshMetadata: vi.fn(),
+            })
+        );
 
         await waitFor(() => expect(handleImportPaths).toHaveBeenCalledTimes(1));
     });
@@ -1043,7 +1378,7 @@ describe('useFolderMonitor', () => {
     it('applies the startup facet refresh callback and contains refresh failures', async () => {
         mocks.scanDirectorySince.mockResolvedValue({
             status: 'ok',
-            data: [{ path: 'C:/watch/new.png', modified: 1, size: 1 }]
+            data: [{ path: 'C:/watch/new.png', modified: 1, size: 1 }],
         });
         mocks.refreshStartupFacetCache.mockImplementationOnce(async ({ onRefreshApplied }) => {
             onRefreshApplied();
@@ -1052,14 +1387,16 @@ describe('useFolderMonitor', () => {
         const versionBefore = useLibraryStore.getState().facetCacheVersion;
         const refreshMetadata = vi.fn();
 
-        renderHook(() => useFolderMonitor({
-            isLoaded: true,
-            monitoredFolders: [{ id: 'watch', path: 'C:/watch', isActive: true, imageCount: 0, lastScanned: 1 }],
-            onScan: mockOnScan,
-            addToast: mockAddToast,
-            handleImportPaths: vi.fn().mockResolvedValue(completedImportResult),
-            refreshMetadata
-        }));
+        renderHook(() =>
+            useFolderMonitor({
+                isLoaded: true,
+                monitoredFolders: [{ id: 'watch', path: 'C:/watch', isActive: true, imageCount: 0, lastScanned: 1 }],
+                onScan: mockOnScan,
+                addToast: mockAddToast,
+                handleImportPaths: vi.fn().mockResolvedValue(completedImportResult),
+                refreshMetadata,
+            })
+        );
 
         await waitFor(() => expect(useLibraryStore.getState().facetCacheVersion).toBe(versionBefore + 1));
         await waitFor(() => expect(refreshMetadata).toHaveBeenCalled());
@@ -1072,7 +1409,7 @@ describe('useFolderMonitor', () => {
             failedPaths: ['C:/unknown'],
             wasCancelled: true,
             completedSourcePaths: ['C:/done'],
-            cancelledSourcePaths: ['C:/cancelled']
+            cancelledSourcePaths: ['C:/cancelled'],
         });
         useSettingsStore.setState({
             settings: {
@@ -1080,24 +1417,28 @@ describe('useFolderMonitor', () => {
                 monitoredFolders: [
                     { id: 'done', path: 'C:/done', isActive: true, imageCount: 0 },
                     { id: 'cancelled', path: 'C:/cancelled', isActive: true, imageCount: 0 },
-                    { id: 'unknown', path: 'C:/unknown', isActive: true, imageCount: 0 }
-                ]
-            }
+                    { id: 'unknown', path: 'C:/unknown', isActive: true, imageCount: 0 },
+                ],
+            },
         });
-        const { rerender } = renderHook(({ folders, invokeAiPath }) => useFolderMonitor({
-            isLoaded: true,
-            monitoredFolders: folders,
-            onScan: mockOnScan,
-            addToast: mockAddToast,
-            handleImportPaths: vi.fn(),
-            refreshMetadata: vi.fn(),
-            invokeAiPath
-        }), { initialProps });
-        await new Promise(resolve => setTimeout(resolve, 0));
+        const { rerender } = renderHook(
+            ({ folders, invokeAiPath }) =>
+                useFolderMonitor({
+                    isLoaded: true,
+                    monitoredFolders: folders,
+                    onScan: mockOnScan,
+                    addToast: mockAddToast,
+                    handleImportPaths: vi.fn(),
+                    refreshMetadata: vi.fn(),
+                    invokeAiPath,
+                }),
+            { initialProps }
+        );
+        await new Promise((resolve) => setTimeout(resolve, 0));
 
         rerender({
             folders: useSettingsStore.getState().settings.monitoredFolders,
-            invokeAiPath: 'C:/invokeai'
+            invokeAiPath: 'C:/invokeai',
         });
 
         await waitFor(() => expect(mockOnScan).toHaveBeenCalledWith(expect.any(Array)));
@@ -1110,18 +1451,20 @@ describe('useFolderMonitor', () => {
     it('holds the startup cursor when an incremental import returns no result', async () => {
         mocks.scanDirectorySince.mockResolvedValue({
             status: 'ok',
-            data: [{ path: 'C:/watch/new.png', modified: 1, size: 1 }]
+            data: [{ path: 'C:/watch/new.png', modified: 1, size: 1 }],
         });
         const refreshMetadata = vi.fn();
 
-        renderHook(() => useFolderMonitor({
-            isLoaded: true,
-            monitoredFolders: [{ id: 'watch', path: 'C:/watch', isActive: true, imageCount: 0, lastScanned: 1 }],
-            onScan: mockOnScan,
-            addToast: mockAddToast,
-            handleImportPaths: vi.fn().mockResolvedValue(undefined),
-            refreshMetadata
-        }));
+        renderHook(() =>
+            useFolderMonitor({
+                isLoaded: true,
+                monitoredFolders: [{ id: 'watch', path: 'C:/watch', isActive: true, imageCount: 0, lastScanned: 1 }],
+                onScan: mockOnScan,
+                addToast: mockAddToast,
+                handleImportPaths: vi.fn().mockResolvedValue(undefined),
+                refreshMetadata,
+            })
+        );
 
         await waitFor(() => expect(refreshMetadata).toHaveBeenCalled());
     });
@@ -1129,7 +1472,7 @@ describe('useFolderMonitor', () => {
     it('honors an abort raised before the first startup import task begins', async () => {
         mocks.scanDirectorySince.mockResolvedValue({
             status: 'ok',
-            data: [{ path: 'C:/watch/new.png', modified: 1, size: 1 }]
+            data: [{ path: 'C:/watch/new.png', modified: 1, size: 1 }],
         });
         const store = useLibraryStore.getState();
         const beginImportRun = vi.spyOn(store, 'beginImportRun').mockImplementation((options) => {
@@ -1138,37 +1481,41 @@ describe('useFolderMonitor', () => {
         });
         const handleImportPaths = vi.fn();
 
-        renderHook(() => useFolderMonitor({
-            isLoaded: true,
-            monitoredFolders: [{ id: 'watch', path: 'C:/watch', isActive: true, imageCount: 0, lastScanned: 1 }],
-            onScan: mockOnScan,
-            addToast: mockAddToast,
-            handleImportPaths,
-            refreshMetadata: vi.fn()
-        }));
+        renderHook(() =>
+            useFolderMonitor({
+                isLoaded: true,
+                monitoredFolders: [{ id: 'watch', path: 'C:/watch', isActive: true, imageCount: 0, lastScanned: 1 }],
+                onScan: mockOnScan,
+                addToast: mockAddToast,
+                handleImportPaths,
+                refreshMetadata: vi.fn(),
+            })
+        );
 
         await waitFor(() => expect(beginImportRun).toHaveBeenCalled());
-        await new Promise(resolve => setTimeout(resolve, 0));
+        await new Promise((resolve) => setTimeout(resolve, 0));
         expect(handleImportPaths).not.toHaveBeenCalled();
         beginImportRun.mockRestore();
     });
 
     it('handles every no-import live catch-up folder outcome', async () => {
         const initialProps = { folders: [] as MonitoredFolder[], invokeAiPath: 'C:/invokeai' };
-        const { rerender } = renderHook(({ folders, invokeAiPath }) => useFolderMonitor({
-            isLoaded: true,
-            monitoredFolders: folders,
-            onScan: mockOnScan,
-            addToast: mockAddToast,
-            handleImportPaths: vi.fn(),
-            refreshMetadata: vi.fn(),
-            invokeAiPath
-        }), { initialProps });
-        await new Promise(resolve => setTimeout(resolve, 0));
+        const { rerender } = renderHook(
+            ({ folders, invokeAiPath }) =>
+                useFolderMonitor({
+                    isLoaded: true,
+                    monitoredFolders: folders,
+                    onScan: mockOnScan,
+                    addToast: mockAddToast,
+                    handleImportPaths: vi.fn(),
+                    refreshMetadata: vi.fn(),
+                    invokeAiPath,
+                }),
+            { initialProps }
+        );
+        await new Promise((resolve) => setTimeout(resolve, 0));
         vi.clearAllMocks();
-        mocks.scanDirectorySince
-            .mockResolvedValueOnce({ status: 'ok', data: [] })
-            .mockRejectedValueOnce(new Error('catch-up scan failed'));
+        mocks.scanDirectorySince.mockResolvedValueOnce({ status: 'ok', data: [] }).mockRejectedValueOnce(new Error('catch-up scan failed'));
         mockOnScan
             .mockResolvedValueOnce({ ...completedImportResult, completedSourcePaths: ['C:/complete'] })
             .mockResolvedValueOnce(undefined);
@@ -1178,9 +1525,9 @@ describe('useFolderMonitor', () => {
                 { id: 'empty', path: 'C:/empty', isActive: true, imageCount: 0, lastScanned: 1 },
                 { id: 'complete', path: 'C:/complete', isActive: true, imageCount: 0, initialScanPending: true },
                 { id: 'unknown', path: 'C:/unknown', isActive: true, imageCount: 0, initialScanPending: true },
-                { id: 'broken', path: 'C:/broken', isActive: true, imageCount: 0, lastScanned: 1 }
+                { id: 'broken', path: 'C:/broken', isActive: true, imageCount: 0, lastScanned: 1 },
             ],
-            invokeAiPath: 'C:/invokeai'
+            invokeAiPath: 'C:/invokeai',
         });
         act(() => useLibraryStore.setState({ isLiveWatching: true }));
 
@@ -1192,16 +1539,20 @@ describe('useFolderMonitor', () => {
     it('skips a live catch-up import when ownership changes during directory scanning', async () => {
         const initialProps = { folders: [] as MonitoredFolder[], invokeAiPath: 'C:/invokeai' };
         const handleImportPaths = vi.fn();
-        const { rerender } = renderHook(({ folders, invokeAiPath }) => useFolderMonitor({
-            isLoaded: true,
-            monitoredFolders: folders,
-            onScan: mockOnScan,
-            addToast: mockAddToast,
-            handleImportPaths,
-            refreshMetadata: vi.fn(),
-            invokeAiPath
-        }), { initialProps });
-        await new Promise(resolve => setTimeout(resolve, 0));
+        const { rerender } = renderHook(
+            ({ folders, invokeAiPath }) =>
+                useFolderMonitor({
+                    isLoaded: true,
+                    monitoredFolders: folders,
+                    onScan: mockOnScan,
+                    addToast: mockAddToast,
+                    handleImportPaths,
+                    refreshMetadata: vi.fn(),
+                    invokeAiPath,
+                }),
+            { initialProps }
+        );
+        await new Promise((resolve) => setTimeout(resolve, 0));
         mocks.scanDirectorySince.mockImplementationOnce(async () => {
             useLibraryStore.setState({ isImporting: true, importRunId: 'manual', importRunOwner: 'manual' });
             return { status: 'ok', data: [{ path: 'C:/watch/new.png', modified: 1, size: 1 }] };
@@ -1209,31 +1560,35 @@ describe('useFolderMonitor', () => {
 
         rerender({
             folders: [{ id: 'watch', path: 'C:/watch', isActive: true, imageCount: 0, lastScanned: 1 }],
-            invokeAiPath: 'C:/invokeai'
+            invokeAiPath: 'C:/invokeai',
         });
         act(() => useLibraryStore.setState({ isLiveWatching: true }));
 
         await waitFor(() => expect(mocks.scanDirectorySince).toHaveBeenCalled());
-        await new Promise(resolve => setTimeout(resolve, 0));
+        await new Promise((resolve) => setTimeout(resolve, 0));
         expect(handleImportPaths).not.toHaveBeenCalled();
     });
 
     it('honors a pre-task live abort and holds cursors for incomplete live imports', async () => {
         const initialProps = { folders: [] as MonitoredFolder[], invokeAiPath: 'C:/invokeai' };
         const handleImportPaths = vi.fn();
-        const { rerender } = renderHook(({ folders, invokeAiPath }) => useFolderMonitor({
-            isLoaded: true,
-            monitoredFolders: folders,
-            onScan: mockOnScan,
-            addToast: mockAddToast,
-            handleImportPaths,
-            refreshMetadata: vi.fn(),
-            invokeAiPath
-        }), { initialProps });
-        await new Promise(resolve => setTimeout(resolve, 0));
+        const { rerender } = renderHook(
+            ({ folders, invokeAiPath }) =>
+                useFolderMonitor({
+                    isLoaded: true,
+                    monitoredFolders: folders,
+                    onScan: mockOnScan,
+                    addToast: mockAddToast,
+                    handleImportPaths,
+                    refreshMetadata: vi.fn(),
+                    invokeAiPath,
+                }),
+            { initialProps }
+        );
+        await new Promise((resolve) => setTimeout(resolve, 0));
         mocks.scanDirectorySince.mockResolvedValue({
             status: 'ok',
-            data: [{ path: 'C:/watch/new.png', modified: 1, size: 1 }]
+            data: [{ path: 'C:/watch/new.png', modified: 1, size: 1 }],
         });
         const beginImportRun = vi.spyOn(useLibraryStore.getState(), 'beginImportRun').mockImplementation((options) => {
             options?.abortController?.abort();
@@ -1242,7 +1597,7 @@ describe('useFolderMonitor', () => {
 
         rerender({
             folders: [{ id: 'watch', path: 'C:/watch', isActive: true, imageCount: 0, lastScanned: 1 }],
-            invokeAiPath: 'C:/invokeai'
+            invokeAiPath: 'C:/invokeai',
         });
         act(() => useLibraryStore.setState({ isLiveWatching: true }));
 
@@ -1256,5 +1611,83 @@ describe('useFolderMonitor', () => {
 
         await waitFor(() => expect(handleImportPaths).toHaveBeenCalledTimes(1));
         await waitFor(() => expect(mockAddToast).toHaveBeenCalledWith('Catch-up: Synced 1 new items', 'success'));
+    });
+
+    // #594: files generated while Live Watch was off are found only by the turn-on catch-up.
+    // A catch-up dropped because another import was running leaves them unimported, so it
+    // must stay owed until that import ends.
+    describe('Live Watch turn-on catch-up while another import runs (#594)', () => {
+        const folder: MonitoredFolder = { id: 'watch', path: 'C:/watch', isActive: true, imageCount: 0, lastScanned: 1 };
+        const renderWithFolder = (handleImportPaths: Parameters<typeof useFolderMonitor>[0]['handleImportPaths']) =>
+            renderHook(
+                ({ folders }) =>
+                    useFolderMonitor({
+                        isLoaded: true,
+                        monitoredFolders: folders,
+                        onScan: mockOnScan,
+                        addToast: mockAddToast,
+                        handleImportPaths,
+                        refreshMetadata: vi.fn(),
+                        invokeAiPath: 'C:/invokeai',
+                    }),
+                { initialProps: { folders: [] as MonitoredFolder[] } }
+            );
+
+        it('runs the catch-up once an import that was running at turn-on ends', async () => {
+            const handleImportPaths = vi.fn().mockResolvedValue(completedImportResult);
+            const { rerender } = renderWithFolder(handleImportPaths);
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            rerender({ folders: [folder] });
+            mocks.scanDirectorySince.mockResolvedValue({ status: 'ok', data: [{ path: 'C:/watch/before.png', modified: 2, size: 1 }] });
+            useLibraryStore.setState({ isImporting: true, importRunId: 'manual', importRunOwner: 'manual' });
+
+            act(() => useLibraryStore.setState({ isLiveWatching: true }));
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            expect(mocks.scanDirectorySince).not.toHaveBeenCalled();
+
+            act(() => useLibraryStore.setState({ isImporting: false, importRunId: null, importRunOwner: null }));
+
+            await waitFor(() => expect(handleImportPaths).toHaveBeenCalledWith(['C:/watch/before.png'], undefined, expect.anything()));
+            expect(mocks.scanDirectorySince).toHaveBeenCalledWith('C:/watch', 1);
+        });
+
+        it('retries the catch-up when another import took the run during the folder scan', async () => {
+            const handleImportPaths = vi.fn().mockResolvedValue(completedImportResult);
+            const { rerender } = renderWithFolder(handleImportPaths);
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            rerender({ folders: [folder] });
+            mocks.scanDirectorySince
+                .mockImplementationOnce(async () => {
+                    useLibraryStore.setState({ isImporting: true, importRunId: 'manual', importRunOwner: 'manual' });
+                    return { status: 'ok', data: [{ path: 'C:/watch/before.png', modified: 2, size: 1 }] };
+                })
+                .mockResolvedValue({ status: 'ok', data: [{ path: 'C:/watch/before.png', modified: 2, size: 1 }] });
+
+            act(() => useLibraryStore.setState({ isLiveWatching: true }));
+            await waitFor(() => expect(mocks.scanDirectorySince).toHaveBeenCalledTimes(1));
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            expect(handleImportPaths).not.toHaveBeenCalled();
+
+            act(() => useLibraryStore.setState({ isImporting: false, importRunId: null, importRunOwner: null }));
+
+            await waitFor(() => expect(handleImportPaths).toHaveBeenCalledTimes(1));
+            expect(mocks.scanDirectorySince).toHaveBeenCalledTimes(2);
+        });
+
+        it('does not run an owed catch-up once Live Watch is off when the import ends', async () => {
+            const handleImportPaths = vi.fn().mockResolvedValue(completedImportResult);
+            const { rerender } = renderWithFolder(handleImportPaths);
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            rerender({ folders: [folder] });
+            useLibraryStore.setState({ isImporting: true, importRunId: 'manual', importRunOwner: 'manual' });
+
+            act(() => useLibraryStore.setState({ isLiveWatching: true }));
+            act(() => useLibraryStore.setState({ isLiveWatching: false }));
+            act(() => useLibraryStore.setState({ isImporting: false, importRunId: null, importRunOwner: null }));
+            await new Promise((resolve) => setTimeout(resolve, 0));
+
+            expect(mocks.scanDirectorySince).not.toHaveBeenCalled();
+            expect(handleImportPaths).not.toHaveBeenCalled();
+        });
     });
 });

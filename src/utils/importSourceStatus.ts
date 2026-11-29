@@ -1,8 +1,11 @@
 import type { ImportResult } from '../services/importService';
 import { normalizePath } from './pathUtils';
 
-const toPathSet = (paths: string[]): Set<string> =>
-    new Set(paths.map(path => normalizePath(path)));
+/** The warning for monitored filesystem roots, which Ambit skips on every scan. */
+export const formatUnscannableRootsWarning = (roots: string[]): string =>
+    `Ambit can't scan a whole drive (${roots.join(', ')}). In Settings → Connections → Folders, replace it with a subfolder.`;
+
+const toPathSet = (paths: string[]): Set<string> => new Set(paths.map((path) => normalizePath(path)));
 
 export const isImportSourceCompleted = (result: ImportResult | void, sourcePath: string): boolean => {
     if (!result) return false;

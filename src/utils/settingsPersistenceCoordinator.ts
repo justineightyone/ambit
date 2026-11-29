@@ -37,15 +37,12 @@ const register = <T>(transaction: Promise<T>): Promise<T> => {
     return transaction;
 };
 
-const admissionError = (): Error => (
+const admissionError = (): Error =>
     Array.from(admissionBlockers.values()).includes('closing')
         ? new SettingsPersistenceClosingError()
-        : new SettingsPersistencePausedError()
-);
+        : new SettingsPersistencePausedError();
 
-const executeWithPermit = async <T>(
-    work: (permit: SettingsPersistencePermit) => Promise<T>
-): Promise<T> => {
+const executeWithPermit = async <T>(work: (permit: SettingsPersistencePermit) => Promise<T>): Promise<T> => {
     const permit = {} as SettingsPersistencePermit;
     activePermits.add(permit);
     try {
@@ -64,7 +61,7 @@ const run = <T>(work: (permit: SettingsPersistencePermit) => Promise<T>): Promis
         resolveTransaction = resolve;
         rejectTransaction = reject;
     });
-    register(transaction);
+    void register(transaction); // returns `transaction`, which the caller receives below
 
     void executeWithPermit(work).then(resolveTransaction, rejectTransaction);
     return transaction;
@@ -80,14 +77,14 @@ const runExclusive = <T>(work: (permit: SettingsPersistencePermit) => Promise<T>
         const settled = await Promise.allSettled(precedingTransactions);
         const failures = settled
             .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
-            .map(result => result.reason);
+            .map((result): unknown => result.reason);
         if (failures.length > 0) {
             throw new AggregateError(failures, 'One or more settings transactions failed before exclusive work.');
         }
         return executeWithPermit(work);
     })();
 
-    register(transaction);
+    void register(transaction); // returns `transaction`, which the caller receives below
     void transaction.catch(() => {
         admissionBlockers.delete(blocker);
     });
@@ -98,7 +95,7 @@ const drainActiveTransactions = async (): Promise<void> => {
     const failures: unknown[] = [];
     while (activeTransactions.size > 0) {
         const settled = await Promise.allSettled(Array.from(activeTransactions));
-        settled.forEach(result => {
+        settled.forEach((result) => {
             if (result.status === 'rejected') failures.push(result.reason);
         });
     }

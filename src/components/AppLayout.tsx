@@ -10,7 +10,18 @@ import { TimelineView } from '../features/library/components/TimelineView';
 import { VirtualGrid, type VirtualGridHandle } from '../features/library/components/VirtualGrid';
 import { GridItem } from '../features/library/components/GridItem';
 import { ActivityDock } from './ui/ActivityDock';
-import { AIImage, Collection, ContextMenuState, FilterState, LayoutMode, SmartCollection, SortOption, ToastMessage, ViewMode, type SourceKind } from '../types';
+import {
+    AIImage,
+    Collection,
+    ContextMenuState,
+    FilterState,
+    LayoutMode,
+    SmartCollection,
+    SortOption,
+    ToastMessage,
+    ViewMode,
+    type SourceKind,
+} from '../types';
 import { Search } from 'lucide-react';
 import { useSearch } from '../contexts/SearchContext';
 import { useSettingsStore } from '../stores/settingsStore';
@@ -19,6 +30,7 @@ import { useLibraryStore } from '../stores/libraryStore';
 import { useProgressListeners } from '../hooks/useProgressListeners';
 import { setupGlobalLogging } from '../utils/logger';
 import { isCollectionThumbnailImage } from '../utils/thumbnailUtils';
+import { showsPinnedShelf } from '../utils/pinnedShelf';
 import type { useAppActions } from '../hooks/useAppActions';
 import type { useAppHandlers } from '../hooks/useAppHandlers';
 import type { useCollectionOperations } from '../hooks/useCollectionOperations';
@@ -26,11 +38,16 @@ import type { useFileOperations } from '../hooks/useFileOperations';
 import type { useModalManager } from '../hooks/useModalManager';
 import { PrivacyProtectionGate } from './ui/PrivacyProtectionGate';
 import { getEffectiveMaskedKeywords } from '../utils/maskingUtils';
+import LibraryLoadError from '../features/library/components/LibraryLoadError';
+import { isOwnerSwitchPending, useInvokeOwnerScopeStore } from '../stores/invokeOwnerScopeStore';
+import { OwnerSwitchPill } from './ui/OwnerSwitchPill';
 
 setupGlobalLogging();
 
-const StatsDashboard = React.lazy(() => import('./ui/Charts').then(module => ({ default: module.StatsDashboard })));
-const MaintenanceView = React.lazy(() => import('../features/maintenance/components/MaintenanceView').then(module => ({ default: module.MaintenanceView })));
+const StatsDashboard = React.lazy(() => import('./ui/Charts').then((module) => ({ default: module.StatsDashboard })));
+const MaintenanceView = React.lazy(() =>
+    import('../features/maintenance/components/MaintenanceView').then((module) => ({ default: module.MaintenanceView }))
+);
 const LibraryEmptyState = React.lazy(() => import('../features/library/components/LibraryEmptyState'));
 const FILTER_PANEL_LAYOUT_TRANSITION_MS = 540;
 
@@ -43,16 +60,12 @@ const ViewLoadingFallback = () => (
 const LibraryEmptyStateContainer = ({ onImport }: { onImport: () => void }) => {
     // Isolate progress subscriptions so populated virtual grids do not rerender for
     // every import update while keeping the store in the existing startup chunk.
-    const isImporting = useLibraryStore(state => state.isImporting);
-    const importMessage = useLibraryStore(state => state.importProgress?.message);
+    const isImporting = useLibraryStore((state) => state.isImporting);
+    const importMessage = useLibraryStore((state) => state.importProgress?.message);
 
     return (
         <React.Suspense fallback={<ViewLoadingFallback />}>
-            <LibraryEmptyState
-                isImporting={isImporting}
-                importMessage={importMessage}
-                onImport={onImport}
-            />
+            <LibraryEmptyState isImporting={isImporting} importMessage={importMessage} onImport={onImport} />
         </React.Suspense>
     );
 };
@@ -91,7 +104,7 @@ interface AppLayoutProps {
     setLayoutMode: (mode: LayoutMode) => void;
     sortOption: SortOption;
     setSortOption: (opt: SortOption) => void;
-    displayedCount: number;
+    displayedCount: number | null;
     scopeTotal: number | null;
     scopeName: string;
     isFiltering: boolean;
@@ -111,6 +124,8 @@ interface AppLayoutProps {
     onOpenReferencedImage: (imageId: string) => Promise<boolean>;
     onViewerSearch: (term: string) => void;
     isViewerShortcutBlocked: boolean;
+    /** An image or video viewer covers the app; an owner switch keeps its dock entry above it. */
+    isViewerOpen: boolean;
     onSetImageKind: (id: string, sourceKindOverride: SourceKind | null) => Promise<void>;
     toggleFavorite: (id: string) => void | Promise<void>;
     actions: ReturnType<typeof useAppActions>;
@@ -136,36 +151,86 @@ interface AppLayoutProps {
     onEditCollection: (colId: string) => void;
 }
 
+/** Browse only during a user owner switch (#527): what would read the target owner's library waits. */
+const OwnerSwitchPausedNote: React.FC<{ detail: string }> = ({ detail }) => (
+    <div role="status" className="w-full py-8 text-center text-xs text-gray-500 dark:text-zinc-400">
+        <p className="font-semibold text-gray-700 dark:text-zinc-200">Paused while switching</p>
+        <p className="mt-1">{detail}</p>
+    </div>
+);
+
 export const AppLayout: React.FC<AppLayoutProps> = ({
     isInvokeCollectionCatchupPending = false,
     forcePrivacyProtectionGate = false,
-    filters, setFilters, isFilterPanelOpen, setIsFilterPanelOpen,
-    colOps, setExportIds, modals, addToast,
-    viewMode, changeViewMode, searchProps, layoutMode, setLayoutMode,
-    sortOption, setSortOption, displayedCount, scopeTotal, scopeName,
-    fileOps, onOpenImportModal, workspaceRef, scrollContainerRef,
-    handlers, setViewingImageId, onMaintenanceViewerOpenChange, onOpenReferencedImage, onViewerSearch, isViewerShortcutBlocked, onSetImageKind,
+    filters,
+    setFilters,
+    isFilterPanelOpen,
+    setIsFilterPanelOpen,
+    colOps,
+    setExportIds: _setExportIds,
+    modals,
+    addToast: _addToast,
+    viewMode,
+    changeViewMode,
+    searchProps,
+    layoutMode,
+    setLayoutMode,
+    sortOption,
+    setSortOption,
+    displayedCount,
+    scopeTotal,
+    scopeName,
+    fileOps,
+    onOpenImportModal,
+    workspaceRef,
+    scrollContainerRef,
+    handlers,
+    setViewingImageId,
+    onMaintenanceViewerOpenChange,
+    onOpenReferencedImage,
+    onViewerSearch,
+    isViewerShortcutBlocked,
+    isViewerOpen,
+    onSetImageKind,
     modelOptions = [],
-    actions, availableTags, selectedIds,
-    handleImageClick, setSelectedImageIndex, handleSelectionToggle,
-    activeCollection, activeSmartCollection, handleRangeSelection,
-    clearSelection, gridRef, handleLayoutChange,
-    isSearchFocused, setIsSearchFocused, lastSelectedId,
+    actions,
+    availableTags,
+    selectedIds,
+    handleImageClick,
+    setSelectedImageIndex,
+    handleSelectionToggle,
+    activeCollection,
+    activeSmartCollection,
+    handleRangeSelection,
+    clearSelection,
+    gridRef,
+    handleLayoutChange,
+    isSearchFocused,
+    setIsSearchFocused,
+    lastSelectedId,
 
-    handleRemoveFromCollection, handleOpenCollectionModal, onSetCollectionMembership, onEditCollection
+    handleRemoveFromCollection,
+    handleOpenCollectionModal,
+    onSetCollectionMembership,
+    onEditCollection,
 }) => {
     // Hooks
     useProgressListeners();
 
     // Stores
-    const settings = useSettingsStore(s => s.settings);
-    const privacyEnabled = useSettingsStore(s => s.privacyEnabled);
-    const privacyMaskIndexStatus = useSettingsStore(s => s.privacyMaskIndexStatus);
-    const privacyExposureBlocked = forcePrivacyProtectionGate
-        || (privacyEnabled && privacyMaskIndexStatus !== 'ready');
+    const settings = useSettingsStore((s) => s.settings);
+    const privacyEnabled = useSettingsStore((s) => s.privacyEnabled);
+    const privacyMaskIndexStatus = useSettingsStore((s) => s.privacyMaskIndexStatus);
+    // Every selection action changes the library, so the bar waits while an owner switch is pending.
+    const ownerSwitchPending = useInvokeOwnerScopeStore(isOwnerSwitchPending);
+    const { privacyExposureBlocked: retainedViewPrivacyBlocked } = useSearch();
+    // The mask index is rebuilt for the target owner during a switch; the kept view follows its own rule (#527).
+    const privacyExposureBlocked =
+        forcePrivacyProtectionGate ||
+        (ownerSwitchPending ? retainedViewPrivacyBlocked : privacyEnabled && privacyMaskIndexStatus !== 'ready');
     const effectiveMaskedKeywords = getEffectiveMaskedKeywords(settings);
 
-    const allCollections = useCollectionStore(s => s.collections);
+    const _allCollections = useCollectionStore((s) => s.collections);
 
     // Local State
     const [showSupportPulse, setShowSupportPulse] = React.useState(true);
@@ -208,6 +273,9 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
     const {
         images,
         globalTotal,
+        imageCountsFailed,
+        imagesFailed,
+        retryImages,
         sourceKindCounts,
         scopeCounts,
         scopeAvailability,
@@ -220,7 +288,7 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
         toggleFavorite,
         hasMoreImages,
         loadMoreImages,
-        isLoadingMore
+        isLoadingMore,
     } = useSearch();
     const isSearchPending = isFiltering || isSearchDraftPending;
     const shouldShowSearchSkeleton = isSearchPending && images.length === 0;
@@ -233,10 +301,9 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
 
     // Expose actions for debugging/maintenance
     React.useEffect(() => {
-        // @ts-ignore
+        // @ts-expect-error -- window.app is a debug global not in the Window type
         if (!window.app) window.app = {};
-        // @ts-ignore
-        window.app.actions = actions;
+        (window as unknown as { app: { actions?: unknown } }).app.actions = actions;
     }, [actions]);
 
     // Derived loadMore
@@ -248,12 +315,11 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
     //     const toggleFavorite = storeToggleFavorite;
 
     // --- Performance Logic (Moved from JSX to resolve Rules of Hooks violation) ---
-    const showPinnedInShelf = React.useMemo(() => (
-        filters.collectionId !== null && viewMode !== 'timeline' && !filters.pinnedOnly
-    ), [filters.collectionId, viewMode, filters.pinnedOnly]);
+    // Selection reads the images in this shelf-then-grid order (App, orderAsDrawn), so shelf and grid positions index it (#461).
+    const showPinnedInShelf = showsPinnedShelf(filters, viewMode);
 
-    const pinnedImages = React.useMemo(() => showPinnedInShelf ? images.filter(i => i.isPinned) : [], [showPinnedInShelf, images]);
-    const gridItems = React.useMemo(() => showPinnedInShelf ? images.filter(i => !i.isPinned) : images, [showPinnedInShelf, images]);
+    const pinnedImages = React.useMemo(() => (showPinnedInShelf ? images.filter((i) => i.isPinned) : []), [showPinnedInShelf, images]);
+    const gridItems = React.useMemo(() => (showPinnedInShelf ? images.filter((i) => !i.isPinned) : images), [showPinnedInShelf, images]);
     const pinnedCount = pinnedImages.length;
     const activeThumbnailCollection = activeCollection || activeSmartCollection;
     const isActiveThumbnail = React.useCallback(
@@ -261,52 +327,82 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
         [activeThumbnailCollection]
     );
 
-    const galleryTransitionKey = React.useMemo(() => [
-        layoutMode,
-        settings.thumbnailSize ?? 'default-size',
-        sortOption,
-        filters.collectionId ?? 'library',
-        filters.mediaType ?? 'all-media',
-        filters.favoritesOnly ? 'favorites' : 'all-images',
-        filters.pinnedOnly ? 'pinned-only' : 'unpinned-scope',
-        filters.showGrids ? 'show-grids' : 'hide-grids',
-        filters.showIntermediates ? 'show-intermediates' : 'hide-intermediates',
-        filters.showInvokeImageAssets ? 'show-invoke-assets' : 'hide-invoke-assets'
-    ].join('|'), [
-        layoutMode,
-        settings.thumbnailSize,
-        sortOption,
-        filters.collectionId,
-        filters.mediaType,
-        filters.favoritesOnly,
-        filters.pinnedOnly,
-        filters.showGrids,
-        filters.showIntermediates,
-        filters.showInvokeImageAssets
-    ]);
+    const galleryTransitionKey = React.useMemo(
+        () =>
+            [
+                layoutMode,
+                settings.thumbnailSize ?? 'default-size',
+                sortOption,
+                filters.collectionId ?? 'library',
+                filters.mediaType ?? 'all-media',
+                filters.favoritesOnly ? 'favorites' : 'all-images',
+                filters.pinnedOnly ? 'pinned-only' : 'unpinned-scope',
+                filters.showGrids ? 'show-grids' : 'hide-grids',
+                filters.showIntermediates ? 'show-intermediates' : 'hide-intermediates',
+                filters.showInvokeImageAssets ? 'show-invoke-assets' : 'hide-invoke-assets',
+            ].join('|'),
+        [
+            layoutMode,
+            settings.thumbnailSize,
+            sortOption,
+            filters.collectionId,
+            filters.mediaType,
+            filters.favoritesOnly,
+            filters.pinnedOnly,
+            filters.showGrids,
+            filters.showIntermediates,
+            filters.showInvokeImageAssets,
+        ]
+    );
 
-    const renderGridItem = React.useCallback((img: AIImage, style: React.CSSProperties, index: number, layout?: GridLayoutPosition) => (
-        <GridItem
-            key={img.id}
-            image={img}
-            style={style}
-            layoutPos={layout}
-            index={index + pinnedCount}
-            isSelected={selectedIds.has(img.id)}
-            selectedIds={selectedIds}
-            maskedKeywords={effectiveMaskedKeywords}
-            setImages={handlers.setImages}
-            onClick={(e, id, idx, revealGranted) => handleImageClick(e, id, idx, setSelectedImageIndex, revealGranted)}
-            onToggleSelection={handleSelectionToggle}
-            onToggleFavorite={(e, id) => toggleFavorite(id)}
-            onTogglePin={(e, id) => {
-                const imgFound = images.find(i => i.id === id);
-                if (imgFound) actions.handlePinImage(id, !imgFound.isPinned);
-            }}
-            onContextMenu={(e, id) => handlers.setContextMenu({ x: e.clientX, y: e.clientY, imageId: id })}
-            isThumbnail={isActiveThumbnail(img)}
-        />
-    ), [pinnedCount, selectedIds, effectiveMaskedKeywords, handlers, handleImageClick, setSelectedImageIndex, handleSelectionToggle, toggleFavorite, images, actions, isActiveThumbnail]);
+    // A newly opened collection, smart collection or Library starts at the top. Without this the
+    // browser keeps the previous view's offset, clamped to the skeleton's height (#479). Search,
+    // filter and sort changes inside one view keep their scroll position.
+    const openedCollectionId = filters.collectionId ?? null;
+    const previousOpenedCollectionIdRef = React.useRef(openedCollectionId);
+    React.useLayoutEffect(() => {
+        if (previousOpenedCollectionIdRef.current === openedCollectionId) return;
+        previousOpenedCollectionIdRef.current = openedCollectionId;
+        if (scrollContainerRef.current) scrollContainerRef.current.scrollTop = 0;
+    }, [openedCollectionId, scrollContainerRef]);
+
+    const renderGridItem = React.useCallback(
+        (img: AIImage, style: React.CSSProperties, index: number, layout?: GridLayoutPosition) => (
+            <GridItem
+                key={img.id}
+                image={img}
+                style={style}
+                layoutPos={layout}
+                index={index + pinnedCount}
+                isSelected={selectedIds.has(img.id)}
+                selectedIds={selectedIds}
+                maskedKeywords={effectiveMaskedKeywords}
+                setImages={handlers.setImages}
+                onClick={(e, id, idx, revealGranted) => handleImageClick(e, id, idx, setSelectedImageIndex, revealGranted)}
+                onToggleSelection={handleSelectionToggle}
+                onToggleFavorite={(e, id) => toggleFavorite(id)}
+                onTogglePin={(e, id) => {
+                    const imgFound = images.find((i) => i.id === id);
+                    if (imgFound) actions.handlePinImage(id, !imgFound.isPinned);
+                }}
+                onContextMenu={(e, id) => handlers.setContextMenu({ x: e.clientX, y: e.clientY, imageId: id })}
+                isThumbnail={isActiveThumbnail(img)}
+            />
+        ),
+        [
+            pinnedCount,
+            selectedIds,
+            effectiveMaskedKeywords,
+            handlers,
+            handleImageClick,
+            setSelectedImageIndex,
+            handleSelectionToggle,
+            toggleFavorite,
+            images,
+            actions,
+            isActiveThumbnail,
+        ]
+    );
 
     return (
         <div className="flex flex-1 overflow-hidden p-3 gap-3">
@@ -317,8 +413,14 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
                 setFilters={setFilters}
                 isFilterPanelOpen={isFilterPanelOpen}
                 setIsFilterPanelOpen={setIsFilterPanelOpen}
-                onOpenSettings={() => { modals.setInitialSettingsTab('general'); modals.openModal('settings'); }}
-                onOpenShortcuts={() => { modals.setShortcutsModalTab('shortcuts'); modals.openModal('shortcuts'); }}
+                onOpenSettings={() => {
+                    modals.setInitialSettingsTab('general');
+                    modals.openModal('settings');
+                }}
+                onOpenShortcuts={() => {
+                    modals.setShortcutsModalTab('shortcuts');
+                    modals.openModal('shortcuts');
+                }}
                 onOpenDonation={() => modals.openModal('donation')}
                 showSupportPulse={showSupportPulse}
             />
@@ -333,12 +435,12 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
                 onDeleteSmartCollection={colOps.deleteSmartCollection}
                 onDropOnCollection={async (colId, data) => {
                     try {
-                        const ids = JSON.parse(data);
+                        const ids = JSON.parse(data) as unknown;
                         if (Array.isArray(ids)) {
-                            await colOps.addImagesToCollection(ids, colId);
+                            await colOps.addImagesToCollection(ids as string[], colId);
                         }
                     } catch (e) {
-                        console.error("Drop failed", e);
+                        console.error('Drop failed', e);
                     }
                 }}
                 onRenameCollection={colOps.renameCollection}
@@ -350,12 +452,12 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
                 onTogglePinCollection={colOps.togglePinCollection}
                 onSetCollectionColor={colOps.setCollectionColor}
                 onPlayCollection={(id) => {
-                    setFilters(f => ({ ...f, collectionId: id }));
+                    setFilters((f) => ({ ...f, collectionId: id }));
                     modals.setSlideshowShuffle(false);
                     modals.openModal('slideshow');
                 }}
                 onExportCollection={(id) => {
-                    setFilters(f => ({ ...f, collectionId: id }));
+                    setFilters((f) => ({ ...f, collectionId: id }));
                     modals.openModal('export');
                 }}
                 onResetCollectionThumbnail={colOps.resetCollectionThumbnail}
@@ -386,6 +488,7 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
                     />
                 )}
 
+                {/* Browse only during a user owner switch (#527): the header pauses what would query the target owner. */}
                 <AppHeader
                     viewMode={viewMode}
                     filters={filters}
@@ -408,198 +511,239 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
                     isFiltering={isSearchPending}
                     onSearchDraftPendingChange={setIsSearchDraftPending}
                     onImport={onOpenImportModal}
-                    onSlideshow={() => { modals.setSlideshowShuffle(false); modals.openModal('slideshow'); }}
+                    onSlideshow={() => {
+                        modals.setSlideshowShuffle(false);
+                        modals.openModal('slideshow');
+                    }}
                     clearAllFilters={clearAllFilters}
+                    browseOnly={ownerSwitchPending}
                 />
 
                 <div className="flex-1 flex overflow-hidden min-h-0 relative">
-                    <div ref={scrollContainerRef} className={`flex-1 ${viewMode === 'grid' ? 'overflow-y-scroll overflow-x-hidden custom-scrollbar' : 'overflow-hidden'}`}>
+                    <OwnerSwitchPill />
+                    <div
+                        ref={scrollContainerRef}
+                        className={`flex-1 ${viewMode === 'grid' ? 'overflow-y-scroll overflow-x-hidden custom-scrollbar' : 'overflow-hidden'}`}
+                    >
                         {privacyExposureBlocked ? (
-                            <PrivacyProtectionGate onOpenSettings={() => {
-                                modals.setInitialSettingsTab('privacy');
-                                modals.openModal('settings');
-                            }} />
-                        ) : <ErrorBoundary>
-                            {viewMode === 'dashboard' ? (
-                                <React.Suspense fallback={<ViewLoadingFallback />}>
-                                    <StatsDashboard images={images} onFilter={(t, v) => {
-                                        if (t === 'model') {
-                                            setFilters(p => ({
-                                                ...p,
-                                                models: p.models.includes(v) ? p.models : [...p.models, v]
-                                            }));
-                                        }
-                                        changeViewMode('grid');
-                                    }} />
-                                </React.Suspense>
-                            ) : viewMode === 'maintenance' ? (
-                                <React.Suspense fallback={<ViewLoadingFallback />}>
-                                    <MaintenanceView
-                                        images={images}
-                                        onResolveDuplicate={handlers.handleResolveDuplicate}
-                                        onRestoreImages={handlers.handleRestoreImages}
-                                        onRemoveFromLibrary={handlers.handleRemoveFromLibrary}
-                                        onDeleteFile={handlers.handleDeleteFile}
-                                        onEmptyTrash={handlers.handleEmptyTrash}
-                                        onGroupImages={handlers.handleGroupImages}
-                                        onViewImage={(id) => setViewingImageId(id)}
-                                        onRegenerateThumbnails={fileOps.regenerateThumbnails}
-                                        maskedKeywords={effectiveMaskedKeywords}
-                                        onUpdatePrompt={handlers.handleUpdatePrompt}
-                                        onUpdateNegativePrompt={handlers.handleUpdateNegativePrompt}
-                                        onUpdateModel={handlers.handleUpdateModel}
-                                        onUpdateTool={handlers.handleUpdateTool}
-                                        onUpdateGenerationMode={(id, mode) => handlers.handleUpdateVideoGenerationMode(id, mode)}
-                                        onSetImageKind={onSetImageKind}
-                                        onUpdateNotes={(id, n) => { handlers.handleUpdateNotes(id, n); }}
-                                        onRevertMetadata={handlers.handleRevertMetadata}
-                                        onSearch={(term) => {
-                                            onViewerSearch(term);
-                                            changeViewMode('grid');
-                                        }}
-                                        onOpenSettings={() => {
-                                            modals.setInitialSettingsTab('intelligence');
-                                            modals.openModal('settings');
-                                        }}
-                                        onRecoverMetadata={(targetId, onRecovered) => {
-                                            actions.openMetadataRecovery(targetId, onRecovered);
-                                        }}
-                                        onToggleFavorite={(id) => toggleFavorite(id)}
-                                        onTogglePin={actions.handlePinImage}
-                                        onSetCollectionMembership={onSetCollectionMembership}
-                                        availableTags={availableTags}
-                                        onViewerOpenChange={onMaintenanceViewerOpenChange}
-                                        onOpenReferencedImage={onOpenReferencedImage}
-                                        isShortcutBlocked={isViewerShortcutBlocked}
-                                        modelOptions={modelOptions}
-                                    />
-                                </React.Suspense>
-                            ) : (images.length > 0 || isSearchPending) ? (
-                                <>
-                                    {shouldShowSearchSkeleton ? (
-                                        <GridSkeleton layout={layoutMode} />
-                                    ) : viewMode === 'timeline' ? (
-                                        <TimelineView
+                            <PrivacyProtectionGate
+                                onOpenSettings={() => {
+                                    modals.setInitialSettingsTab('privacy');
+                                    modals.openModal('settings');
+                                }}
+                            />
+                        ) : (
+                            <ErrorBoundary>
+                                {ownerSwitchPending && (viewMode === 'dashboard' || viewMode === 'maintenance') ? (
+                                    <OwnerSwitchPausedNote detail="This view returns after the switch." />
+                                ) : viewMode === 'dashboard' ? (
+                                    <React.Suspense fallback={<ViewLoadingFallback />}>
+                                        <StatsDashboard
                                             images={images}
-                                            selectedIds={selectedIds}
-                                            thumbnailSize={settings.thumbnailSize}
-                                            sortOption={sortOption}
-                                            maskedKeywords={effectiveMaskedKeywords}
-                                            onImageClick={(e, id, index, revealGranted) => handleImageClick(e, id, index, setSelectedImageIndex, revealGranted)}
-                                            onSelectionToggle={handleSelectionToggle}
-                                            onToggleFavorite={(e, id) => { toggleFavorite(id); }}
-                                            onTogglePin={(e, id) => {
-                                                const img = images.find(i => i.id === id);
-                                                if (img) actions.handlePinImage(id, !img.isPinned);
+                                            onFilter={(t, v) => {
+                                                if (t === 'model') {
+                                                    setFilters((p) => ({
+                                                        ...p,
+                                                        models: p.models.includes(v) ? p.models : [...p.models, v],
+                                                    }));
+                                                }
+                                                changeViewMode('grid');
                                             }}
-                                            onContextMenu={(e, id) => handlers.setContextMenu({ x: e.clientX, y: e.clientY, imageId: id })}
-                                            onRangeSelection={handleRangeSelection}
-                                            onBackgroundClick={clearSelection}
-                                            hasMoreImages={hasMoreImages}
-                                            isLoadingMore={isLoadingMore}
-                                            onLoadMore={loadMoreImages}
                                         />
-                                    ) : (
-                                        <>
-                                            {showPinnedInShelf && (
-                                                <PinnedShelf
-                                                    images={pinnedImages}
-                                                    isCollapsed={modals.isPinnedShelfCollapsed}
-                                                    onToggleCollapse={() => modals.setIsPinnedShelfCollapsed((p: boolean) => !p)}
-                                                    selectedIds={selectedIds}
-                                                    maskedKeywords={effectiveMaskedKeywords}
-                                                    setImages={handlers.setImages}
-                                                    onImageClick={(e, id, index, revealGranted) => handleImageClick(e, id, index, setSelectedImageIndex, revealGranted)}
-                                                    onToggleSelection={handleSelectionToggle}
-                                                    onToggleFavorite={(e, id) => toggleFavorite(id)}
-                                                    onTogglePin={(e, id) => {
-                                                        const img = images.find(i => i.id === id);
-                                                        if (img) actions.handlePinImage(id, !img.isPinned);
-                                                    }}
-                                                    onContextMenu={(e, id) => handlers.setContextMenu({ x: e.clientX, y: e.clientY, imageId: id })}
-                                                    thumbnailSize={settings.thumbnailSize}
-                                                    isActiveThumbnail={isActiveThumbnail}
-                                                    onRangeSelection={handleRangeSelection}
-                                                    onBackgroundClick={clearSelection}
-                                                />
-                                            )}
-                                            <VirtualGrid<AIImage>
-                                                ref={gridRef}
-                                                items={gridItems}
-                                                layout={layoutMode}
-                                                minItemWidth={settings.thumbnailSize}
-                                                gap={16}
-                                                padding={24}
-                                                scrollContainerRef={scrollContainerRef}
-                                                onEndReached={loadMoreImages}
-                                                getItemRatio={(img) => {
-                                                    const w = img.width || 1;
-                                                    const h = img.height || 1;
-                                                    return w / h;
+                                    </React.Suspense>
+                                ) : viewMode === 'maintenance' ? (
+                                    <React.Suspense fallback={<ViewLoadingFallback />}>
+                                        <MaintenanceView
+                                            images={images}
+                                            onResolveDuplicate={handlers.handleResolveDuplicate}
+                                            onRestoreImages={handlers.handleRestoreImages}
+                                            onRemoveFromLibrary={handlers.handleRemoveFromLibrary}
+                                            onDeleteFile={handlers.handleDeleteFile}
+                                            onEmptyTrash={handlers.handleEmptyTrash}
+                                            onGroupImages={handlers.handleGroupImages}
+                                            onViewImage={(id) => setViewingImageId(id)}
+                                            onRegenerateThumbnails={fileOps.regenerateThumbnails}
+                                            maskedKeywords={effectiveMaskedKeywords}
+                                            onUpdatePrompt={handlers.handleUpdatePrompt}
+                                            onUpdateNegativePrompt={handlers.handleUpdateNegativePrompt}
+                                            onUpdateModel={handlers.handleUpdateModel}
+                                            onUpdateTool={handlers.handleUpdateTool}
+                                            onUpdateGenerationMode={(id, mode) => handlers.handleUpdateVideoGenerationMode(id, mode)}
+                                            onSetImageKind={onSetImageKind}
+                                            onUpdateNotes={(id, n) => {
+                                                void handlers.handleUpdateNotes(id, n); /* rolls back and toasts on failure */
+                                            }}
+                                            onRevertMetadata={handlers.handleRevertMetadata}
+                                            onSearch={(term) => {
+                                                onViewerSearch(term);
+                                                changeViewMode('grid');
+                                            }}
+                                            onOpenSettings={() => {
+                                                modals.setInitialSettingsTab('intelligence');
+                                                modals.openModal('settings');
+                                            }}
+                                            onRecoverMetadata={(targetId, onRecovered) => {
+                                                actions.openMetadataRecovery(targetId, onRecovered);
+                                            }}
+                                            onToggleFavorite={(id) => toggleFavorite(id)}
+                                            onTogglePin={actions.handlePinImage}
+                                            onSetCollectionMembership={onSetCollectionMembership}
+                                            availableTags={availableTags}
+                                            onViewerOpenChange={onMaintenanceViewerOpenChange}
+                                            onOpenReferencedImage={onOpenReferencedImage}
+                                            isShortcutBlocked={isViewerShortcutBlocked}
+                                            modelOptions={modelOptions}
+                                        />
+                                    </React.Suspense>
+                                ) : images.length > 0 || isSearchPending ? (
+                                    <>
+                                        {shouldShowSearchSkeleton ? (
+                                            <GridSkeleton layout={layoutMode} />
+                                        ) : viewMode === 'timeline' ? (
+                                            <TimelineView
+                                                images={images}
+                                                selectedIds={selectedIds}
+                                                thumbnailSize={settings.thumbnailSize}
+                                                sortOption={sortOption}
+                                                maskedKeywords={effectiveMaskedKeywords}
+                                                onImageClick={(e, id, index, revealGranted) =>
+                                                    handleImageClick(e, id, index, setSelectedImageIndex, revealGranted)
+                                                }
+                                                onSelectionToggle={handleSelectionToggle}
+                                                onToggleFavorite={(e, id) => {
+                                                    void Promise.resolve(toggleFavorite(id)).catch((error) =>
+                                                        console.error('[Favorite] Toggle failed', error)
+                                                    );
                                                 }}
-                                                onLayoutChange={handleLayoutChange}
-                                                onRangeSelection={(indices, isAdditive) => {
-                                                    const globalIndices = indices.map(idx => idx + pinnedCount);
-                                                    handleRangeSelection(globalIndices, isAdditive);
+                                                onTogglePin={(e, id) => {
+                                                    const img = images.find((i) => i.id === id);
+                                                    if (img) actions.handlePinImage(id, !img.isPinned);
                                                 }}
+                                                onContextMenu={(e, id) =>
+                                                    handlers.setContextMenu({ x: e.clientX, y: e.clientY, imageId: id })
+                                                }
+                                                onRangeSelection={handleRangeSelection}
                                                 onBackgroundClick={clearSelection}
-                                                renderItem={renderGridItem}
-                                                transitionKey={galleryTransitionKey}
-                                                suspendResizeLayout={isFilterPanelLayoutTransitioning}
+                                                hasMoreImages={hasMoreImages}
+                                                isLoadingMore={isLoadingMore}
+                                                onLoadMore={loadMoreImages}
                                             />
-                                            {isLoadingMore && (
-                                                <div className="w-full py-8 flex justify-center items-center">
-                                                    <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-sage-500"></div>
-                                                </div>
-                                            )}
-                                        </>
-                                    )}
-                                </>
-                            ) : globalTotal === 0 ? (
-                                <LibraryEmptyStateContainer onImport={onOpenImportModal} />
-                            ) : (
-                                <div className="h-full flex flex-col items-center justify-center text-gray-500 p-8 text-center max-w-md mx-auto">
-                                    <div className="p-6 bg-zinc-100 dark:bg-white/5 rounded-full mb-6 border border-zinc-200 dark:border-white/5 opacity-50">
-                                        <Search className="w-12 h-12 text-zinc-400 dark:text-zinc-500" />
+                                        ) : (
+                                            <>
+                                                {showPinnedInShelf && (
+                                                    <PinnedShelf
+                                                        images={pinnedImages}
+                                                        isCollapsed={modals.isPinnedShelfCollapsed}
+                                                        onToggleCollapse={() => modals.setIsPinnedShelfCollapsed((p: boolean) => !p)}
+                                                        selectedIds={selectedIds}
+                                                        maskedKeywords={effectiveMaskedKeywords}
+                                                        setImages={handlers.setImages}
+                                                        onImageClick={(e, id, index, revealGranted) =>
+                                                            handleImageClick(e, id, index, setSelectedImageIndex, revealGranted)
+                                                        }
+                                                        onToggleSelection={handleSelectionToggle}
+                                                        onToggleFavorite={(e, id) => toggleFavorite(id)}
+                                                        onTogglePin={(e, id) => {
+                                                            const img = images.find((i) => i.id === id);
+                                                            if (img) actions.handlePinImage(id, !img.isPinned);
+                                                        }}
+                                                        onContextMenu={(e, id) =>
+                                                            handlers.setContextMenu({ x: e.clientX, y: e.clientY, imageId: id })
+                                                        }
+                                                        thumbnailSize={settings.thumbnailSize}
+                                                        isActiveThumbnail={isActiveThumbnail}
+                                                        onRangeSelection={handleRangeSelection}
+                                                        onBackgroundClick={clearSelection}
+                                                    />
+                                                )}
+                                                <VirtualGrid<AIImage>
+                                                    ref={gridRef}
+                                                    items={gridItems}
+                                                    layout={layoutMode}
+                                                    minItemWidth={settings.thumbnailSize}
+                                                    gap={16}
+                                                    padding={24}
+                                                    scrollContainerRef={scrollContainerRef}
+                                                    onEndReached={loadMoreImages}
+                                                    getItemRatio={(img) => {
+                                                        const w = img.width || 1;
+                                                        const h = img.height || 1;
+                                                        return w / h;
+                                                    }}
+                                                    onLayoutChange={handleLayoutChange}
+                                                    onRangeSelection={(indices, isAdditive) => {
+                                                        const globalIndices = indices.map((idx) => idx + pinnedCount);
+                                                        handleRangeSelection(globalIndices, isAdditive);
+                                                    }}
+                                                    onBackgroundClick={clearSelection}
+                                                    renderItem={renderGridItem}
+                                                    transitionKey={galleryTransitionKey}
+                                                    suspendResizeLayout={isFilterPanelLayoutTransitioning}
+                                                />
+                                                {isLoadingMore && (
+                                                    <div className="w-full py-8 flex justify-center items-center">
+                                                        <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-sage-500"></div>
+                                                    </div>
+                                                )}
+                                                {ownerSwitchPending && images.length < (displayedCount ?? 0) && (
+                                                    <OwnerSwitchPausedNote detail="More images load after the switch." />
+                                                )}
+                                            </>
+                                        )}
+                                    </>
+                                ) : imagesFailed ? (
+                                    <LibraryLoadError onRetry={retryImages} />
+                                ) : globalTotal === 0 ? (
+                                    <LibraryEmptyStateContainer onImport={onOpenImportModal} />
+                                ) : globalTotal === null && !imageCountsFailed ? null : ( // Until the library total arrives, an empty page cannot tell an empty library from no matches; if it cannot be read, no matches is the useful answer.
+                                    <div className="h-full flex flex-col items-center justify-center text-gray-500 p-8 text-center max-w-md mx-auto">
+                                        <div className="p-6 bg-zinc-100 dark:bg-white/5 rounded-full mb-6 border border-zinc-200 dark:border-white/5 opacity-50">
+                                            <Search className="w-12 h-12 text-zinc-400 dark:text-zinc-500" />
+                                        </div>
+                                        <h3 className="text-2xl font-bold mb-3 text-gray-800 dark:text-gray-100">No Matches Found</h3>
+                                        <p className="text-gray-500 dark:text-gray-400 mb-8 leading-relaxed">
+                                            We couldn't find any images matching your current filters. Try adjusting your search or clearing
+                                            filters.
+                                        </p>
+                                        <button
+                                            onClick={clearAllFilters}
+                                            className="px-8 py-3.5 bg-zinc-800 dark:bg-white/10 hover:bg-zinc-700 dark:hover:bg-white/20 text-white rounded-2xl font-bold transition-all hover:scale-105 active:scale-95 flex items-center gap-2"
+                                        >
+                                            Clear filters
+                                        </button>
                                     </div>
-                                    <h3 className="text-2xl font-bold mb-3 text-gray-800 dark:text-gray-100">No Matches Found</h3>
-                                    <p className="text-gray-500 dark:text-gray-400 mb-8 leading-relaxed">
-                                        We couldn't find any images matching your current filters. Try adjusting your search or clearing filters.
-                                    </p>
-                                    <button
-                                        onClick={clearAllFilters}
-                                        className="px-8 py-3.5 bg-zinc-800 dark:bg-white/10 hover:bg-zinc-700 dark:hover:bg-white/20 text-white rounded-2xl font-bold transition-all hover:scale-105 active:scale-95 flex items-center gap-2"
-                                    >
-                                        Clear filters
-                                    </button>
-                                </div>
-                            )}
-                        </ErrorBoundary>}
+                                )}
+                            </ErrorBoundary>
+                        )}
                     </div>
                 </div>
 
-                {!privacyExposureBlocked && <SelectionBar
-                    selectedIds={selectedIds}
-                    filteredImages={images}
-                    lastSelectedId={lastSelectedId}
-                    isExporting={fileOps.isExporting}
-                    confirmDelete={settings.confirmDelete}
-                    maskedKeywords={effectiveMaskedKeywords}
-                    onClearSelection={clearSelection}
-                    onDelete={settings.confirmDelete ? () => modals.openModal('deleteConfirm') : actions.executeDelete}
-                    onExport={() => modals.openModal('export')}
+                {!privacyExposureBlocked && !ownerSwitchPending && (
+                    <SelectionBar
+                        selectedIds={selectedIds}
+                        filteredImages={images}
+                        lastSelectedId={lastSelectedId}
+                        isExporting={fileOps.isExporting}
+                        confirmDelete={settings.confirmDelete}
+                        maskedKeywords={effectiveMaskedKeywords}
+                        onClearSelection={clearSelection}
+                        onDelete={settings.confirmDelete ? () => modals.openModal('deleteConfirm') : actions.executeDelete}
+                        onExport={() => modals.openModal('export')}
 
-                    onAddToCollection={() => handleOpenCollectionModal('add')}
-                    onToggleFavorite={actions.handleBulkFavorite}
-                    onTogglePin={actions.handleBulkPin}
-                    onToggleMask={actions.handleBulkMask}
-                    onSetImageKind={(sourceKindOverride) => actions.handleSetImageSourceKind(Array.from(selectedIds), sourceKindOverride)}
-                    onCompare={() => modals.openModal('compare')}
-                    activeCollectionId={filters.collectionId}
-                    onRemoveFromCollection={handleRemoveFromCollection}
-                />}
+                        onAddToCollection={() => handleOpenCollectionModal('add')}
+                        onToggleFavorite={actions.handleBulkFavorite}
+                        onTogglePin={actions.handleBulkPin}
+                        onToggleMask={actions.handleBulkMask}
+                        onSetImageKind={(sourceKindOverride) =>
+                            actions.handleSetImageSourceKind(Array.from(selectedIds), sourceKindOverride)
+                        }
+                        onCompare={() => modals.openModal('compare')}
+                        activeCollectionId={filters.collectionId}
+                        onRemoveFromCollection={handleRemoveFromCollection}
+                    />
+                )}
 
-                <ActivityDock />
+                <ActivityDock isViewerOpen={isViewerOpen} />
             </main>
         </div>
     );

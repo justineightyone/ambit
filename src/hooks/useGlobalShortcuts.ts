@@ -1,8 +1,8 @@
-
 import * as React from 'react';
 import { useEffect } from 'react';
 import { AIImage, ViewMode } from '../types';
 import type { VirtualGridHandle } from '../features/library/components/VirtualGrid';
+import { isWorkflowGraphOpen } from '../stores/workflowGraphStore';
 
 interface GlobalShortcutsProps {
     disabled?: boolean;
@@ -61,7 +61,6 @@ export const useGlobalShortcuts = ({
     toggleShortcuts,
     toggleCommandPalette,
 }: GlobalShortcutsProps) => {
-
     useEffect(() => {
         if (disabled) return;
 
@@ -74,6 +73,9 @@ export const useGlobalShortcuts = ({
 
             const key = e.key.toLowerCase();
             const hasPrimaryModifier = e.ctrlKey || e.metaKey;
+
+            // The workflow graph owns the keyboard while it is open; only the privacy toggle still reaches the app.
+            if (isWorkflowGraphOpen() && !(e.shiftKey && key === 'h')) return;
 
             // 2. Global Toggles (work even if modals are open, sometimes)
             if (e.key === '?') {
@@ -135,7 +137,7 @@ export const useGlobalShortcuts = ({
                 let targetId = lastSelectedId;
                 if (!targetId && selectedIds.size > 0) targetId = Array.from(selectedIds)[0];
                 if (targetId) {
-                    const index = filteredImages.findIndex(img => img.id === targetId);
+                    const index = filteredImages.findIndex((img) => img.id === targetId);
                     if (index !== -1) setSelectedImageIndex(index);
                 }
                 return;
@@ -172,15 +174,13 @@ export const useGlobalShortcuts = ({
                 return;
             }
 
-
-
             // 7. Selection Shortcuts
             if (hasPrimaryModifier && key === 'a') {
                 e.preventDefault();
                 // Prevent bleed into Maintenance Mode or Dashboard which have their own context
                 if (viewMode === 'maintenance' || viewMode === 'dashboard') return;
 
-                const allIds = filteredImages.map(img => img.id);
+                const allIds = filteredImages.map((img) => img.id);
                 setSelectedIds(new Set(allIds));
                 return;
             }
@@ -196,8 +196,8 @@ export const useGlobalShortcuts = ({
                 const isArrow = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key);
                 if (isArrow || e.key === 'Enter') {
                     let activeIndex = -1;
-                    if (lastSelectedId) activeIndex = filteredImages.findIndex(img => img.id === lastSelectedId);
-                    else if (selectedIds.size > 0) activeIndex = filteredImages.findIndex(img => selectedIds.has(img.id));
+                    if (lastSelectedId) activeIndex = filteredImages.findIndex((img) => img.id === lastSelectedId);
+                    else if (selectedIds.size > 0) activeIndex = filteredImages.findIndex((img) => selectedIds.has(img.id));
 
                     if (e.key === 'Enter') {
                         if (activeIndex !== -1) {
@@ -254,6 +254,8 @@ export const useGlobalShortcuts = ({
         openCollection,
         openSettings,
         openImport,
-        closeAllModals
+        closeAllModals,
+        gridRef,
+        searchInputRef,
     ]);
 };

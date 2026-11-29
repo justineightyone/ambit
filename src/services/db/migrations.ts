@@ -4,7 +4,7 @@ export const migrateSchema = async () => {
     const db = await getDb();
     try {
         await db.select('SELECT is_pinned FROM images LIMIT 1');
-    } catch (e) {
+    } catch {
         console.log('[DB] Adding is_pinned column...');
         try {
             await db.execute('ALTER TABLE images ADD COLUMN is_pinned INTEGER DEFAULT 0');
@@ -18,8 +18,12 @@ export const migrateSchema = async () => {
 
     // Performance Patches: Add covering indexes for strict equality matching
     try {
-        await db.execute('CREATE INDEX IF NOT EXISTS idx_images_fast_sort_v3 ON images(is_deleted, IFNULL(is_intermediate_gen, 0), IFNULL(is_grid_gen, 0), timestamp DESC, id DESC)');
-        await db.execute('CREATE INDEX IF NOT EXISTS idx_images_model_stats_v2 ON images(is_deleted, IFNULL(is_intermediate_gen, 0), IFNULL(is_grid_gen, 0), resolved_model_name, model_name)');
+        await db.execute(
+            'CREATE INDEX IF NOT EXISTS idx_images_fast_sort_v3 ON images(is_deleted, IFNULL(is_intermediate_gen, 0), IFNULL(is_grid_gen, 0), timestamp DESC, id DESC)'
+        );
+        await db.execute(
+            'CREATE INDEX IF NOT EXISTS idx_images_model_stats_v2 ON images(is_deleted, IFNULL(is_intermediate_gen, 0), IFNULL(is_grid_gen, 0), resolved_model_name, model_name)'
+        );
     } catch (e) {
         console.warn('[DB] Migration failed for performance indexes', e);
     }

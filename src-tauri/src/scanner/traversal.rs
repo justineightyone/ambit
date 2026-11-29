@@ -1,9 +1,18 @@
 use super::models::{FileEntry, FolderStats, MediaCandidateKind};
+#[cfg(any(test, not(feature = "perf-harness-serial-traversal")))]
+use super::SCAN_POOL;
+#[cfg(not(feature = "perf-harness-serial-traversal"))]
+use rayon::prelude::*;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 const IMAGE_EXTENSIONS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
 const VIDEO_EXTENSIONS: [&str; 5] = ["mp4", "webm", "mov", "m4v", "mkv"];
+#[cfg(not(feature = "perf-harness-serial-traversal"))]
+const IMAGE_CANDIDATE_BATCH_SIZE: usize = 256;
+/// Counts files that took the per-file `canonicalize` check, so a test can prove plain files skip it.
+#[cfg(all(test, not(feature = "perf-harness-serial-traversal")))]
+static CHECKED_FILES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn canonical_root(root: &Path) -> Option<PathBuf> {
     root.canonicalize().ok()
@@ -132,19 +141,79 @@ fn scan_dir_recursive_inner(
 }
 
 pub fn collect_images_recursive(root: &Path, current: &Path, files: &mut Vec<String>) {
+    #[cfg(feature = "perf-harness-serial-traversal")]
+    collect_images_recursive_serial(root, current, files);
+    #[cfg(not(feature = "perf-harness-serial-traversal"))]
+    collect_images_recursive_batched(root, current, files);
+}
+
+#[cfg(not(feature = "perf-harness-serial-traversal"))]
+fn collect_images_recursive_batched(root: &Path, current: &Path, files: &mut Vec<String>) {
+    collect_images_recursive_batched_with(root, current, files, FileCheck::ReparsePointsOnly);
+}
+
+/// Which listed files get the `canonicalize` containment check.
+///
+/// A plain file (not a symlink, no reparse-point attribute) sits physically inside a directory that
+/// was already proven to be inside the root, so checking it again can only repeat that answer.
+/// `Always` keeps the former per-file check; tests run it as the oracle for the cheaper rule.
+#[cfg(not(feature = "perf-harness-serial-traversal"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileCheck {
+    ReparsePointsOnly,
+    #[cfg_attr(not(test), allow(dead_code))]
+    Always,
+}
+
+#[cfg(not(feature = "perf-harness-serial-traversal"))]
+fn collect_images_recursive_batched_with(
+    root: &Path,
+    current: &Path,
+    files: &mut Vec<String>,
+    file_check: FileCheck,
+) {
     let Some(root_canonical) = canonical_root(root) else {
         return;
     };
     let mut visited = HashSet::new();
-    collect_images_recursive_inner(root, &root_canonical, current, files, &mut visited);
+    collect_images_recursive_inner(
+        root,
+        &root_canonical,
+        current,
+        files,
+        &mut visited,
+        file_check,
+    );
 }
 
+/// True when the entry carries the Windows reparse-point attribute (junction, symlink, cloud
+/// placeholder, deduplicated file and similar). `DirEntry::metadata` reads the attribute from the
+/// directory listing itself on Windows, so this costs no extra syscall. When it cannot be read the
+/// entry is treated as a reparse point and takes the full check. Symlinks never reach this point:
+/// `DirEntry::file_type` reports them without following them, and they are not candidates.
+#[cfg(all(windows, not(feature = "perf-harness-serial-traversal")))]
+fn is_reparse_point(entry: &std::fs::DirEntry) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    entry
+        .metadata()
+        .map(|metadata| metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+        .unwrap_or(true)
+}
+
+#[cfg(all(not(windows), not(feature = "perf-harness-serial-traversal")))]
+fn is_reparse_point(_entry: &std::fs::DirEntry) -> bool {
+    false
+}
+
+#[cfg(not(feature = "perf-harness-serial-traversal"))]
 fn collect_images_recursive_inner(
     root: &Path,
     root_canonical: &Path,
     current: &Path,
     files: &mut Vec<String>,
     visited: &mut HashSet<PathBuf>,
+    file_check: FileCheck,
 ) {
     if files.len() > 300_000 {
         return;
@@ -158,6 +227,7 @@ fn collect_images_recursive_inner(
     }
 
     if let Ok(entries) = std::fs::read_dir(current) {
+        let mut candidates = Vec::with_capacity(IMAGE_CANDIDATE_BATCH_SIZE);
         for entry in entries.flatten() {
             let p = entry.path();
             let Ok(file_type) = entry.file_type() else {
@@ -166,64 +236,59 @@ fn collect_images_recursive_inner(
 
             if safe_dir(root_canonical, &p, file_type) {
                 if !is_thumbnail_dir(&p) {
-                    collect_images_recursive_inner(root, root_canonical, &p, files, visited);
+                    flush_image_candidates(root, root_canonical, &mut candidates, files);
+                    collect_images_recursive_inner(
+                        root,
+                        root_canonical,
+                        &p,
+                        files,
+                        visited,
+                        file_check,
+                    );
                 }
-            } else if safe_file(root_canonical, &p, file_type)
+            } else if !file_type.is_symlink()
+                && file_type.is_file()
                 && is_image_path(&p)
                 && !is_thumbnail_file(&p)
             {
-                if let Ok(rel) = p.strip_prefix(root) {
-                    files.push(rel.to_string_lossy().replace("\\", "/"));
+                let check = file_check == FileCheck::Always || is_reparse_point(&entry);
+                candidates.push((p, check));
+                if candidates.len() == IMAGE_CANDIDATE_BATCH_SIZE {
+                    flush_image_candidates(root, root_canonical, &mut candidates, files);
                 }
             }
         }
+        flush_image_candidates(root, root_canonical, &mut candidates, files);
     }
 }
 
-pub fn collect_images_recursive_absolute(root: &Path, current: &Path, files: &mut Vec<String>) {
-    let Some(root_canonical) = canonical_root(root) else {
-        return;
-    };
-    let mut visited = HashSet::new();
-    collect_images_recursive_absolute_inner(&root_canonical, current, files, &mut visited);
-}
-
-fn collect_images_recursive_absolute_inner(
+#[cfg(not(feature = "perf-harness-serial-traversal"))]
+fn flush_image_candidates(
+    root: &Path,
     root_canonical: &Path,
-    current: &Path,
+    candidates: &mut Vec<(PathBuf, bool)>,
     files: &mut Vec<String>,
-    visited: &mut HashSet<PathBuf>,
 ) {
-    if files.len() > 300_000 {
+    if candidates.is_empty() {
         return;
     }
 
-    let Some(current_canonical) = canonical_inside_root(root_canonical, current) else {
-        return;
-    };
-    if !visited.insert(current_canonical) {
-        return;
-    }
-
-    if let Ok(entries) = std::fs::read_dir(current) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-
-            if safe_dir(root_canonical, &p, file_type) {
-                if !is_thumbnail_dir(&p) {
-                    collect_images_recursive_absolute_inner(root_canonical, &p, files, visited);
+    let found: Vec<Option<String>> = SCAN_POOL.install(|| {
+        candidates
+            .par_iter()
+            .map(|(path, check)| {
+                if *check {
+                    #[cfg(test)]
+                    CHECKED_FILES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    canonical_inside_root(root_canonical, path)?;
                 }
-            } else if safe_file(root_canonical, &p, file_type)
-                && is_image_path(&p)
-                && !is_thumbnail_file(&p)
-            {
-                files.push(p.to_string_lossy().replace("\\", "/"));
-            }
-        }
-    }
+                let rel = path.strip_prefix(root).ok()?;
+                Some(rel.to_string_lossy().replace("\\", "/"))
+            })
+            .collect()
+    });
+    files.extend(found.into_iter().flatten());
+    candidates.clear();
 }
 
 pub fn collect_images_with_stats_recursive(current: &Path, files: &mut Vec<FileEntry>) {
@@ -378,6 +443,60 @@ fn collect_images_with_stats_since_recursive_inner(
     }
 }
 
+// The former serial traversal. Tests keep it as an independent ordering and safety oracle;
+// the `perf-harness-serial-traversal` feature (release gate #378 baseline builds) routes
+// `collect_images_recursive` back to it. Neither is enabled in production builds.
+#[cfg(any(test, feature = "perf-harness-serial-traversal"))]
+fn collect_images_recursive_serial(root: &Path, current: &Path, files: &mut Vec<String>) {
+    let Some(root_canonical) = canonical_root(root) else {
+        return;
+    };
+    let mut visited = HashSet::new();
+    collect_images_recursive_serial_inner(root, &root_canonical, current, files, &mut visited);
+}
+
+#[cfg(any(test, feature = "perf-harness-serial-traversal"))]
+fn collect_images_recursive_serial_inner(
+    root: &Path,
+    root_canonical: &Path,
+    current: &Path,
+    files: &mut Vec<String>,
+    visited: &mut HashSet<PathBuf>,
+) {
+    if files.len() > 300_000 {
+        return;
+    }
+
+    let Some(current_canonical) = canonical_inside_root(root_canonical, current) else {
+        return;
+    };
+    if !visited.insert(current_canonical) {
+        return;
+    }
+
+    if let Ok(entries) = std::fs::read_dir(current) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+
+            if safe_dir(root_canonical, &p, file_type) {
+                if !is_thumbnail_dir(&p) {
+                    collect_images_recursive_serial_inner(root, root_canonical, &p, files, visited);
+                }
+            } else if safe_file(root_canonical, &p, file_type)
+                && is_image_path(&p)
+                && !is_thumbnail_file(&p)
+            {
+                if let Ok(rel) = p.strip_prefix(root) {
+                    files.push(rel.to_string_lossy().replace("\\", "/"));
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,6 +538,79 @@ mod tests {
 
     fn normalized(path: &Path) -> String {
         path.to_string_lossy().replace("\\", "/")
+    }
+
+    fn assert_relative_scan_matches_serial(root: &Path, current: &Path, initial: Vec<String>) {
+        let mut expected = initial.clone();
+        collect_images_recursive_serial(root, current, &mut expected);
+        let mut actual = initial;
+        collect_images_recursive(root, current, &mut actual);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn relative_scan_matches_serial_across_batches_and_nested_directories() {
+        let root = TestDir::new("relative-batches");
+        for i in 0..300 {
+            write_file(&root.path.join(format!("image-{i:03}.PNG")));
+        }
+        write_file(&root.path.join("same.png"));
+        write_file(&root.path.join("nested/same.png"));
+        write_file(&root.path.join("nested/deeper/same.JPG"));
+        write_file(&root.path.join("nested/deeper/keep.webp"));
+        write_file(&root.path.join("nested/deeper/keep-thumbnail.png"));
+        write_file(&root.path.join("nested/deeper/movie.mp4"));
+        write_file(&root.path.join("ThUmBnAiLs/ignored.png"));
+        write_file(&root.path.join("nested/THUMBNAILS/ignored.jpg"));
+
+        let mut actual = Vec::new();
+        collect_images_recursive(&root.path, &root.path, &mut actual);
+        assert_eq!(actual.len(), 304);
+        assert!(actual.contains(&"same.png".to_string()));
+        assert!(actual.contains(&"nested/same.png".to_string()));
+        assert!(!actual.iter().any(|path| path.contains("ignored")));
+        assert_relative_scan_matches_serial(&root.path, &root.path, Vec::new());
+        assert_relative_scan_matches_serial(&root.path, &root.path, Vec::new());
+    }
+
+    #[test]
+    fn relative_scan_preserves_serial_limit_and_absent_current_behavior() {
+        let root = TestDir::new("relative-limit");
+        write_file(&root.path.join("one.png"));
+        write_file(&root.path.join("nested/two.png"));
+
+        assert_relative_scan_matches_serial(&root.path, &root.path, vec![String::new(); 300_000]);
+        assert_relative_scan_matches_serial(&root.path, &root.path, vec![String::new(); 300_001]);
+        assert_relative_scan_matches_serial(&root.path, &root.path.join("absent"), Vec::new());
+    }
+
+    #[test]
+    fn relative_scan_reads_current_files_on_each_call() {
+        let root = TestDir::new("relative-fresh");
+        write_file(&root.path.join("first.png"));
+
+        let mut first = Vec::new();
+        collect_images_recursive(&root.path, &root.path, &mut first);
+        assert_eq!(first, ["first.png"]);
+
+        write_file(&root.path.join("second.webp"));
+        let mut second = Vec::new();
+        collect_images_recursive(&root.path, &root.path, &mut second);
+        second.sort();
+        assert_eq!(second, ["first.png", "second.webp"]);
+        assert_relative_scan_matches_serial(&root.path, &root.path, Vec::new());
+    }
+
+    #[test]
+    fn relative_scan_uses_at_most_four_native_workers() {
+        assert!(SCAN_POOL.current_num_threads() <= 4);
+        assert!(SCAN_POOL.current_num_threads() >= 1);
+        SCAN_POOL.install(|| {
+            assert_eq!(
+                rayon::current_num_threads(),
+                SCAN_POOL.current_num_threads()
+            );
+        });
     }
 
     #[test]
@@ -509,11 +701,6 @@ mod tests {
         relative.sort();
         assert_eq!(relative, vec!["inside.png", "nested/inner.webp"]);
 
-        let mut absolute = Vec::new();
-        collect_images_recursive_absolute(root, root, &mut absolute);
-        absolute.sort();
-        assert_eq!(absolute, expected_absolute);
-
         let mut with_stats = Vec::new();
         collect_images_with_stats_recursive(root, &mut with_stats);
         let mut with_stats_paths: Vec<_> =
@@ -558,10 +745,7 @@ mod tests {
         let mut relative = Vec::new();
         collect_images_recursive(&root.path, &outside.path, &mut relative);
         assert!(relative.is_empty());
-
-        let mut absolute = Vec::new();
-        collect_images_recursive_absolute(&root.path, &outside.path, &mut absolute);
-        assert!(absolute.is_empty());
+        assert_relative_scan_matches_serial(&root.path, &outside.path, Vec::new());
     }
 
     #[test]
@@ -575,6 +759,7 @@ mod tests {
         );
 
         assert_scanners_only_return(&root.path, &expected_absolute);
+        assert_relative_scan_matches_serial(&root.path, &root.path, Vec::new());
     }
 
     #[test]
@@ -591,5 +776,100 @@ mod tests {
         }
 
         assert_scanners_only_return(&root.path, &expected_absolute);
+        assert_relative_scan_matches_serial(&root.path, &root.path, Vec::new());
+    }
+
+    /// Runs that check every file (`FileCheck::Always`) move `CHECKED_FILES`, so they wait for the
+    /// test that reads it.
+    static CHECKED_FILES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn batched_listing(root: &Path, current: &Path, file_check: FileCheck) -> Vec<String> {
+        let _guard = (file_check == FileCheck::Always)
+            .then(|| CHECKED_FILES_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut files = Vec::new();
+        collect_images_recursive_batched_with(root, current, &mut files, file_check);
+        files
+    }
+
+    fn build_listing_fixture(root: &Path) {
+        for i in 0..300 {
+            write_file(&root.join(format!("flat-{i:03}.PNG")));
+        }
+        write_file(&root.join("MiXeD/CaSe/Upper.PNG"));
+        write_file(&root.join("MiXeD/lower.jpg"));
+        write_file(&root.join("MiXeD/CaSe/deep/Deeper.WebP"));
+        write_file(&root.join("MiXeD/CaSe/deep/clip.mp4"));
+        write_file(&root.join("MiXeD/CaSe/deep/x-thumbnail.png"));
+        write_file(&root.join("MiXeD/Thumbnails/skip.png"));
+        write_file(&root.join("a b/\u{e9}t\u{e9}.png"));
+    }
+
+    #[test]
+    fn plain_files_are_listed_like_the_per_file_check_without_running_it() {
+        let root = TestDir::new("listing-oracle");
+        build_listing_fixture(&root.path);
+
+        let guard = CHECKED_FILES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = CHECKED_FILES.load(std::sync::atomic::Ordering::Relaxed);
+        let mut fast = Vec::new();
+        collect_images_recursive(&root.path, &root.path, &mut fast);
+        let after = CHECKED_FILES.load(std::sync::atomic::Ordering::Relaxed);
+        drop(guard);
+        assert_eq!(
+            after, before,
+            "a plain file must not take the per-file canonicalize"
+        );
+        assert_eq!(fast.len(), 300 + 4);
+
+        let checked = batched_listing(&root.path, &root.path, FileCheck::Always);
+        assert_eq!(
+            fast, checked,
+            "same strings, case and order as the per-file check"
+        );
+        let mut serial = Vec::new();
+        collect_images_recursive_serial(&root.path, &root.path, &mut serial);
+        assert_eq!(fast, serial);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn listing_keeps_the_callers_spelling_when_the_root_differs_in_case() {
+        let root = TestDir::new("listing-case");
+        build_listing_fixture(&root.path);
+        let spelled = PathBuf::from(root.path.to_string_lossy().to_uppercase());
+
+        let fast = batched_listing(&spelled, &spelled, FileCheck::ReparsePointsOnly);
+        let checked = batched_listing(&spelled, &spelled, FileCheck::Always);
+        assert_eq!(fast, checked);
+        assert!(fast.contains(&"MiXeD/CaSe/Upper.PNG".to_string()));
+        assert!(!fast.iter().any(|path| path.starts_with("//?")));
+    }
+
+    #[test]
+    fn linked_files_are_never_listed_by_the_fast_path() {
+        let (root, _outside, outside_image, _expected) = create_link_fixture("fast-linked-file");
+        let linked_file = root.path.join("linked-file.png");
+        if let Err(error) = create_file_link(&outside_image, &linked_file) {
+            eprintln!("Skipping file link coverage because link creation failed: {error}");
+            return;
+        }
+
+        let fast = batched_listing(&root.path, &root.path, FileCheck::ReparsePointsOnly);
+        assert_eq!(
+            fast,
+            batched_listing(&root.path, &root.path, FileCheck::Always)
+        );
+        assert!(!fast.iter().any(|path| path.contains("linked-file")));
+
+        // A link is a reparse point on Windows, so it takes the full check if it ever reaches it.
+        #[cfg(windows)]
+        {
+            let entry = fs::read_dir(&root.path)
+                .unwrap()
+                .flatten()
+                .find(|entry| entry.file_name() == "linked-file.png")
+                .expect("link is listed by read_dir");
+            assert!(is_reparse_point(&entry));
+        }
     }
 }

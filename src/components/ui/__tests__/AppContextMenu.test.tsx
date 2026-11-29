@@ -5,15 +5,7 @@ import { createDefaultAppSettings } from '../../../constants/defaultSettings';
 import type { useAppActions } from '../../../hooks/useAppActions';
 import type { useCollectionOperations } from '../../../hooks/useCollectionOperations';
 import type { useModalManager } from '../../../hooks/useModalManager';
-import {
-    AIImage,
-    AppSettings,
-    Collection,
-    ContextMenuState,
-    FilterState,
-    GeneratorTool,
-    ImageMetadata,
-} from '../../../types';
+import { AIImage, AppSettings, Collection, ContextMenuState, FilterState, GeneratorTool, ImageMetadata } from '../../../types';
 import { AppContextMenu } from '../AppContextMenu';
 
 interface ModelThumbnail {
@@ -36,7 +28,7 @@ interface CapturedMenuProps extends Record<string, unknown> {
     onCopyPrompt: () => void;
     onCopySeed?: () => void;
     onCopyGenerationInfo: () => void;
-    onCopyImage: () => Promise<void>;
+    onCopyImage?: () => Promise<void>;
     onCopyFilePath: () => void;
     onAddToCollection: () => void;
     onMoveToCollection: () => void;
@@ -70,6 +62,7 @@ const osMocks = vi.hoisted(() => ({
     isOsOpenUnavailable: vi.fn(),
 }));
 const imageRepoMocks = vi.hoisted(() => ({ toggleImageIntermediate: vi.fn() }));
+const imageClipboardMocks = vi.hoisted(() => ({ copyImageToClipboard: vi.fn() }));
 const tauriMocks = vi.hoisted(() => ({ invoke: vi.fn() }));
 const queryMocks = vi.hoisted(() => ({ invalidateQueries: vi.fn() }));
 
@@ -93,7 +86,7 @@ vi.mock('../../../stores/collectionStore', () => ({
 }));
 
 vi.mock('../../../utils/maskingUtils', async (importOriginal) => ({
-    ...await importOriginal<typeof import('../../../utils/maskingUtils')>(),
+    ...(await importOriginal<typeof import('../../../utils/maskingUtils')>()),
     isImageMasked: maskingMocks.isImageMasked,
 }));
 
@@ -104,6 +97,7 @@ vi.mock('../../../services/runtime', () => ({
 vi.mock('../../../services/osOpen', () => osMocks);
 
 vi.mock('../../../services/db/imageRepo', () => imageRepoMocks);
+vi.mock('../../../services/imageClipboard', () => imageClipboardMocks);
 
 vi.mock('@tauri-apps/api/core', () => tauriMocks);
 
@@ -132,10 +126,7 @@ const baseMetadata = (): ImageMetadata => ({
     isIntermediate: false,
 });
 
-const createImage = (
-    imageOverrides: Partial<Omit<AIImage, 'metadata'>> = {},
-    metadataOverrides: Partial<ImageMetadata> = {},
-): AIImage => ({
+const createImage = (imageOverrides: Partial<Omit<AIImage, 'metadata'>> = {}, metadataOverrides: Partial<ImageMetadata> = {}): AIImage => ({
     id: 'C:/library/image.png',
     url: 'asset://image.png',
     thumbnailUrl: 'asset://thumb.png',
@@ -177,7 +168,7 @@ const createFilters = (collectionId: string | null = 'collection-1'): FilterStat
 const actionMocks = {
     toggleFavorite: vi.fn(),
     handlePinImage: vi.fn(),
-    handleBulkMask: vi.fn(),
+    handleBulkMask: vi.fn().mockResolvedValue(undefined),
     requestDeleteForId: vi.fn(),
 };
 
@@ -195,7 +186,7 @@ const modalMocks = {
 
 const onClose = vi.fn();
 const onMoveToCollection = vi.fn();
-const clipboardWriteText = vi.fn();
+const clipboardWriteText = vi.fn().mockResolvedValue(undefined);
 const clipboardWrite = vi.fn();
 
 const requireMenu = (): CapturedMenuProps => {
@@ -211,19 +202,20 @@ const renderMenu = ({
     contextMenu?: ContextMenuState | null;
     images?: AIImage[];
     filters?: FilterState;
-} = {}) => render(
-    <AppContextMenu
-        contextMenu={contextMenu}
-        onClose={onClose}
-        images={images}
-        actions={actionMocks as unknown as ReturnType<typeof useAppActions>}
-        fileOps={{}}
-        colOps={collectionOperationMocks as unknown as ReturnType<typeof useCollectionOperations>}
-        onMoveToCollection={onMoveToCollection}
-        modals={modalMocks as unknown as ReturnType<typeof useModalManager>}
-        filters={filters}
-    />,
-);
+} = {}) =>
+    render(
+        <AppContextMenu
+            contextMenu={contextMenu}
+            onClose={onClose}
+            images={images}
+            actions={actionMocks as unknown as ReturnType<typeof useAppActions>}
+            fileOps={{}}
+            colOps={collectionOperationMocks as unknown as ReturnType<typeof useCollectionOperations>}
+            onMoveToCollection={onMoveToCollection}
+            modals={modalMocks as unknown as ReturnType<typeof useModalManager>}
+            filters={filters}
+        />
+    );
 
 describe('AppContextMenu', () => {
     beforeEach(() => {
@@ -251,9 +243,12 @@ describe('AppContextMenu', () => {
             configurable: true,
             value: { writeText: clipboardWriteText, write: clipboardWrite },
         });
-        vi.stubGlobal('ClipboardItem', class ClipboardItem {
-            constructor(public readonly items: Record<string, Blob>) { }
-        });
+        vi.stubGlobal(
+            'ClipboardItem',
+            class ClipboardItem {
+                constructor(public readonly items: Record<string, Blob>) {}
+            }
+        );
     });
 
     afterEach(() => {
@@ -290,11 +285,7 @@ describe('AppContextMenu', () => {
             enableAI: true,
             activeCollectionName: 'Favorites',
         });
-        expect(maskingMocks.isImageMasked).toHaveBeenCalledWith(
-            expect.objectContaining({ id: 'C:/library/image.png' }),
-            true,
-            ['secret'],
-        );
+        expect(maskingMocks.isImageMasked).toHaveBeenCalledWith(expect.objectContaining({ id: 'C:/library/image.png' }), true, ['secret']);
         expect(menu.modelsForThumbnail).toEqual([
             { name: 'dream-model.safetensors', hash: 'model-hash', type: 'checkpoint' },
             { name: 'Detail', hash: 'lora_Detail', type: 'loras' },
@@ -314,36 +305,32 @@ describe('AppContextMenu', () => {
 
         renderMenu();
 
-        expect(maskingMocks.isImageMasked).toHaveBeenCalledWith(
-            expect.objectContaining({ id: 'C:/library/image.png' }),
-            true,
-            [],
-        );
+        expect(maskingMocks.isImageMasked).toHaveBeenCalledWith(expect.objectContaining({ id: 'C:/library/image.png' }), true, []);
         expect(settingsMock.state.settings.maskedKeywords).toEqual(['retained']);
     });
 
     it('supports object model names and smart collection labels', () => {
-        const image = createImage({}, {
-            model: { name: 'Object Model' } as unknown as string,
-            modelHash: undefined,
-            loras: undefined,
-            embeddings: undefined,
-            hypernetworks: undefined,
-            controlNets: undefined,
-            ipAdapters: undefined,
-        });
+        const image = createImage(
+            {},
+            {
+                model: { name: 'Object Model' } as unknown as string,
+                modelHash: undefined,
+                loras: undefined,
+                embeddings: undefined,
+                hypernetworks: undefined,
+                controlNets: undefined,
+                ipAdapters: undefined,
+            }
+        );
 
         renderMenu({ images: [image], filters: createFilters('smart-1') });
 
         expect(requireMenu().activeCollectionName).toBe('Smart');
-        expect(requireMenu().modelsForThumbnail).toEqual([
-            { name: 'Object Model', hash: 'name:Object Model', type: 'checkpoint' },
-        ]);
+        expect(requireMenu().modelsForThumbnail).toEqual([{ name: 'Object Model', hash: 'name:Object Model', type: 'checkpoint' }]);
     });
 
-    it('copies prompts, seeds, generation details, file paths, and image blobs', async () => {
-        const blob = new Blob(['image'], { type: 'image/png' });
-        vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ blob: vi.fn().mockResolvedValue(blob) }));
+    it('copies prompts, seeds, generation details, file paths, and the image itself', async () => {
+        imageClipboardMocks.copyImageToClipboard.mockResolvedValue({ status: 'ok', data: null });
         renderMenu();
         const menu = requireMenu();
 
@@ -351,27 +338,46 @@ describe('AppContextMenu', () => {
         menu.onCopySeed?.();
         menu.onCopyGenerationInfo();
         menu.onCopyFilePath();
-        await menu.onCopyImage();
+        await menu.onCopyImage?.();
 
         expect(clipboardWriteText).toHaveBeenNthCalledWith(1, 'a secret castle');
         expect(clipboardWriteText).toHaveBeenNthCalledWith(2, '42');
         expect(clipboardWriteText).toHaveBeenNthCalledWith(3, expect.stringContaining('Negative Prompt: blurry'));
         expect(clipboardWriteText).toHaveBeenNthCalledWith(3, expect.stringContaining('Raw Parameters:\nraw generation data'));
         expect(clipboardWriteText).toHaveBeenNthCalledWith(4, 'C:/library/image.png');
-        expect(clipboardWrite).toHaveBeenCalledOnce();
+        expect(clipboardWriteText).toHaveBeenCalledTimes(4);
+        expect(imageClipboardMocks.copyImageToClipboard).toHaveBeenCalledWith('C:/library/image.png');
+        expect(clipboardWrite).not.toHaveBeenCalled();
         expect(toastMocks.addToast).toHaveBeenCalledWith('Image copied to clipboard', 'success');
         expect(onClose).toHaveBeenCalledTimes(5);
     });
 
-    it('falls back to the image URL when clipboard blob copying fails', async () => {
-        vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('blocked')));
+    it('reports a failed image copy instead of silently copying a path', async () => {
+        // Users paste expecting pixels; a path on the clipboard looks like success
+        // in the toast but pastes as text, which is the bug in #494.
+        imageClipboardMocks.copyImageToClipboard.mockResolvedValue({ status: 'error', error: 'Failed to decode image' });
         renderMenu();
 
-        await requireMenu().onCopyImage();
+        await requireMenu().onCopyImage?.();
 
-        expect(clipboardWriteText).toHaveBeenCalledWith('asset://image.png');
-        expect(toastMocks.addToast).toHaveBeenCalledWith('Image path copied (fallback)', 'info');
+        expect(clipboardWriteText).not.toHaveBeenCalled();
+        expect(toastMocks.addToast).toHaveBeenCalledWith("Couldn't copy the image: Failed to decode image", 'error');
         expect(onClose).toHaveBeenCalledOnce();
+    });
+
+    it('shows no toast for a repeat click ignored while a copy runs', async () => {
+        imageClipboardMocks.copyImageToClipboard.mockResolvedValue({ status: 'ignored' });
+        renderMenu();
+
+        await requireMenu().onCopyImage?.();
+
+        expect(toastMocks.addToast).not.toHaveBeenCalled();
+    });
+
+    it('offers no Copy image for videos', () => {
+        renderMenu({ images: [createImage({ mediaType: 'video' } as Partial<AIImage>)] });
+
+        expect(requireMenu().onCopyImage).toBeUndefined();
     });
 
     it('routes collection and image mutations to their owning hooks', async () => {
@@ -391,10 +397,7 @@ describe('AppContextMenu', () => {
         expect(modalMocks.setSourceCollectionId).toHaveBeenCalledWith(null);
         expect(modalMocks.openModal).toHaveBeenCalledWith('addToCollection');
         expect(onMoveToCollection).toHaveBeenCalledOnce();
-        expect(collectionOperationMocks.removeImagesFromCollection).toHaveBeenCalledWith(
-            ['C:/library/image.png'],
-            'collection-1',
-        );
+        expect(collectionOperationMocks.removeImagesFromCollection).toHaveBeenCalledWith(['C:/library/image.png'], 'collection-1');
         expect(actionMocks.toggleFavorite).toHaveBeenCalledWith('C:/library/image.png');
         expect(actionMocks.handlePinImage).toHaveBeenCalledWith('C:/library/image.png', false);
         expect(actionMocks.handleBulkMask).toHaveBeenCalledWith('C:/library/image.png', false);
@@ -441,7 +444,7 @@ describe('AppContextMenu', () => {
 
         expect(collectionOperationMocks.setCollectionThumbnail).toHaveBeenCalledWith(
             'collection-1',
-            expect.objectContaining({ id: 'C:/library/image.png' }),
+            expect.objectContaining({ id: 'C:/library/image.png' })
         );
         expect(collectionOperationMocks.resetCollectionThumbnail).toHaveBeenCalledWith('collection-1');
         expect(toastMocks.addToast).toHaveBeenCalledWith('Failed to update thumbnail', 'error');
@@ -471,7 +474,7 @@ describe('AppContextMenu', () => {
                 onMoveToCollection={onMoveToCollection}
                 modals={modalMocks as unknown as ReturnType<typeof useModalManager>}
                 filters={createFilters()}
-            />,
+            />
         );
         await act(async () => requireMenu().onSetModelThumbnail(model));
 
@@ -492,7 +495,6 @@ describe('AppContextMenu', () => {
 
         menu.onCopyPrompt?.();
         menu.onCopyGenerationInfo?.();
-        await menu.onCopyImage();
         menu.onCopyFilePath();
         menu.onTogglePin();
         await menu.onToggleIntermediate?.();
@@ -502,6 +504,7 @@ describe('AppContextMenu', () => {
         await menu.onSetModelThumbnail({ name: 'Missing', hash: 'none', type: 'checkpoint' });
 
         expect(menu.onCopySeed).toBeUndefined();
+        expect(menu.onCopyImage).toBeUndefined();
         expect(menu.onSetThumbnail).toBeUndefined();
         expect(menu.onUnsetThumbnail).toBeUndefined();
         expect(menu.modelsForThumbnail).toEqual([]);
@@ -511,36 +514,49 @@ describe('AppContextMenu', () => {
     });
 
     it('formats sparse generation metadata with placeholders and unmarks intermediates', async () => {
-        const image = createImage({}, {
-            tool: '' as GeneratorTool,
-            model: '',
-            modelHash: undefined,
-            seed: undefined,
-            steps: 0,
-            cfg: 0,
-            sampler: '',
-            positivePrompt: '',
-            negativePrompt: '',
-            rawParameters: undefined,
-            isIntermediate: true,
-            loras: undefined,
-            embeddings: undefined,
-            hypernetworks: undefined,
-            controlNets: undefined,
-            ipAdapters: undefined,
-        });
+        const image = createImage(
+            {},
+            {
+                tool: '' as GeneratorTool,
+                model: '',
+                modelHash: undefined,
+                seed: undefined,
+                steps: 0,
+                cfg: 0,
+                sampler: '',
+                positivePrompt: '',
+                negativePrompt: '',
+                rawParameters: undefined,
+                isIntermediate: true,
+                loras: undefined,
+                embeddings: undefined,
+                hypernetworks: undefined,
+                controlNets: undefined,
+                ipAdapters: undefined,
+            }
+        );
         renderMenu({ images: [image] });
         const menu = requireMenu();
 
         menu.onCopyGenerationInfo();
         await menu.onToggleIntermediate?.();
 
-        expect(clipboardWriteText).toHaveBeenCalledWith(
-            'Steps: ?, Sampler: ?, CFG scale: ?, Seed: ?, Size: 1024x768, Model: ?',
-        );
+        expect(clipboardWriteText).toHaveBeenCalledWith('Steps: ?, Sampler: ?, CFG scale: ?, Seed: ?, Size: 1024x768, Model: ?');
         expect(imageRepoMocks.toggleImageIntermediate).toHaveBeenCalledWith('C:/library/image.png', false);
         expect(toastMocks.addToast).toHaveBeenCalledWith('Unmarked as intermediate', 'info');
         expect(menu.modelsForThumbnail).toEqual([]);
+    });
+
+    it('copies the name of a record-shaped model, never [object Object]', () => {
+        const record = { name: 'Record model', key: 'k', hash: 'h', base: 'sdxl', type: 'main' };
+        const image = createImage({}, { model: record as unknown as string });
+        renderMenu({ images: [image] });
+
+        requireMenu().onCopyGenerationInfo();
+
+        const copied = String(clipboardWriteText.mock.calls.at(-1)?.[0]);
+        expect(copied).toContain('Model: Record model');
+        expect(copied).not.toContain('[object Object]');
     });
 
     it('does not dispatch id-dependent actions for a blank menu image id', async () => {
@@ -568,32 +584,54 @@ describe('AppContextMenu', () => {
         expect(tauriMocks.invoke).not.toHaveBeenCalled();
     });
 
+    it('never offers an [object Object] checkpoint when the model name is itself a record', () => {
+        const image = createImage(
+            {},
+            {
+                model: { name: { key: 'abc', base: 'sdxl' } } as unknown as string,
+                modelHash: undefined,
+                loras: undefined,
+                embeddings: undefined,
+                hypernetworks: undefined,
+                controlNets: undefined,
+                ipAdapters: undefined,
+            }
+        );
+        renderMenu({ images: [image] });
+
+        expect(requireMenu().modelsForThumbnail).toEqual([]);
+    });
+
     it('uses checkpoint fallback names only when a model hash is available', () => {
-        const namelessObject = createImage({}, {
-            model: { name: undefined } as unknown as string,
-            modelHash: undefined,
-            loras: undefined,
-            embeddings: undefined,
-            hypernetworks: undefined,
-            controlNets: undefined,
-            ipAdapters: undefined,
-        });
+        const namelessObject = createImage(
+            {},
+            {
+                model: { name: undefined } as unknown as string,
+                modelHash: undefined,
+                loras: undefined,
+                embeddings: undefined,
+                hypernetworks: undefined,
+                controlNets: undefined,
+                ipAdapters: undefined,
+            }
+        );
         renderMenu({ images: [namelessObject] });
         expect(requireMenu().modelsForThumbnail).toEqual([]);
 
-        const hashOnly = createImage({}, {
-            model: null as unknown as string,
-            modelHash: 'hash-only',
-            loras: undefined,
-            embeddings: undefined,
-            hypernetworks: undefined,
-            controlNets: undefined,
-            ipAdapters: undefined,
-        });
+        const hashOnly = createImage(
+            {},
+            {
+                model: null as unknown as string,
+                modelHash: 'hash-only',
+                loras: undefined,
+                embeddings: undefined,
+                hypernetworks: undefined,
+                controlNets: undefined,
+                ipAdapters: undefined,
+            }
+        );
         renderMenu({ images: [hashOnly] });
 
-        expect(requireMenu().modelsForThumbnail).toEqual([
-            { name: 'Checkpoint', hash: 'hash-only', type: 'checkpoint' },
-        ]);
+        expect(requireMenu().modelsForThumbnail).toEqual([{ name: 'Checkpoint', hash: 'hash-only', type: 'checkpoint' }]);
     });
 });

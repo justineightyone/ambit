@@ -1,5 +1,156 @@
 # Changelog
 
+## [0.17.0](https://github.com/AsuraAce/ambit/compare/v0.16.2...v0.17.0) (2026-11-29)
+
+
+### Features
+
+* **workflow:** add the workflow canvas data contract ([#614](https://github.com/AsuraAce/ambit/issues/614)) ([45991f7](https://github.com/AsuraAce/ambit/commit/45991f71a7886540691a219f12232faadcb79d14))
+* **workflow:** draw the workflow as a read-only node graph ([#619](https://github.com/AsuraAce/ambit/issues/619)) ([a583cc2](https://github.com/AsuraAce/ambit/commit/a583cc2ed2af0c89644a64aeb1f1f97c26bff1e2))
+* **workflow:** ease folds and tune the graph's zoom levels (round 2) ([#633](https://github.com/AsuraAce/ambit/issues/633)) ([f1a575e](https://github.com/AsuraAce/ambit/commit/f1a575eb5f40fd4f72cd018866d0bd778a237839))
+* **workflow:** fade all but the picked node's connections ([#645](https://github.com/AsuraAce/ambit/issues/645)) ([af97486](https://github.com/AsuraAce/ambit/commit/af9748693dd65e13b57891a5ff6bb384b09fcb2f))
+* **workflow:** float the saved image over the graph (P4) ([#638](https://github.com/AsuraAce/ambit/issues/638)) ([5413ffb](https://github.com/AsuraAce/ambit/commit/5413ffbab80cdea746560d4ee82bfd21b70ed0d9))
+* **workflow:** fly to clicked nodes, ease zoom flights and add the graph entrance ([#643](https://github.com/AsuraAce/ambit/issues/643)) ([8fb4b9c](https://github.com/AsuraAce/ambit/commit/8fb4b9ce03a6408bba42d8e29dbc7d8f0a4c5071))
+* **workflow:** open subgraphs from a row under the node and put the file name in the top bar ([#644](https://github.com/AsuraAce/ambit/issues/644)) ([3a9e987](https://github.com/AsuraAce/ambit/commit/3a9e98712bf88c01afeb46cb6817e2aade7f4644))
+* **workflow:** polish the graph's look (P2b) ([#631](https://github.com/AsuraAce/ambit/issues/631)) ([4047216](https://github.com/AsuraAce/ambit/commit/404721662ec747fa4f6f0c4eaebd96f26eb159f1))
+* **workflow:** read a workflow graph node by node (P3a) ([#635](https://github.com/AsuraAce/ambit/issues/635)) ([29eda2c](https://github.com/AsuraAce/ambit/commit/29eda2cd6c30f9eb52a2fb257840a33f91cc6889))
+* **workflow:** wire shapes, colours and a map for the graph (P3b) ([#637](https://github.com/AsuraAce/ambit/issues/637)) ([52e31cd](https://github.com/AsuraAce/ambit/commit/52e31cdcf28a914e659d3246e2cf5f7408748635))
+* **workflow:** zoom to a group from its title pill, and smaller overview pills ([#634](https://github.com/AsuraAce/ambit/issues/634)) ([886e067](https://github.com/AsuraAce/ambit/commit/886e067bad280909ae1789250489e2ef77cfdb93))
+
+
+### Bug Fixes
+
+* **import:** show the library refresh in the dock after an import's files are written ([#610](https://github.com/AsuraAce/ambit/issues/610)) ([959acb7](https://github.com/AsuraAce/ambit/commit/959acb73fa60a68bd9ad90d362b18f3224063def))
+* **import:** show when an import is waiting for the library database ([#612](https://github.com/AsuraAce/ambit/issues/612)) ([2aa171b](https://github.com/AsuraAce/ambit/commit/2aa171b0537570f1800afb4147f11a8121ea8ef1))
+* **library:** load gallery tiles without a thumbnail eagerly ([#624](https://github.com/AsuraAce/ambit/issues/624)) ([1647223](https://github.com/AsuraAce/ambit/commit/164722337ef2e6ef79633e44e874c475b0378661))
+* **startup:** journal an owner-cache build stopped by a switch as cancelled ([#606](https://github.com/AsuraAce/ambit/issues/606)) ([c51f85a](https://github.com/AsuraAce/ambit/commit/c51f85a0e901dca57b742f3cf66eaf3b6af01815)), closes [#592](https://github.com/AsuraAce/ambit/issues/592)
+* **watch:** make Live Watch thumbnails during import ([#626](https://github.com/AsuraAce/ambit/issues/626)) ([6278884](https://github.com/AsuraAce/ambit/commit/6278884c2c12bd6bfc15e0f3e2989d2dfc75f49e))
+* **watch:** stop the startup cache repair for Live Watch imports ([#617](https://github.com/AsuraAce/ambit/issues/617)) ([a2c3b70](https://github.com/AsuraAce/ambit/commit/a2c3b709a1a5f0827a73530e0319d0368804c8b3))
+* **workflow:** keyboard-only image pointing, frosted and themed search results ([#646](https://github.com/AsuraAce/ambit/issues/646)) ([36a7f99](https://github.com/AsuraAce/ambit/commit/36a7f99b4ae4dcebcefb3fe2f809b1a263ed6617))
+* **workflow:** stop the floating image's hover lighting from flickering ([#642](https://github.com/AsuraAce/ambit/issues/642)) ([df57f3c](https://github.com/AsuraAce/ambit/commit/df57f3c20453e6875b65e8193cadc0aab9d6b5c6)), closes [#452](https://github.com/AsuraAce/ambit/issues/452)
+
+
+### Performance Improvements
+
+* **db:** begin save_images_batch with an immediate transaction ([#611](https://github.com/AsuraAce/ambit/issues/611)) ([cfbf38f](https://github.com/AsuraAce/ambit/commit/cfbf38f097a234c2bdb6876c353871b637f0d12d))
+
+## [0.16.2](https://github.com/AsuraAce/ambit/compare/v0.16.1...v0.16.2) (2026-11-24)
+
+
+### Bug Fixes
+
+* **watch:** retry Live Watch imports that fail while the database is busy ([#604](https://github.com/AsuraAce/ambit/issues/604)) ([2a8c525](https://github.com/AsuraAce/ambit/commit/2a8c525c7808bddbfb0ccef65c7b828d717fea64))
+
+
+### Performance Improvements
+
+* **startup:** stop the automatic backup while owner-cache work runs and retry it ([#601](https://github.com/AsuraAce/ambit/issues/601)) ([54be2d3](https://github.com/AsuraAce/ambit/commit/54be2d37d3b2b3405b400540795e1518c8d4ded8))
+
+## [0.16.1](https://github.com/AsuraAce/ambit/compare/v0.16.0...v0.16.1) (2026-11-24)
+
+
+### Bug Fixes
+
+* **build:** run Vite through Node in build:guard instead of re-resolving pnpm ([#593](https://github.com/AsuraAce/ambit/issues/593)) ([bb78eea](https://github.com/AsuraAce/ambit/commit/bb78eeae6c2c7de386ffcc56b1fc7d24560751ef))
+* **invoke:** stop background facet rebuilds when an owner switch starts ([#591](https://github.com/AsuraAce/ambit/issues/591)) ([eadac3a](https://github.com/AsuraAce/ambit/commit/eadac3a4c5e391fd8083ba15d1fa64c6cd2fcec5))
+* **library:** show gallery tiles whose thumbnail loaded without needing a hover ([#596](https://github.com/AsuraAce/ambit/issues/596)) ([95f3900](https://github.com/AsuraAce/ambit/commit/95f390066f7e3f4ffdbba766f67e911297527760))
+* **library:** show the original for imported tiles that have no thumbnail yet ([#598](https://github.com/AsuraAce/ambit/issues/598)) ([2706c43](https://github.com/AsuraAce/ambit/commit/2706c433cccd167b7b8fe028a750b74f360cdde8))
+* **watch:** stop Live Watch imports from moving the folder catch-up cursor ([#595](https://github.com/AsuraAce/ambit/issues/595)) ([4c4e281](https://github.com/AsuraAce/ambit/commit/4c4e281e0ae7805d2381a3022768f36824494968))
+
+
+### Performance Improvements
+
+* **invoke:** record what an owner switch waits on before the visibility lock ([#589](https://github.com/AsuraAce/ambit/issues/589)) ([adc1508](https://github.com/AsuraAce/ambit/commit/adc15081af8d5d2b21c44a8fc2cc93e94aabf71b))
+* **metadata:** run the reparse count only when startup work has cleared and the job is not paused ([#600](https://github.com/AsuraAce/ambit/issues/600)) ([a91ccc8](https://github.com/AsuraAce/ambit/commit/a91ccc820cfbc67bb7f91a4e3e0dfa26e030530b))
+* **startup:** hold the automatic backup while an owner-cache build runs ([#586](https://github.com/AsuraAce/ambit/issues/586)) ([4c0d25e](https://github.com/AsuraAce/ambit/commit/4c0d25eab835ccad24ebdb798ece6d42145b7659))
+* **startup:** wait for the owner-cache build before the reparse-count scan ([#583](https://github.com/AsuraAce/ambit/issues/583)) ([c183187](https://github.com/AsuraAce/ambit/commit/c183187b9755ce3fed87f96f388a28879c115b6e))
+
+## [0.16.0](https://github.com/AsuraAce/ambit/compare/v0.15.0...v0.16.0) (2026-11-23)
+
+
+### Features
+
+* **invoke:** browse the previous owner during a user owner switch ([#529](https://github.com/AsuraAce/ambit/issues/529)) ([425be5f](https://github.com/AsuraAce/ambit/commit/425be5fa255c83cf63f6685ab107603ee0507140))
+* **invoke:** track the retained owner and refuse writes during an owner switch ([#528](https://github.com/AsuraAce/ambit/issues/528)) ([a58e1d9](https://github.com/AsuraAce/ambit/commit/a58e1d974ba91aca69cf17668508fb4d282cdd13))
+
+
+### Bug Fixes
+
+* **deps:** update url to 2.5.9 for RUSTSEC-2026-0592 ([#574](https://github.com/AsuraAce/ambit/issues/574)) ([3e9b1a3](https://github.com/AsuraAce/ambit/commit/3e9b1a3b249457f47499f3632ccd2fd42c8d61af))
+* **import:** import dropped files and folders in place ([#508](https://github.com/AsuraAce/ambit/issues/508)) ([c2d1e53](https://github.com/AsuraAce/ambit/commit/c2d1e53cfac2accd4448829a1e4c4b5550fead3f))
+* **invoke:** clear a collection the new owner can't see on an owner switch ([#576](https://github.com/AsuraAce/ambit/issues/576)) ([ecf3372](https://github.com/AsuraAce/ambit/commit/ecf33721d175b9c83960a5b7817ae54a35397314))
+* **logging:** log unhandled promise rejections ([#515](https://github.com/AsuraAce/ambit/issues/515)) ([edec64b](https://github.com/AsuraAce/ambit/commit/edec64b8b58e2056c071603df983a8fe70afc382))
+* **metadata:** pause the reparse during owner switches and keep late startup events ([#555](https://github.com/AsuraAce/ambit/issues/555)) ([262f6ae](https://github.com/AsuraAce/ambit/commit/262f6ae2223aea02a6d12086657d5e3eb9960d2d))
+* **metadata:** recount the reparse total after a pause ([#560](https://github.com/AsuraAce/ambit/issues/560)) ([5e8533a](https://github.com/AsuraAce/ambit/commit/5e8533a0e15e9ccffabd0f9801969c50bf46b8d2))
+* **viewer:** copy the image itself to the clipboard ([#507](https://github.com/AsuraAce/ambit/issues/507)) ([5e82a84](https://github.com/AsuraAce/ambit/commit/5e82a8470bb16cfc872efe79ea81288a6bb68314))
+
+
+### Performance Improvements
+
+* **invoke:** build a never-prepared user's caches faster ([#566](https://github.com/AsuraAce/ambit/issues/566)) ([fbddb1e](https://github.com/AsuraAce/ambit/commit/fbddb1edf489b697e56b9e58e449535846d05c92))
+* **invoke:** repair a never-prepared user's source facts faster ([#571](https://github.com/AsuraAce/ambit/issues/571)) ([7e2e78f](https://github.com/AsuraAce/ambit/commit/7e2e78f7d06655856f0f2bbc86e208e755d88ec6))
+* **invoke:** show the gallery at once for a single InvokeAI user while the cache repairs ([#543](https://github.com/AsuraAce/ambit/issues/543)) ([c8fa5ca](https://github.com/AsuraAce/ambit/commit/c8fa5cac39de5aa511064a9fc1114f2f179dd9d1))
+* **invoke:** stop superseded cache work when switching InvokeAI users ([#550](https://github.com/AsuraAce/ambit/issues/550)) ([d012fb7](https://github.com/AsuraAce/ambit/commit/d012fb7999b0c70146994511432c7229c76a085e))
+* **invoke:** switch back to a prepared InvokeAI user in seconds ([#564](https://github.com/AsuraAce/ambit/issues/564)) ([726467b](https://github.com/AsuraAce/ambit/commit/726467beabae422201c9879cc700af755b65f178))
+
+## [0.15.0](https://github.com/AsuraAce/ambit/compare/v0.14.2...v0.15.0) (2026-11-19)
+
+
+### Features
+
+* **ui:** show resource folder removal in the Activity Dock ([#481](https://github.com/AsuraAce/ambit/issues/481)) ([707a25f](https://github.com/AsuraAce/ambit/commit/707a25f32462074f3ff643de070f9bbd74934f9f))
+
+
+### Bug Fixes
+
+* **comfyui:** show the typed request when a MOSS reference image feeds the enhancer ([#505](https://github.com/AsuraAce/ambit/issues/505)) ([e5c6358](https://github.com/AsuraAce/ambit/commit/e5c63580576079e322eb7c3f37510469e4e27275))
+* **import:** name videos in the video import activity message ([#499](https://github.com/AsuraAce/ambit/issues/499)) ([d24dadd](https://github.com/AsuraAce/ambit/commit/d24daddd8d15cb4b7421d0d0bfd51605c68a7b15)), closes [#429](https://github.com/AsuraAce/ambit/issues/429)
+* **library:** roll back only the field a failed action changed ([#500](https://github.com/AsuraAce/ambit/issues/500)) ([1a6fd8b](https://github.com/AsuraAce/ambit/commit/1a6fd8b3393533e1cff2168acc9829c4df96e5af))
+* **library:** select the cards as drawn and keep small imports out of other views ([#475](https://github.com/AsuraAce/ambit/issues/475)) ([b7e88dd](https://github.com/AsuraAce/ambit/commit/b7e88dd489ab1dd0cd73b47be5d4e750291a17c6))
+* **library:** show a load error for a failed first page and roll back only touched images ([#490](https://github.com/AsuraAce/ambit/issues/490)) ([c112d73](https://github.com/AsuraAce/ambit/commit/c112d7327e9a44ae81bc7dc3b4829478cacd395b))
+* **library:** show the skeleton, not the previous view, when a collection opens ([#482](https://github.com/AsuraAce/ambit/issues/482)) ([3506248](https://github.com/AsuraAce/ambit/commit/3506248266eb6f536a53951944b5d9e5e5dd6d3e))
+* **library:** sort-aware import prepend and no selection against a kept previous view ([#489](https://github.com/AsuraAce/ambit/issues/489)) ([653d292](https://github.com/AsuraAce/ambit/commit/653d2921a9b89f3e5446293e6bc0611e3756608c))
+* **privacy:** end the privacy gate with a load error when the first page fails ([#502](https://github.com/AsuraAce/ambit/issues/502)) ([0e14d98](https://github.com/AsuraAce/ambit/commit/0e14d9869e3857bb6b0d906b4be6389935320b77))
+* **settings:** show folder removal progress and backend errors ([#473](https://github.com/AsuraAce/ambit/issues/473)) ([0155d40](https://github.com/AsuraAce/ambit/commit/0155d40f47dec858a8e77ae3d1e57fc6e7eab470))
+* **viewer:** read record-shaped models through readModelName ([#495](https://github.com/AsuraAce/ambit/issues/495)) ([ef9dc9d](https://github.com/AsuraAce/ambit/commit/ef9dc9dfdb9ef7b3cf41d4cd4fe84ffb6bcc5b27))
+
+## [0.14.2](https://github.com/AsuraAce/ambit/compare/v0.14.1...v0.14.2) (2026-11-18)
+
+
+### Bug Fixes
+
+* **comfyui:** show the typed request behind MOSS-Image's prompt enhancer ([#454](https://github.com/AsuraAce/ambit/issues/454)) ([428775f](https://github.com/AsuraAce/ambit/commit/428775f2e096bdf9615c9def3ecd011f1a8169d2))
+* **db:** check image scope by row so masks and other writes stop locking the library ([#465](https://github.com/AsuraAce/ambit/issues/465)) ([c8f0cfc](https://github.com/AsuraAce/ambit/commit/c8f0cfc6276f4c4dc8c665f5fbfaea75f1fe7539)), closes [#463](https://github.com/AsuraAce/ambit/issues/463)
+* **db:** stage facet rebuilds so background work stops locking out user writes ([#467](https://github.com/AsuraAce/ambit/issues/467)) ([f81b02c](https://github.com/AsuraAce/ambit/commit/f81b02cf060de511354d1c78cb44f4305304bad5))
+* **db:** stop folder removal and scoped writes from locking the library ([#471](https://github.com/AsuraAce/ambit/issues/471)) ([6214a01](https://github.com/AsuraAce/ambit/commit/6214a01be4fb1ebe31792b8a751feac8a4da4127)), closes [#469](https://github.com/AsuraAce/ambit/issues/469) [#466](https://github.com/AsuraAce/ambit/issues/466)
+* **library:** keep favorites and pins saving while background work holds the database ([#460](https://github.com/AsuraAce/ambit/issues/460)) ([703c6a7](https://github.com/AsuraAce/ambit/commit/703c6a7bfa9d9305cfd92d905e9f0d99138746aa))
+* **viewer:** open the clicked image, not the one at its grid position ([#459](https://github.com/AsuraAce/ambit/issues/459)) ([78177aa](https://github.com/AsuraAce/ambit/commit/78177aa94971ade5b0db6ac36e5d4a66f1910b9a)), closes [#456](https://github.com/AsuraAce/ambit/issues/456)
+
+## [0.14.1](https://github.com/AsuraAce/ambit/compare/v0.14.0...v0.14.1) (2026-11-16)
+
+
+### Bug Fixes
+
+* **deps:** clear npm and Rust dependency advisories ([#328](https://github.com/AsuraAce/ambit/issues/328)) ([06a2e23](https://github.com/AsuraAce/ambit/commit/06a2e2333ddda22db7a3cdbd65434ab070b1bb53))
+* **deps:** clear RustSEC advisories for openssl and libsqlite3-sys ([#366](https://github.com/AsuraAce/ambit/issues/366)) ([e3326bf](https://github.com/AsuraAce/ambit/commit/e3326bf07d87c7107ed28ee0bf900afde02c3e28))
+* **invoke:** integrate explicit InvokeAI setup onto v0.14.0 ([#331](https://github.com/AsuraAce/ambit/issues/331)) ([d5420a8](https://github.com/AsuraAce/ambit/commit/d5420a822f05755e360988470bf6f4350c985ac2))
+* **invoke:** open the InvokeAI source database read-only ([#386](https://github.com/AsuraAce/ambit/issues/386)) ([395377b](https://github.com/AsuraAce/ambit/commit/395377b10ea270bf0a959c7cd4d5c631e5610e6f))
+* **security:** allow Tauri IPC in production CSP ([#369](https://github.com/AsuraAce/ambit/issues/369)) ([1a9564c](https://github.com/AsuraAce/ambit/commit/1a9564ccfb059e49e46264838c0a6fc245a048c8))
+* **security:** check filesystem scope in list_invokeai_images ([#385](https://github.com/AsuraAce/ambit/issues/385)) ([7704246](https://github.com/AsuraAce/ambit/commit/770424663f57a132c699f52555ac8307d3a611dd)), closes [#382](https://github.com/AsuraAce/ambit/issues/382)
+* **security:** check filesystem scope in path-taking commands ([#402](https://github.com/AsuraAce/ambit/issues/402)) ([7da18f8](https://github.com/AsuraAce/ambit/commit/7da18f8ae7fa80322e506e4e61bf4c0b03bdea77))
+* **security:** grant library folders only inside recorded grants ([#423](https://github.com/AsuraAce/ambit/issues/423)) ([2e195b5](https://github.com/AsuraAce/ambit/commit/2e195b5afb6dab7a6cf559f2015454978c70497e))
+* **security:** grant library paths through a Rust-owned registry ([#419](https://github.com/AsuraAce/ambit/issues/419)) ([db309ef](https://github.com/AsuraAce/ambit/commit/db309ef002a71bc60ba550a2aabb4babc435eff4))
+* **security:** keep library folders out of the webview's fs-plugin scope ([#427](https://github.com/AsuraAce/ambit/issues/427)) ([73621fb](https://github.com/AsuraAce/ambit/commit/73621fbb8a5214794ffc5d5bf8bc5076a31b9709))
+* **security:** restrict the SQL plugin to Ambit's library database ([#396](https://github.com/AsuraAce/ambit/issues/396)) ([8543b26](https://github.com/AsuraAce/ambit/commit/8543b2627da80c95ce67d3e3ea2ee27a04613929))
+* **security:** restrict the thumbnail optimizer to Ambit's thumbnail folder ([#414](https://github.com/AsuraAce/ambit/issues/414)) ([de7c7ba](https://github.com/AsuraAce/ambit/commit/de7c7baaf7998b0d15dd0ef75dff4b14d527ce9e))
+* show model names and hashes from nested metadata records ([#420](https://github.com/AsuraAce/ambit/issues/420)) ([d33b710](https://github.com/AsuraAce/ambit/commit/d33b710748a825b6a7c556a7c6482ff9c418d8aa))
+
+
+### Performance Improvements
+
+* **startup:** cheap counts off the first page, and exit that stops long reads ([#438](https://github.com/AsuraAce/ambit/issues/438)) ([9d9dd0d](https://github.com/AsuraAce/ambit/commit/9d9dd0d38b841be1a8754c0076a18ec79a69b634))
+* **startup:** show the library within seconds after an import ([#431](https://github.com/AsuraAce/ambit/issues/431)) ([0862274](https://github.com/AsuraAce/ambit/commit/0862274fbc87d756939b5afc4ccc08e180ce07ca))
+
 ## [0.14.0](https://github.com/AsuraAce/ambit/compare/v0.13.3...v0.14.0) (2026-10-08)
 
 

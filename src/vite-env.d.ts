@@ -2,6 +2,8 @@
 
 interface ImportMetaEnv {
     readonly VITE_CAPTURE_MODE?: string;
+    readonly VITE_INVOKE_SYNC_TRACE?: string;
+    readonly VITE_AMBIT_PERF_HARNESS?: string;
 }
 
 interface ImportMeta {
@@ -10,7 +12,7 @@ interface ImportMeta {
 
 declare module '*?worker' {
     const workerConstructor: {
-        new(): Worker;
+        new (): Worker;
     };
     export default workerConstructor;
 }

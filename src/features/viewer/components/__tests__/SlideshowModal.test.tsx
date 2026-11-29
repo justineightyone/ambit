@@ -60,11 +60,14 @@ describe('SlideshowModal', () => {
         vi.useFakeTimers();
         vi.clearAllMocks();
         imageMocks.preloadedSources.length = 0;
-        vi.stubGlobal('Image', class Image {
-            set src(value: string) {
-                imageMocks.preloadedSources.push(value);
+        vi.stubGlobal(
+            'Image',
+            class Image {
+                set src(value: string) {
+                    imageMocks.preloadedSources.push(value);
+                }
             }
-        });
+        );
     });
 
     afterEach(() => {
@@ -75,9 +78,7 @@ describe('SlideshowModal', () => {
     });
 
     it('renders nothing while closed or when the requested image is missing', () => {
-        const { container, rerender } = render(
-            <SlideshowModal isOpen={false} images={images} initialIndex={0} onClose={onClose} />,
-        );
+        const { container, rerender } = render(<SlideshowModal isOpen={false} images={images} initialIndex={0} onClose={onClose} />);
         expect(container.innerHTML).toBe('');
 
         rerender(<SlideshowModal isOpen images={[]} initialIndex={0} onClose={onClose} />);
@@ -94,10 +95,19 @@ describe('SlideshowModal', () => {
         expect(imageMocks.preloadedSources).toEqual(['asset://image-2.png']);
     });
 
+    it('shows the name of a record-shaped model instead of crashing', () => {
+        const record = { name: 'Record model', key: 'k', hash: 'h', base: 'sdxl', type: 'main' };
+        const recordImage: AIImage = {
+            ...createImage(0),
+            metadata: { ...createImage(0).metadata, model: record as unknown as string },
+        };
+        render(<SlideshowModal isOpen images={[recordImage]} initialIndex={0} onClose={onClose} />);
+
+        expect(screen.getByText('Record model')).toBeTruthy();
+    });
+
     it('navigates forward, backward, and wraps at the first image', () => {
-        const { container } = render(
-            <SlideshowModal isOpen images={images} initialIndex={0} onClose={onClose} />,
-        );
+        const { container } = render(<SlideshowModal isOpen images={images} initialIndex={0} onClose={onClose} />);
 
         fireEvent.click(iconButton(container, 'lucide-chevron-right'));
         expect(screen.getByAltText('slideshow').getAttribute('src')).toBe('asset://image-1.png');
@@ -135,9 +145,7 @@ describe('SlideshowModal', () => {
     });
 
     it('advances on the playback timer and pauses when the backdrop is clicked', () => {
-        const { container } = render(
-            <SlideshowModal isOpen images={images} initialIndex={0} onClose={onClose} />,
-        );
+        const { container } = render(<SlideshowModal isOpen images={images} initialIndex={0} onClose={onClose} />);
 
         act(() => vi.advanceTimersByTime(5000));
         expect(screen.getByAltText('slideshow').getAttribute('src')).toBe('asset://image-1.png');
@@ -152,9 +160,7 @@ describe('SlideshowModal', () => {
     });
 
     it('cycles through every duration and keeps control clicks from pausing playback', () => {
-        const { container } = render(
-            <SlideshowModal isOpen images={images} initialIndex={0} onClose={onClose} />,
-        );
+        const { container } = render(<SlideshowModal isOpen images={images} initialIndex={0} onClose={onClose} />);
         const durationButton = screen.getByTitle('Toggle Duration');
 
         expect(durationButton.textContent).toContain('5s');
@@ -175,9 +181,7 @@ describe('SlideshowModal', () => {
     });
 
     it('hides an idle HUD, restores it on movement, and closes from the HUD button', () => {
-        const { container } = render(
-            <SlideshowModal isOpen images={images} initialIndex={0} onClose={onClose} />,
-        );
+        const { container } = render(<SlideshowModal isOpen images={images} initialIndex={0} onClose={onClose} />);
         const backdrop = container.firstElementChild;
         if (!(backdrop instanceof HTMLElement)) throw new Error('Missing slideshow backdrop');
 
@@ -192,17 +196,36 @@ describe('SlideshowModal', () => {
         expect(onClose).toHaveBeenCalledOnce();
     });
 
+    it('hides the HUD only after 3.5 s of inactivity and shows it again, already on the first frame, when reopened', () => {
+        const dialogClassPerCommit: (string | undefined)[] = [];
+        const ui = (isOpen: boolean) => (
+            <React.Profiler id="slideshow" onRender={() => dialogClassPerCommit.push(document.querySelector('[role="dialog"]')?.className)}>
+                <SlideshowModal isOpen={isOpen} images={images} initialIndex={0} onClose={onClose} />
+            </React.Profiler>
+        );
+        const { rerender } = render(ui(true));
+        const dialog = () => screen.getByRole('dialog');
+
+        act(() => vi.advanceTimersByTime(3499));
+        expect(dialog().className).not.toContain('cursor-none');
+        act(() => vi.advanceTimersByTime(1));
+        expect(dialog().className).toContain('cursor-none');
+
+        rerender(ui(false));
+        dialogClassPerCommit.length = 0;
+        rerender(ui(true));
+
+        expect(dialogClassPerCommit[0]).toBeDefined();
+        expect(dialogClassPerCommit.every((className) => !className?.includes('cursor-none'))).toBe(true);
+        act(() => vi.advanceTimersByTime(3499));
+        expect(dialog().className).not.toContain('cursor-none');
+        act(() => vi.advanceTimersByTime(1));
+        expect(dialog().className).toContain('cursor-none');
+    });
+
     it('uses shuffled navigation without repeating the current preloaded image', () => {
         const random = vi.spyOn(Math, 'random').mockReturnValue(0);
-        const { container } = render(
-            <SlideshowModal
-                isOpen
-                images={images}
-                initialIndex={0}
-                onClose={onClose}
-                isShuffleDefault
-            />,
-        );
+        const { container } = render(<SlideshowModal isOpen images={images} initialIndex={0} onClose={onClose} isShuffleDefault />);
 
         expect(random).toHaveBeenCalled();
         expect(imageMocks.preloadedSources.at(-1)).toBe('asset://image-1.png');
@@ -219,9 +242,7 @@ describe('SlideshowModal', () => {
 
     it('uses navigation fallback logic when a single image cannot be preloaded', () => {
         const singleImage = [images[0]];
-        const { container } = render(
-            <SlideshowModal isOpen images={singleImage} initialIndex={0} onClose={onClose} />,
-        );
+        const { container } = render(<SlideshowModal isOpen images={singleImage} initialIndex={0} onClose={onClose} />);
 
         expect(imageMocks.preloadedSources).toEqual([]);
         fireEvent.click(iconButton(container, 'lucide-chevron-right'));

@@ -3,12 +3,16 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { GeneratorTool, type AIImage } from '../../../../types';
 import { ImageViewer } from '../ImageViewer';
+import { endOwnerSwitchForTest, startOwnerSwitchForTest } from '../../../../test/ownerSwitch';
+import { useWorkflowGraphStore } from '../../../../stores/workflowGraphStore';
 
 const mockGetImageWithFullMetadata = vi.fn();
 const mockMetadataSidebar = vi.fn();
 const mockSetViewerTab = vi.fn();
 const viewerSettings = vi.hoisted(() => ({
     viewerPreferredTab: undefined as 'details' | 'metadata' | 'workflow' | undefined,
+    privacyEnabled: false,
+    privacyMaskIndexStatus: 'ready',
 }));
 const captures = vi.hoisted(() => ({
     toolbar: null as Record<string, unknown> | null,
@@ -20,7 +24,10 @@ const captures = vi.hoisted(() => ({
 }));
 const zoomMocks = vi.hoisted(() => ({ resetZoom: vi.fn(), zoomIn: vi.fn(), zoomOut: vi.fn() }));
 const toastMock = vi.hoisted(() => vi.fn());
+// Stands in for the workflow graph the real sidebar can open: it holds the keyboard while mounted.
+const graphProbe = vi.hoisted(() => ({ mounted: false }));
 const openFileMock = vi.hoisted(() => vi.fn());
+const copyImageMock = vi.hoisted(() => vi.fn());
 const assetAccessMock = vi.hoisted(() => vi.fn());
 const aiState = vi.hoisted(() => ({
     value: {
@@ -32,14 +39,12 @@ const aiState = vi.hoisted(() => ({
         openModal: vi.fn(),
         analyzePrompt: vi.fn(),
         generateVariations: vi.fn(),
-    }
+    },
 }));
 
 vi.mock('framer-motion', () => ({
     motion: {
-        div: ({ children, ...props }: React.HTMLAttributes<HTMLDivElement>) => (
-            <div {...props}>{children}</div>
-        ),
+        div: ({ children, ...props }: React.HTMLAttributes<HTMLDivElement>) => <div {...props}>{children}</div>,
     },
 }));
 
@@ -51,7 +56,7 @@ vi.mock('../MetadataSidebar', () => ({
     MetadataSidebar: (props: { image: AIImage } & Record<string, unknown>) => {
         mockMetadataSidebar(props);
         captures.sidebar = props;
-        return <div data-testid="metadata-sidebar" />;
+        return <div data-testid="metadata-sidebar">{graphProbe.mounted ? <GraphProbe src={props.image.url} /> : null}</div>;
     },
 }));
 
@@ -107,7 +112,15 @@ vi.mock('../../../../hooks/useImageAI', () => ({
 }));
 
 vi.mock('../../../../stores/settingsStore', () => ({
-    useSettingsStore: (selector: (state: { settings: Record<string, unknown>; isLoaded: boolean; setSettings: typeof mockSetViewerTab; privacyEnabled: boolean; privacyMaskIndexStatus: string }) => unknown) => (
+    useSettingsStore: (
+        selector: (state: {
+            settings: Record<string, unknown>;
+            isLoaded: boolean;
+            setSettings: typeof mockSetViewerTab;
+            privacyEnabled: boolean;
+            privacyMaskIndexStatus: string;
+        }) => unknown
+    ) =>
         selector({
             settings: {
                 enableAI: true,
@@ -117,16 +130,13 @@ vi.mock('../../../../stores/settingsStore', () => ({
             },
             isLoaded: true,
             setSettings: mockSetViewerTab,
-            privacyEnabled: false,
-            privacyMaskIndexStatus: 'ready',
-        })
-    ),
+            privacyEnabled: viewerSettings.privacyEnabled,
+            privacyMaskIndexStatus: viewerSettings.privacyMaskIndexStatus,
+        }),
 }));
 
 vi.mock('../../../../stores/collectionStore', () => ({
-    useCollectionStore: (selector: (state: { collections: never[] }) => unknown) => (
-        selector({ collections: [] })
-    ),
+    useCollectionStore: (selector: (state: { collections: never[] }) => unknown) => selector({ collections: [] }),
 }));
 
 vi.mock('../../../../services/assetScope', () => ({
@@ -141,6 +151,23 @@ vi.mock('../../../../services/osOpen', () => ({
     openFileInDefaultApp: (...args: unknown[]) => openFileMock(...args),
     isOsOpenUnavailable: (message: string) => message.includes('unavailable'),
 }));
+
+vi.mock('../../../../services/imageClipboard', () => ({
+    copyImageToClipboard: (...args: unknown[]) => copyImageMock(...args),
+}));
+
+/** Also floats the viewer's picture, as the real graph does. */
+function GraphProbe({ src }: { src: string }) {
+    React.useEffect(() => {
+        useWorkflowGraphStore.getState().setOpen(true);
+        return () => useWorkflowGraphStore.getState().setOpen(false);
+    }, []);
+    return (
+        <div data-testid="workflow-graph-probe">
+            <img data-testid="graph-float" src={src} alt="" />
+        </div>
+    );
+}
 
 const metadata = (positivePrompt: string) => ({
     tool: GeneratorTool.UNKNOWN,
@@ -186,8 +213,18 @@ describe('ImageViewer full metadata loading', () => {
         let resolveFirst!: (value: AIImage) => void;
         let resolveNext!: (value: AIImage | null) => void;
         mockGetImageWithFullMetadata
-            .mockImplementationOnce(() => new Promise<AIImage>(resolve => { resolveFirst = resolve; }))
-            .mockImplementationOnce(() => new Promise<AIImage | null>(resolve => { resolveNext = resolve; }));
+            .mockImplementationOnce(
+                () =>
+                    new Promise<AIImage>((resolve) => {
+                        resolveFirst = resolve;
+                    })
+            )
+            .mockImplementationOnce(
+                () =>
+                    new Promise<AIImage | null>((resolve) => {
+                        resolveNext = resolve;
+                    })
+            );
         const view = renderViewer();
         expect(captures.sidebar?.isLoading).toBe(true);
         const next = { ...lightImage, id: 'next-photo' };
@@ -202,11 +239,13 @@ describe('ImageViewer full metadata loading', () => {
     beforeEach(() => {
         vi.clearAllMocks();
         viewerSettings.viewerPreferredTab = undefined;
+        viewerSettings.privacyEnabled = false;
+        viewerSettings.privacyMaskIndexStatus = 'ready';
         mockSetViewerTab.mockReset();
         mockSetViewerTab.mockImplementation((update: { viewerPreferredTab: typeof viewerSettings.viewerPreferredTab }) => {
             viewerSettings.viewerPreferredTab = update.viewerPreferredTab;
         });
-        Object.keys(captures).forEach(key => {
+        Object.keys(captures).forEach((key) => {
             captures[key as keyof typeof captures] = null;
         });
         aiState.value.modalOpen = false;
@@ -238,7 +277,50 @@ describe('ImageViewer full metadata loading', () => {
         expect(screen.getByRole('dialog', { name: `Image viewer: ${lightImage.filename}` })).toBe(dialog);
         expect((captures.toolbar?.image as AIImage).filename).toBe(lightImage.filename);
         expect(mockGetImageWithFullMetadata).toHaveBeenCalledWith(lightImage.id);
-        expect(assetAccessMock).toHaveBeenCalledWith(lightImage.url);
+        // #392: Rust grants library folders at start; viewing never asks it to widen the scope.
+        expect(assetAccessMock).not.toHaveBeenCalled();
+    });
+
+    // #527: during an owner switch the scoped views already follow the target owner, so the viewer shows the
+    // gallery row with a note instead of reading the full record.
+    it('does not read the full record during an owner switch and says when details return', async () => {
+        startOwnerSwitchForTest();
+        try {
+            renderViewer();
+
+            await waitFor(() => expect(captures.sidebar?.isLoading).toBe(false));
+            expect(mockGetImageWithFullMetadata).not.toHaveBeenCalled();
+            expect(captures.sidebar?.detailsNotice).toBe('Full details return after the switch.');
+        } finally {
+            endOwnerSwitchForTest();
+        }
+    });
+
+    it('closes while Privacy Mode waits for its mask index', () => {
+        viewerSettings.privacyEnabled = true;
+        viewerSettings.privacyMaskIndexStatus = 'pending';
+        const { props } = renderViewer();
+
+        expect(screen.queryByTestId('image-canvas')).toBeNull();
+        expect(props.onClose).toHaveBeenCalledOnce();
+    });
+
+    // #527 S2: Privacy Mode is on by default and its mask index is rebuilt for the target owner during a
+    // switch, so the index check would close every image the user opens from the kept gallery. The kept
+    // page follows the retained view's privacy rule, which App applies before it opens the viewer.
+    it('opens an image during an owner switch while the mask index is rebuilt for the target owner', async () => {
+        viewerSettings.privacyEnabled = true;
+        viewerSettings.privacyMaskIndexStatus = 'pending';
+        startOwnerSwitchForTest();
+        try {
+            const { props } = renderViewer();
+
+            await waitFor(() => expect(screen.getByTestId('image-canvas')).toBeTruthy());
+            expect(screen.getByRole('dialog', { name: `Image viewer: ${lightImage.filename}` })).toBeTruthy();
+            expect(props.onClose).not.toHaveBeenCalled();
+        } finally {
+            endOwnerSwitchForTest();
+        }
     });
 
     it('uses a card reveal grant without showing a second image gate', async () => {
@@ -283,17 +365,19 @@ describe('ImageViewer full metadata loading', () => {
             originalState,
         });
 
-        render(<ImageViewer
-            image={lightImage}
-            onSetCollectionMembership={vi.fn().mockResolvedValue(true)}
-            onClose={vi.fn()}
-            onNext={vi.fn()}
-            onPrev={vi.fn()}
-            onSearch={vi.fn()}
-            onToggleFavorite={vi.fn()}
-            onOpenSettings={vi.fn()}
-            isOpen
-        />);
+        render(
+            <ImageViewer
+                image={lightImage}
+                onSetCollectionMembership={vi.fn().mockResolvedValue(true)}
+                onClose={vi.fn()}
+                onNext={vi.fn()}
+                onPrev={vi.fn()}
+                onSearch={vi.fn()}
+                onToggleFavorite={vi.fn()}
+                onOpenSettings={vi.fn()}
+                isOpen
+            />
+        );
 
         await waitFor(() => {
             const latestProps = mockMetadataSidebar.mock.calls.at(-1)?.[0] as { image: AIImage };
@@ -320,17 +404,19 @@ describe('ImageViewer full metadata loading', () => {
         };
         mockGetImageWithFullMetadata.mockResolvedValue(staleFullImage);
 
-        const { rerender } = render(<ImageViewer
-            image={staleFullImage}
-            onSetCollectionMembership={vi.fn().mockResolvedValue(true)}
-            onClose={vi.fn()}
-            onNext={vi.fn()}
-            onPrev={vi.fn()}
-            onSearch={vi.fn()}
-            onToggleFavorite={vi.fn()}
-            onOpenSettings={vi.fn()}
-            isOpen
-        />);
+        const { rerender } = render(
+            <ImageViewer
+                image={staleFullImage}
+                onSetCollectionMembership={vi.fn().mockResolvedValue(true)}
+                onClose={vi.fn()}
+                onNext={vi.fn()}
+                onPrev={vi.fn()}
+                onSearch={vi.fn()}
+                onToggleFavorite={vi.fn()}
+                onOpenSettings={vi.fn()}
+                isOpen
+            />
+        );
 
         await waitFor(() => expect(mockGetImageWithFullMetadata).toHaveBeenCalled());
 
@@ -340,17 +426,19 @@ describe('ImageViewer full metadata loading', () => {
             sourceKind: 'photograph',
             displayTimestamp: 456_789,
         };
-        rerender(<ImageViewer
-            image={automaticImage}
-            onSetCollectionMembership={vi.fn().mockResolvedValue(true)}
-            onClose={vi.fn()}
-            onNext={vi.fn()}
-            onPrev={vi.fn()}
-            onSearch={vi.fn()}
-            onToggleFavorite={vi.fn()}
-            onOpenSettings={vi.fn()}
-            isOpen
-        />);
+        rerender(
+            <ImageViewer
+                image={automaticImage}
+                onSetCollectionMembership={vi.fn().mockResolvedValue(true)}
+                onClose={vi.fn()}
+                onNext={vi.fn()}
+                onPrev={vi.fn()}
+                onSearch={vi.fn()}
+                onToggleFavorite={vi.fn()}
+                onOpenSettings={vi.fn()}
+                isOpen
+            />
+        );
 
         await waitFor(() => {
             const latestProps = mockMetadataSidebar.mock.calls.at(-1)?.[0] as { image: AIImage };
@@ -391,7 +479,13 @@ describe('ImageViewer full metadata loading', () => {
         const onToggleSidebar = vi.fn();
         const onDelete = vi.fn();
         const { container } = renderViewer({
-            onNext, onPrev, onClose, onToggleFavorite, onTogglePin, onToggleSidebar, onDelete
+            onNext,
+            onPrev,
+            onClose,
+            onToggleFavorite,
+            onTogglePin,
+            onToggleSidebar,
+            onDelete,
         });
         await waitFor(() => expect(mockMetadataSidebar).toHaveBeenCalled());
 
@@ -438,6 +532,54 @@ describe('ImageViewer full metadata loading', () => {
         input.remove();
     });
 
+    it('leaves Space to a focused button on the owner-switch dock above the viewer', async () => {
+        const onClose = vi.fn();
+        renderViewer({ onClose });
+        await waitFor(() => expect(mockMetadataSidebar).toHaveBeenCalled());
+
+        // The dock is portalled to document.body, outside the viewer, while a switch prepares.
+        const dock = document.createElement('div');
+        dock.setAttribute('data-activity-dock', '');
+        const cancel = document.createElement('button');
+        cancel.textContent = 'Cancel';
+        const inner = document.createElement('span');
+        cancel.appendChild(inner);
+        dock.appendChild(cancel);
+        document.body.appendChild(dock);
+        cancel.focus();
+
+        const onButton = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true });
+        act(() => cancel.dispatchEvent(onButton));
+        const onButtonChild = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true });
+        act(() => inner.dispatchEvent(onButtonChild));
+
+        // Not prevented, so the browser activates the button; the viewer stays open.
+        expect(onButton.defaultPrevented).toBe(false);
+        expect(onButtonChild.defaultPrevented).toBe(false);
+        expect(onClose).not.toHaveBeenCalled();
+        dock.remove();
+    });
+
+    // B1 of the #529 closure review: a grid card opens the viewer through a full-card button that keeps focus.
+    // Space must still close the viewer, not press that card (or a toolbar button) behind it.
+    it('closes on Space while the grid card that opened the viewer keeps focus', async () => {
+        const onClose = vi.fn();
+        renderViewer({ onClose });
+        await waitFor(() => expect(mockMetadataSidebar).toHaveBeenCalled());
+
+        const card = document.createElement('button');
+        card.setAttribute('aria-label', 'Open light.png');
+        document.body.appendChild(card);
+        card.focus();
+
+        const space = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true });
+        act(() => card.dispatchEvent(space));
+
+        expect(space.defaultPrevented).toBe(true);
+        expect(onClose).toHaveBeenCalledOnce();
+        card.remove();
+    });
+
     it('lets the AI modal own shortcuts and closes it before the viewer on Escape', () => {
         aiState.value.modalOpen = true;
         const onClose = vi.fn();
@@ -461,6 +603,79 @@ describe('ImageViewer full metadata loading', () => {
         expect(onClose).not.toHaveBeenCalled();
     });
 
+    it('leaves every viewer shortcut to the workflow graph while it is open', () => {
+        const onClose = vi.fn();
+        const onDelete = vi.fn();
+        const onNext = vi.fn();
+        const onPrev = vi.fn();
+        const onToggleFavorite = vi.fn();
+        const onTogglePin = vi.fn();
+        const onToggleSidebar = vi.fn();
+        const { container } = renderViewer({ onClose, onDelete, onNext, onPrev, onToggleFavorite, onTogglePin, onToggleSidebar });
+        useWorkflowGraphStore.setState({ open: true });
+        try {
+            for (const key of [' ', 'Delete', 'Backspace', 'ArrowRight', 'ArrowLeft', 'f', 'p', 'i', 'z', 'Escape']) {
+                const event = new KeyboardEvent('keydown', { key, cancelable: true });
+                act(() => window.dispatchEvent(event));
+                expect(event.defaultPrevented).toBe(false);
+            }
+        } finally {
+            useWorkflowGraphStore.setState({ open: false });
+        }
+
+        expect(onClose).not.toHaveBeenCalled();
+        expect(onDelete).not.toHaveBeenCalled();
+        expect(onNext).not.toHaveBeenCalled();
+        expect(onPrev).not.toHaveBeenCalled();
+        expect(onToggleFavorite).not.toHaveBeenCalled();
+        expect(onTogglePin).not.toHaveBeenCalled();
+        expect(onToggleSidebar).not.toHaveBeenCalled();
+        expect(container.firstElementChild?.className).not.toContain('bg-black');
+    });
+
+    describe('with the workflow graph open', () => {
+        beforeEach(() => {
+            graphProbe.mounted = true;
+        });
+        afterEach(() => {
+            graphProbe.mounted = false;
+            useWorkflowGraphStore.setState({ open: false });
+        });
+
+        // The graph, and the picture it floats, live only in the sidebar's subtree: a masked image that is not revealed
+        // mounts neither, and its source never reaches the page.
+        it('never mounts the graph or its floating image for a masked image that is not revealed', () => {
+            const { props } = renderViewer({ isMasked: true });
+            expect(screen.queryByTestId('workflow-graph-probe')).toBeNull();
+            expect(screen.queryByTestId('graph-float')).toBeNull();
+            expect(document.body.innerHTML).not.toContain(props.image.url);
+            expect(useWorkflowGraphStore.getState().open).toBe(false);
+        });
+
+        it('unmounts the graph and its floating image when the image becomes masked', async () => {
+            const view = renderViewer();
+            await waitFor(() => expect(screen.getByTestId('workflow-graph-probe')).toBeTruthy());
+            expect(screen.getByTestId('graph-float').getAttribute('src')).toBe(view.props.image.url);
+            expect(useWorkflowGraphStore.getState().open).toBe(true);
+
+            view.rerender(<ImageViewer {...view.props} isMasked />);
+            expect(screen.queryByTestId('workflow-graph-probe')).toBeNull();
+            expect(document.body.innerHTML).not.toContain(view.props.image.url);
+            expect(useWorkflowGraphStore.getState().open).toBe(false);
+        });
+
+        it('unmounts the graph while Privacy Mode waits for its mask index', async () => {
+            const view = renderViewer();
+            await waitFor(() => expect(screen.getByTestId('workflow-graph-probe')).toBeTruthy());
+
+            viewerSettings.privacyEnabled = true;
+            viewerSettings.privacyMaskIndexStatus = 'pending';
+            view.rerender(<ImageViewer {...view.props} />);
+            expect(screen.queryByTestId('workflow-graph-probe')).toBeNull();
+            expect(useWorkflowGraphStore.getState().open).toBe(false);
+        });
+    });
+
     it('leaves all viewer shortcuts to an external modal while blocked', () => {
         const onClose = vi.fn();
         const onDelete = vi.fn();
@@ -481,15 +696,23 @@ describe('ImageViewer full metadata loading', () => {
     it('forwards sidebar edits, searches, collections, and AI commands', async () => {
         aiState.value.result = 'analysis result';
         const callbacks = {
-            onUpdateNotes: vi.fn(), onUpdatePrompt: vi.fn(), onUpdateNegativePrompt: vi.fn(),
-            onUpdateModel: vi.fn(), onUpdateTool: vi.fn(), onSetCollectionMembership: vi.fn().mockResolvedValue(true),
-            onSearch: vi.fn(), onRecoverMetadata: vi.fn(), onRevertMetadata: vi.fn(), onOpenSettings: vi.fn()
+            onUpdateNotes: vi.fn(),
+            onUpdatePrompt: vi.fn(),
+            onUpdateNegativePrompt: vi.fn(),
+            onUpdateModel: vi.fn(),
+            onUpdateTool: vi.fn(),
+            onSetCollectionMembership: vi.fn().mockResolvedValue(true),
+            onSearch: vi.fn(),
+            onRecoverMetadata: vi.fn(),
+            onRevertMetadata: vi.fn(),
+            onOpenSettings: vi.fn(),
         };
         renderViewer(callbacks);
         await waitFor(() => expect(captures.sidebar).toBeTruthy());
         const sidebar = captures.sidebar as {
             setActiveTab: (tab: 'edit') => void;
-            setNotes: (value: string) => void; setPromptValue: (value: string) => void;
+            setNotes: (value: string) => void;
+            setPromptValue: (value: string) => void;
             setNegativePromptValue: (value: string) => void;
             onUpdateNotes: (id: string, value: string) => void;
             onUpdatePrompt: (id: string, value: string) => void;
@@ -498,8 +721,11 @@ describe('ImageViewer full metadata loading', () => {
             onUpdateTool: (id: string, value: GeneratorTool) => void;
             onSetCollectionMembership: (id: string, collection: string, shouldBelong: boolean) => Promise<boolean>;
             onSearch: (term: string) => void;
-            onRecoverMetadata: () => void; onRevertMetadata: (id: string) => void;
-            onAIAnalysis: () => void; onGenerateVariations: () => void; onOpenAIResult: () => void;
+            onRecoverMetadata: () => void;
+            onRevertMetadata: (id: string) => void;
+            onAIAnalysis: () => void;
+            onGenerateVariations: () => void;
+            onOpenAIResult: () => void;
         };
         act(() => {
             sidebar.setActiveTab('edit');
@@ -559,14 +785,16 @@ describe('ImageViewer full metadata loading', () => {
         const stacked = { ...lightImage, stack: [large, small] };
         mockGetImageWithFullMetadata.mockImplementation(async (id: string) => ({
             ...(id === 'large' ? large : lightImage),
-            metadata: metadata(id)
+            metadata: metadata(id),
         }));
         renderViewer({ image: stacked });
         await waitFor(() => expect(captures.versions).toBeTruthy());
         const versions = captures.versions as {
-            versions: AIImage[]; onVersionSelect: (id: string) => void; activeVersionId: string;
+            versions: AIImage[];
+            onVersionSelect: (id: string) => void;
+            activeVersionId: string;
         };
-        expect(versions.versions.map(image => image.id)).toEqual(['small', 'large']);
+        expect(versions.versions.map((image) => image.id)).toEqual(['small', 'large']);
 
         act(() => versions.onVersionSelect('large'));
         await waitFor(() => expect(mockGetImageWithFullMetadata).toHaveBeenCalledWith('large'));
@@ -581,15 +809,13 @@ describe('ImageViewer full metadata loading', () => {
         const clipboardWriteText = vi.fn().mockResolvedValue(undefined);
         const share = vi.fn().mockResolvedValue(undefined);
         Object.defineProperty(navigator, 'clipboard', {
-            configurable: true, value: { write: clipboardWrite, writeText: clipboardWriteText }
+            configurable: true,
+            value: { write: clipboardWrite, writeText: clipboardWriteText },
         });
         Object.defineProperty(navigator, 'share', { configurable: true, value: share });
-        vi.stubGlobal('ClipboardItem', class ClipboardItem {
-            constructor(public value: Record<string, Blob>) {}
-        });
-        const blob = new Blob(['image'], { type: 'image/png' });
-        const fetchMock = vi.fn().mockResolvedValue({ blob: vi.fn().mockResolvedValue(blob) });
-        vi.stubGlobal('fetch', fetchMock);
+        copyImageMock
+            .mockResolvedValueOnce({ status: 'ok', data: null })
+            .mockResolvedValueOnce({ status: 'error', error: 'decode failed' });
         openFileMock
             .mockResolvedValueOnce({ status: 'error', error: 'open unavailable' })
             .mockResolvedValueOnce({ status: 'error', error: 'permission denied' })
@@ -600,24 +826,30 @@ describe('ImageViewer full metadata loading', () => {
         const { container } = renderViewer({ onToggleFavorite, onTogglePin, onDelete });
         await waitFor(() => expect(captures.toolbar).toBeTruthy());
         const toolbar = captures.toolbar as {
-            onCopy: () => Promise<void>; onOpenExternal: () => Promise<void>; onShare: () => void;
-            onToggleTheater: () => void; onToggleFavorite: () => void; onTogglePin: () => void;
+            onCopy: () => Promise<void>;
+            onOpenExternal: () => Promise<void>;
+            onShare: () => void;
+            onToggleTheater: () => void;
+            onToggleFavorite: () => void;
+            onTogglePin: () => void;
             onDelete: () => void;
         };
 
+        // Copy goes through the native command with the image's library path, and
+        // both outcomes are visible to the user (the old path failed silently).
         await toolbar.onCopy();
-        expect(clipboardWrite).toHaveBeenCalled();
-        fetchMock.mockRejectedValueOnce(new Error('copy failed'));
-        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+        expect(copyImageMock).toHaveBeenCalledWith(lightImage.id);
+        expect(toastMock).toHaveBeenNthCalledWith(1, 'Image copied to clipboard', 'success');
         await toolbar.onCopy();
-        expect(errorSpy).toHaveBeenCalledWith('Copy failed', expect.any(Error));
-        errorSpy.mockRestore();
+        expect(toastMock).toHaveBeenNthCalledWith(2, "Couldn't copy the image: decode failed", 'error');
+        expect(clipboardWrite).not.toHaveBeenCalled();
+        expect(clipboardWriteText).not.toHaveBeenCalled();
 
         await toolbar.onOpenExternal();
         await toolbar.onOpenExternal();
         await toolbar.onOpenExternal();
-        expect(toastMock).toHaveBeenNthCalledWith(1, 'open unavailable', 'info');
-        expect(toastMock).toHaveBeenNthCalledWith(2, 'permission denied', 'error');
+        expect(toastMock).toHaveBeenNthCalledWith(3, 'open unavailable', 'info');
+        expect(toastMock).toHaveBeenNthCalledWith(4, 'permission denied', 'error');
         toolbar.onShare();
         expect(share).toHaveBeenCalledWith({ title: lightImage.filename, url: lightImage.url });
         act(() => {
@@ -644,7 +876,9 @@ describe('ImageViewer full metadata loading', () => {
         Object.defineProperty(navigator, 'share', { configurable: true, value: undefined });
         renderViewer();
         const toolbar = captures.toolbar as {
-            onShare: () => void; onTogglePin?: () => void; onDelete?: () => void;
+            onShare: () => void;
+            onTogglePin?: () => void;
+            onDelete?: () => void;
         };
         toolbar.onShare();
         expect(toolbar.onTogglePin).toBeUndefined();
@@ -673,17 +907,12 @@ describe('ImageViewer full metadata loading', () => {
         expect(container.querySelector('[role="status"]')).toBeNull();
     });
 
-    it('handles metadata and asset loading failures and forwards AI errors to toast', async () => {
+    it('handles metadata loading failures and forwards AI errors to toast', async () => {
         const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
         mockGetImageWithFullMetadata.mockRejectedValue(new Error('metadata failed'));
-        assetAccessMock.mockRejectedValue(new Error('scope failed'));
         renderViewer();
 
-        await waitFor(() => expect(assetAccessMock).toHaveBeenCalled());
         await waitFor(() => expect(captures.sidebar?.isLoading).toBe(false));
-        await waitFor(() => expect(warnSpy).toHaveBeenCalledWith(
-            '[ImageViewer] Failed to register image path for viewer', expect.any(Error)
-        ));
         const config = captures.aiConfig as { onError: (message: string) => void };
         config.onError('AI failed');
         expect(toastMock).toHaveBeenCalledWith('AI failed', 'error');
@@ -699,14 +928,17 @@ describe('ImageViewer full metadata loading', () => {
             isPinned: true,
             notes: undefined,
             metadata: { ...metadata(''), negativePrompt: '', overrideModel: 'Override Model' },
-            stack: [version]
+            stack: [version],
         };
         mockGetImageWithFullMetadata.mockResolvedValue(null);
         const { container } = renderViewer({ image });
         await act(async () => Promise.resolve());
         expect(container.querySelector('[role="status"]')?.getAttribute('aria-label')).toBe('not liked, pinned');
         const sidebar = captures.sidebar as {
-            notes: string; promptValue: string; negativePromptValue: string; image: AIImage;
+            notes: string;
+            promptValue: string;
+            negativePromptValue: string;
+            image: AIImage;
         };
         expect(sidebar).toMatchObject({ notes: '', promptValue: '', negativePromptValue: '' });
         expect(sidebar.image.metadata.overrideModel).toBe('Override Model');
@@ -734,11 +966,11 @@ describe('ImageViewer full metadata loading', () => {
     it('preserves a reactive override model while merging matching full metadata', async () => {
         const image: AIImage = {
             ...lightImage,
-            metadata: { ...lightImage.metadata, overrideModel: 'Reactive Override' }
+            metadata: { ...lightImage.metadata, overrideModel: 'Reactive Override' },
         };
         mockGetImageWithFullMetadata.mockResolvedValue({
             ...lightImage,
-            metadata: { ...lightImage.metadata, model: 'Persisted Model' }
+            metadata: { ...lightImage.metadata, model: 'Persisted Model' },
         });
         renderViewer({ image });
 
@@ -746,17 +978,158 @@ describe('ImageViewer full metadata loading', () => {
             const sidebar = captures.sidebar as { image: AIImage };
             expect(sidebar.image.metadata).toMatchObject({
                 model: 'Persisted Model',
-                overrideModel: 'Reactive Override'
+                overrideModel: 'Reactive Override',
             });
         });
     });
 
     it('announces and styles a favorite-only image', () => {
         const { container } = renderViewer({
-            image: { ...lightImage, isFavorite: true, isPinned: false }
+            image: { ...lightImage, isFavorite: true, isPinned: false },
         });
         const status = container.querySelector('[role="status"]');
         expect(status?.getAttribute('aria-label')).toBe('liked, not pinned');
         expect(status?.querySelector('.fill-current')).toBeTruthy();
+    });
+});
+
+// #407: these resets happen during render, so no committed frame shows the previous state.
+describe('ImageViewer first committed frame after a change', () => {
+    const baseProps = (): React.ComponentProps<typeof ImageViewer> => ({
+        image: lightImage,
+        onClose: vi.fn(),
+        onNext: vi.fn(),
+        onPrev: vi.fn(),
+        onSearch: vi.fn(),
+        onToggleFavorite: vi.fn(),
+        onOpenSettings: vi.fn(),
+        isOpen: true,
+    });
+
+    /** Renders the viewer in a Profiler and records `probe()` after every commit. */
+    const renderWithCommitLog = <T,>(props: React.ComponentProps<typeof ImageViewer>, probe: () => T) => {
+        const commits: T[] = [];
+        const ui = (next: React.ComponentProps<typeof ImageViewer>) => (
+            <React.Profiler id="image-viewer" onRender={() => commits.push(probe())}>
+                <ImageViewer {...next} />
+            </React.Profiler>
+        );
+        const view = render(ui(props));
+        return { ...view, commits, rerenderWith: (next: React.ComponentProps<typeof ImageViewer>) => view.rerender(ui(next)) };
+    };
+
+    beforeEach(() => {
+        vi.clearAllMocks();
+        viewerSettings.privacyEnabled = false;
+        viewerSettings.privacyMaskIndexStatus = 'ready';
+        Object.keys(captures).forEach((key) => {
+            captures[key as keyof typeof captures] = null;
+        });
+        aiState.value.modalOpen = false;
+        mockGetImageWithFullMetadata.mockResolvedValue(lightImage);
+    });
+
+    afterEach(() => {
+        endOwnerSwitchForTest();
+        vi.clearAllTimers();
+        vi.useRealTimers();
+    });
+
+    it('requests only the next image after stepping away from a selected version', async () => {
+        const large = { ...lightImage, id: 'large', width: 512, height: 512 };
+        const props = { ...baseProps(), image: { ...lightImage, stack: [large] } };
+        const view = renderWithCommitLog(props, () => null);
+        act(() => (captures.versions as { onVersionSelect: (id: string) => void }).onVersionSelect('large'));
+        await waitFor(() => expect(mockGetImageWithFullMetadata).toHaveBeenCalledWith('large'));
+        mockGetImageWithFullMetadata.mockClear();
+
+        view.rerenderWith({ ...props, image: { ...lightImage, id: 'next' } });
+        await act(async () => Promise.resolve());
+
+        expect(mockGetImageWithFullMetadata.mock.calls).toEqual([['next']]);
+    });
+
+    it('opens during an owner switch without a loading frame', async () => {
+        startOwnerSwitchForTest();
+        const view = renderWithCommitLog(baseProps(), () => captures.sidebar?.isLoading);
+        await act(async () => Promise.resolve());
+
+        expect(view.commits.length).toBeGreaterThan(0);
+        expect(view.commits).not.toContain(true);
+    });
+
+    it('shows loading in the first frame after an owner switch ends', async () => {
+        mockGetImageWithFullMetadata.mockReturnValue(new Promise(() => undefined));
+        startOwnerSwitchForTest();
+        const view = renderWithCommitLog(baseProps(), () => captures.sidebar?.isLoading);
+        await act(async () => Promise.resolve());
+        view.commits.length = 0;
+
+        act(() => endOwnerSwitchForTest());
+
+        expect(view.commits[0]).toBe(true);
+        expect(mockGetImageWithFullMetadata).toHaveBeenCalledWith(lightImage.id);
+    });
+
+    it("never shows the previous image's notes or prompts after a step", async () => {
+        const first: AIImage = { ...lightImage, notes: 'first notes', metadata: metadata('first prompt') };
+        const next: AIImage = { ...lightImage, id: 'next', notes: 'next notes', metadata: metadata('next prompt') };
+        const props = { ...baseProps(), image: first };
+        const view = renderWithCommitLog(props, () => ({
+            notes: captures.sidebar?.notes,
+            prompt: captures.sidebar?.promptValue,
+        }));
+        await act(async () => Promise.resolve());
+        view.commits.length = 0;
+
+        view.rerenderWith({ ...props, image: next });
+
+        expect(view.commits[0]).toEqual({ notes: 'next notes', prompt: 'next prompt' });
+        expect(view.commits).not.toContainEqual(expect.objectContaining({ notes: 'first notes' }));
+    });
+
+    it('gates a masked image in the first frame after its reveal grant is withdrawn', async () => {
+        const props = { ...baseProps(), isMasked: true, initiallyRevealed: true };
+        const view = renderWithCommitLog(props, () => screen.queryByTestId('image-canvas') !== null);
+        await act(async () => Promise.resolve());
+        expect(screen.getByTestId('image-canvas')).toBeTruthy();
+        view.commits.length = 0;
+
+        view.rerenderWith({ ...props, initiallyRevealed: false });
+
+        expect(view.commits.length).toBeGreaterThan(0);
+        expect(view.commits).not.toContain(true);
+        expect(screen.getByRole('button', { name: 'Reveal image' })).toBeTruthy();
+    });
+
+    it('shows the status HUD in the first frame after a step', async () => {
+        vi.useFakeTimers();
+        const view = renderWithCommitLog(baseProps(), () => document.querySelector('[role="status"]') !== null);
+        await act(async () => Promise.resolve());
+        act(() => vi.advanceTimersByTime(1600));
+        expect(document.querySelector('[role="status"]')).toBeNull();
+        view.commits.length = 0;
+
+        view.rerenderWith({ ...baseProps(), image: { ...lightImage, id: 'next' } });
+
+        expect(view.commits[0]).toBe(true);
+        act(() => vi.advanceTimersByTime(1600));
+        expect(document.querySelector('[role="status"]')).toBeNull();
+    });
+
+    it('shows the controls in the first frame after leaving theater mode', async () => {
+        vi.useFakeTimers();
+        const view = renderWithCommitLog({ ...baseProps(), isSidebarOpen: true }, () => captures.toolbar?.showControls);
+        await act(async () => Promise.resolve());
+        const leftArea = screen.getByTestId('viewer-toolbar').parentElement as HTMLElement;
+        fireEvent.mouseMove(leftArea);
+        act(() => vi.advanceTimersByTime(3000));
+        act(() => (captures.toolbar as { onToggleTheater: () => void }).onToggleTheater());
+        expect(captures.toolbar?.showControls).toBe(false);
+        view.commits.length = 0;
+
+        act(() => (captures.toolbar as { onToggleTheater: () => void }).onToggleTheater());
+
+        expect(view.commits[0]).toBe(true);
     });
 });

@@ -1,16 +1,21 @@
-
+import type React from 'react';
+import { renderHook as renderPlainHook } from '@testing-library/react';
 import { renderHook, act, waitFor } from '../../test/testUtils';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { useQueryClient } from '@tanstack/react-query';
+import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest';
+import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/react-query';
 import { useAppActions } from '../useAppActions';
+import type { ActiveImageStateAdapter } from '../activeImageState';
 import type { ImagesQueryKey } from '../useImagesQuery';
 import type { AIImage, SourceKind } from '../../types';
+import { countPendingImageFieldWritesForTests } from '../../utils/imageFieldWrites';
+import { endOwnerSwitchForTest, OWNER_SWITCH_TOAST, startOwnerSwitchForTest } from '../../test/ownerSwitch';
 
-type MockImage = Pick<AIImage, 'id' | 'filename' | 'timestamp'> & Partial<AIImage> & {
-    detectedSourceKind?: SourceKind;
-    sourceKind?: SourceKind;
-    sourceKindOverride?: SourceKind;
-};
+type MockImage = Pick<AIImage, 'id' | 'filename' | 'timestamp'> &
+    Partial<AIImage> & {
+        detectedSourceKind?: SourceKind;
+        sourceKind?: SourceKind;
+        sourceKindOverride?: SourceKind;
+    };
 
 const mockAddToast = vi.fn();
 vi.mock('../useToast', () => ({
@@ -20,9 +25,19 @@ vi.mock('../useToast', () => ({
 }));
 
 const mockSetImages = vi.fn();
+// What the store holds after every setImages call so far, starting from `images`; rollbacks pass an updater.
+const replaySetImages = <T,>(images: T[]): T[] =>
+    mockSetImages.mock.calls.reduce((current: T[], call: unknown[]) => {
+        const next = call[0] as T[] | ((previous: T[]) => T[]);
+        return typeof next === 'function' ? next(current) : next;
+    }, images);
 const mockToggleImageFavorite = vi.fn();
 const mockToggleImagePin = vi.fn();
-const mockToggleImageMask = vi.fn();
+const mockSetImageMasks = vi.fn();
+// Each call returns a new value, so writes that share one deadline are easy to tell apart.
+let mockDeadlineCount = 0;
+const mockFlagWriteDeadline = vi.fn(() => (mockDeadlineCount += 1));
+const mockFlagDeadlines: Array<number | undefined> = [];
 const mockSetImageSourceKind = vi.fn();
 const mockRebuildThumbnailFacetCache = vi.fn();
 const mockBackfillParameterColumns = vi.fn();
@@ -31,9 +46,33 @@ const mockRefreshCollections = vi.fn();
 const mockRefreshSmartCounts = vi.fn();
 const mockSetPrivacyEnabled = vi.fn();
 const mockUpdateImagesQueryCaches = vi.fn();
+// The list the store holds right now: setImages writes it, getState reads it, a test may replace it.
+let mockLiveImages: MockImage[] | undefined;
 let mockStoreImages: MockImage[] = [
-    { id: '1', isFavorite: false, isPinned: false, filename: '1.png', timestamp: 100, detectedSourceKind: 'generated', sourceKind: 'generated', sourceKindOverride: undefined, captureWallTimeMs: undefined, displayTimestamp: 100 },
-    { id: '2', isFavorite: true, isPinned: true, filename: '2.png', timestamp: 200, detectedSourceKind: 'generated', sourceKind: 'generated', sourceKindOverride: undefined, captureWallTimeMs: undefined, displayTimestamp: 200 },
+    {
+        id: '1',
+        isFavorite: false,
+        isPinned: false,
+        filename: '1.png',
+        timestamp: 100,
+        detectedSourceKind: 'generated',
+        sourceKind: 'generated',
+        sourceKindOverride: undefined,
+        captureWallTimeMs: undefined,
+        displayTimestamp: 100,
+    },
+    {
+        id: '2',
+        isFavorite: true,
+        isPinned: true,
+        filename: '2.png',
+        timestamp: 200,
+        detectedSourceKind: 'generated',
+        sourceKind: 'generated',
+        sourceKindOverride: undefined,
+        captureWallTimeMs: undefined,
+        displayTimestamp: 200,
+    },
 ];
 let mockStoreFilters = { collectionId: 'col1' as string | null };
 let mockSettings = { confirmDelete: true, enableAI: false, maskingMode: 'blur' };
@@ -41,9 +80,16 @@ let mockPrivacyEnabled = false;
 let mockGeminiApiKey: string | null = null;
 
 vi.mock('../../services/db/imageRepo', () => ({
-    toggleImageFavorite: (id: string, isFavorite: boolean) => mockToggleImageFavorite(id, isFavorite),
-    toggleImagePin: (id: string, isPinned: boolean) => mockToggleImagePin(id, isPinned),
-    toggleImageMask: (id: string, value: boolean | null) => mockToggleImageMask(id, value),
+    flagWriteDeadline: () => mockFlagWriteDeadline(),
+    toggleImageFavorite: (id: string, isFavorite: boolean, deadline?: number) => {
+        mockFlagDeadlines.push(deadline);
+        return mockToggleImageFavorite(id, isFavorite);
+    },
+    toggleImagePin: (id: string, isPinned: boolean, deadline?: number) => {
+        mockFlagDeadlines.push(deadline);
+        return mockToggleImagePin(id, isPinned);
+    },
+    setImageMasks: (updates: unknown) => mockSetImageMasks(updates),
     setImageSourceKind: (ids: string[], value: string | null) => mockSetImageSourceKind(ids, value),
     rebuildThumbnailFacetCache: () => mockRebuildThumbnailFacetCache(),
     markAsDeleted: vi.fn(),
@@ -63,19 +109,24 @@ vi.mock('../../utils/imageQueryCache', async (importOriginal) => {
 });
 
 vi.mock('../../stores/searchStore', () => ({
-    useSearchStore: (selector: any) => selector({
-        images: mockStoreImages,
-        setImages: mockSetImages,
-        filters: mockStoreFilters,
-    }),
+    useSearchStore: Object.assign(
+        (selector: any) =>
+            selector({
+                images: mockStoreImages,
+                setImages: mockSetImages,
+                filters: mockStoreFilters,
+            }),
+        { getState: () => ({ images: mockLiveImages ?? mockStoreImages }) }
+    ),
 }));
 
 vi.mock('../../stores/settingsStore', () => {
-    const useSettingsStore = (selector: (state: unknown) => unknown) => selector({
-        settings: mockSettings,
-        privacyEnabled: mockPrivacyEnabled,
-        setPrivacyEnabled: mockSetPrivacyEnabled,
-    });
+    const useSettingsStore = (selector: (state: unknown) => unknown) =>
+        selector({
+            settings: mockSettings,
+            privacyEnabled: mockPrivacyEnabled,
+            setPrivacyEnabled: mockSetPrivacyEnabled,
+        });
     useSettingsStore.getState = () => ({ settings: mockSettings, geminiApiKey: mockGeminiApiKey });
     return { useSettingsStore };
 });
@@ -87,10 +138,11 @@ vi.mock('../../stores/libraryStore', () => ({
 }));
 
 vi.mock('../../stores/collectionStore', () => ({
-    useCollectionStore: (selector: any) => selector({
-        refreshCollections: mockRefreshCollections,
-        refreshSmartCounts: mockRefreshSmartCounts,
-    }),
+    useCollectionStore: (selector: any) =>
+        selector({
+            refreshCollections: mockRefreshCollections,
+            refreshSmartCounts: mockRefreshSmartCounts,
+        }),
 }));
 
 describe('useAppActions', () => {
@@ -113,7 +165,9 @@ describe('useAppActions', () => {
         viewingImageId: null,
         selectedImageIndex: null,
         setSelectedImageIndex: mockSetSelectedImageIndex,
-        get viewerImages() { return mockStoreImages as unknown as AIImage[]; },
+        get viewerImages() {
+            return mockStoreImages as unknown as AIImage[];
+        },
         setViewerSessionImages: mockSetViewerSessionImages,
         fileOps: mockFileOps,
         selectedIds: new Set(['1']),
@@ -125,9 +179,37 @@ describe('useAppActions', () => {
 
     beforeEach(() => {
         vi.clearAllMocks();
+        mockLiveImages = undefined;
+        mockSetImages.mockImplementation((next: MockImage[] | ((current: MockImage[]) => MockImage[])) => {
+            const current = mockLiveImages ?? mockStoreImages;
+            mockLiveImages = typeof next === 'function' ? next(current) : next;
+        });
+        mockFlagDeadlines.length = 0;
         mockStoreImages = [
-            { id: '1', isFavorite: false, isPinned: false, filename: '1.png', timestamp: 100, detectedSourceKind: 'generated', sourceKind: 'generated', sourceKindOverride: undefined, captureWallTimeMs: undefined, displayTimestamp: 100 },
-            { id: '2', isFavorite: true, isPinned: true, filename: '2.png', timestamp: 200, detectedSourceKind: 'generated', sourceKind: 'generated', sourceKindOverride: undefined, captureWallTimeMs: undefined, displayTimestamp: 200 },
+            {
+                id: '1',
+                isFavorite: false,
+                isPinned: false,
+                filename: '1.png',
+                timestamp: 100,
+                detectedSourceKind: 'generated',
+                sourceKind: 'generated',
+                sourceKindOverride: undefined,
+                captureWallTimeMs: undefined,
+                displayTimestamp: 100,
+            },
+            {
+                id: '2',
+                isFavorite: true,
+                isPinned: true,
+                filename: '2.png',
+                timestamp: 200,
+                detectedSourceKind: 'generated',
+                sourceKind: 'generated',
+                sourceKindOverride: undefined,
+                captureWallTimeMs: undefined,
+                displayTimestamp: 200,
+            },
         ];
         mockStoreFilters = { collectionId: 'col1' };
         mockSettings = { confirmDelete: true, enableAI: false, maskingMode: 'blur' };
@@ -135,7 +217,7 @@ describe('useAppActions', () => {
         mockGeminiApiKey = null;
         mockToggleImageFavorite.mockResolvedValue(undefined);
         mockToggleImagePin.mockResolvedValue(undefined);
-        mockToggleImageMask.mockResolvedValue(undefined);
+        mockSetImageMasks.mockResolvedValue(undefined);
         mockSetImageSourceKind.mockResolvedValue(1);
         mockRebuildThumbnailFacetCache.mockResolvedValue(undefined);
         mockBackfillParameterColumns.mockResolvedValue(0);
@@ -203,13 +285,13 @@ describe('useAppActions', () => {
 
         expect(mockSetImages).toHaveBeenCalled();
         const update = mockSetImages.mock.calls[0][0] as (images: typeof mockStoreImages) => typeof mockStoreImages;
-        expect(update(mockStoreImages).map(image => image.isFavorite)).toEqual([true, true]);
+        expect(update(mockStoreImages).map((image) => image.isFavorite)).toEqual([true, true]);
         expect(mockRefreshCollections).toHaveBeenCalledWith(true);
         expect(mockRefreshSmartCounts).toHaveBeenCalledWith({
             collectionIds: ['col1'],
             includeArchived: true,
             includePromptSearch: true,
-            markPending: true
+            markPending: true,
         });
         expect(mockAddToast).toHaveBeenCalledWith(expect.stringContaining('Favorited'), 'success');
     });
@@ -224,7 +306,7 @@ describe('useAppActions', () => {
         expect(mockToggleImageFavorite).toHaveBeenCalledWith('1', true);
         expect(mockSetImages).toHaveBeenCalled();
         const update = mockSetImages.mock.calls[0][0] as (images: typeof mockStoreImages) => typeof mockStoreImages;
-        expect(update(mockStoreImages).map(image => image.isFavorite)).toEqual([true, true]);
+        expect(update(mockStoreImages).map((image) => image.isFavorite)).toEqual([true, true]);
         expect(mockAddToast).not.toHaveBeenCalled();
     });
 
@@ -254,9 +336,87 @@ describe('useAppActions', () => {
             collectionIds: ['col1'],
             includeArchived: true,
             includePromptSearch: true,
-            markPending: true
+            markPending: true,
         });
         expect(mockAddToast).toHaveBeenCalledWith(expect.stringContaining('Pinned'), 'info');
+    });
+
+    // Each flag write retries while the library is busy (#457). Run in parallel, a large selection
+    // would hold every pooled connection and stall gallery reads, so bulk writes go one at a time.
+    it.each([
+        ['handleBulkPin', () => mockToggleImagePin],
+        ['handleBulkFavorite', () => mockToggleImageFavorite],
+    ] as const)('%s writes one image at a time', async (handler, getWrite) => {
+        const write = getWrite();
+        let inFlight = 0;
+        let maxInFlight = 0;
+        write.mockImplementation(async () => {
+            inFlight += 1;
+            maxInFlight = Math.max(maxInFlight, inFlight);
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            inFlight -= 1;
+        });
+        const { result } = renderHook(() => useAppActions({ ...props, selectedIds: new Set(['1', '2']) }));
+
+        await act(async () => {
+            result.current[handler]();
+            await vi.waitFor(() => expect(mockRefreshCollections).toHaveBeenCalledWith(true));
+        });
+
+        expect(write).toHaveBeenCalledTimes(2);
+        expect(maxInFlight).toBe(1);
+        // One retry window from the click for the whole selection, not a fresh 15 s per image.
+        expect(mockFlagWriteDeadline).toHaveBeenCalledOnce();
+        expect(mockFlagDeadlines).toEqual([mockDeadlineCount, mockDeadlineCount]);
+        write.mockReset();
+    });
+
+    // When a bulk write fails partway, the images before it are already changed in the database:
+    // they keep the change on screen, only the rest roll back, and the gallery and collection
+    // counts reload from the database (#492).
+    it.each([
+        ['handleBulkPin', 'isPinned', () => mockToggleImagePin, 'Failed to update pinned images'],
+        ['handleBulkFavorite', 'isFavorite', () => mockToggleImageFavorite, 'Failed to update favorite state'],
+    ] as const)('%s stops at the first failure, rolls back only the rest and resyncs', async (handler, field, getWrite, errorToast) => {
+        mockStoreImages = mockStoreImages.map((image) => ({ ...image, isFavorite: false, isPinned: false }));
+        const write = getWrite();
+        write.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('database is locked'));
+        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+        const { result } = renderHook(() => ({
+            actions: useAppActions({ ...props, selectedIds: new Set(['1', '2', '3']) }),
+            queryClient: useQueryClient(),
+        }));
+        const invalidateQueries = vi.spyOn(result.current.queryClient, 'invalidateQueries');
+
+        act(() => result.current.actions[handler]());
+        await waitFor(() => expect(mockAddToast).toHaveBeenCalledWith(errorToast, 'error'));
+
+        expect(write.mock.calls.map(([id]) => id)).toEqual(['1', '2']);
+        const onScreen = replaySetImages(mockStoreImages);
+        expect(onScreen.find((image) => image.id === '1')?.[field]).toBe(true);
+        expect(onScreen.find((image) => image.id === '2')?.[field]).toBe(false);
+        expect(countPendingImageFieldWritesForTests()).toBe(0);
+        expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['images'] });
+        expect(mockRefreshCollections).toHaveBeenCalledWith(true);
+        errorSpy.mockRestore();
+    });
+
+    it('does not reload the gallery when a bulk write fails before any image changed', async () => {
+        mockToggleImagePin.mockRejectedValueOnce(new Error('database is locked'));
+        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+        const { result } = renderHook(() => ({
+            actions: useAppActions({ ...props, selectedIds: new Set(['1', '2']) }),
+            queryClient: useQueryClient(),
+        }));
+        const invalidateQueries = vi.spyOn(result.current.queryClient, 'invalidateQueries');
+
+        act(() => result.current.actions.handleBulkPin());
+        await waitFor(() => expect(mockAddToast).toHaveBeenCalledWith('Failed to update pinned images', 'error'));
+
+        expect(mockToggleImagePin).toHaveBeenCalledOnce();
+        expect(invalidateQueries).not.toHaveBeenCalledWith({ queryKey: ['images'] });
+        expect(mockRefreshCollections).not.toHaveBeenCalled();
+        errorSpy.mockRestore();
     });
 
     it('should keep single-image pin feedback outside the viewer path', async () => {
@@ -272,14 +432,16 @@ describe('useAppActions', () => {
     });
 
     it('resets the materialized image kind when Automatic restores detection', async () => {
-        mockStoreImages = [{
-            ...mockStoreImages[0],
-            detectedSourceKind: 'photograph',
-            sourceKindOverride: 'other',
-            sourceKind: 'other',
-            captureWallTimeMs: 456_789,
-            displayTimestamp: 100,
-        }];
+        mockStoreImages = [
+            {
+                ...mockStoreImages[0],
+                detectedSourceKind: 'photograph',
+                sourceKindOverride: 'other',
+                sourceKind: 'other',
+                captureWallTimeMs: 456_789,
+                displayTimestamp: 100,
+            },
+        ];
         const { result } = renderHook(() => useAppActions(props));
 
         await act(async () => {
@@ -296,9 +458,7 @@ describe('useAppActions', () => {
             displayTimestamp: 456_789,
         });
 
-        const updateViewer = mockSetViewerSessionImages.mock.calls[0][0] as (
-            images: MockImage[] | null
-        ) => MockImage[] | null;
+        const updateViewer = mockSetViewerSessionImages.mock.calls[0][0] as (images: MockImage[] | null) => MockImage[] | null;
         expect(updateViewer(mockStoreImages)?.[0]).toMatchObject({
             sourceKindOverride: undefined,
             sourceKind: 'photograph',
@@ -327,9 +487,44 @@ describe('useAppActions', () => {
 
         expect(mockSetImages.mock.calls[0][0].map((img: { id: string }) => img.id)).toEqual(['2', '1']);
         await waitFor(() => {
-            expect(mockSetImages.mock.calls[1][0].map((img: { id: string }) => img.id)).toEqual(['1', '2']);
+            expect(replaySetImages(mockStoreImages).map((img) => img.id)).toEqual(['1', '2']);
             expect(mockAddToast).toHaveBeenCalledWith('Failed to update pinned state', 'error');
         });
+    });
+
+    it('reloads the gallery after a pin rollback once the list has moved on, so the pin is sorted again', async () => {
+        // Pin 1, then another page loads before the write fails: the rollback can only revert 1 in
+        // place, so its sorted position has to come from the database.
+        let failPin: (error: Error) => void = () => undefined;
+        mockToggleImagePin.mockReturnValueOnce(new Promise((_, reject) => (failPin = reject)));
+        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+        const { result } = renderHook(() => ({ actions: useAppActions(props), queryClient: useQueryClient() }));
+        const invalidateQueries = vi.spyOn(result.current.queryClient, 'invalidateQueries');
+
+        act(() => result.current.actions.handlePinImage('1', true));
+        mockLiveImages = [...(mockLiveImages ?? []), { id: '3', isFavorite: false, isPinned: false, filename: '3.png', timestamp: 50 }];
+        await act(async () => failPin(new Error('database is locked')));
+
+        await waitFor(() => expect(mockAddToast).toHaveBeenCalledWith('Failed to update pinned state', 'error'));
+        expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['images'] });
+        errorSpy.mockRestore();
+    });
+
+    it('leaves a newly opened view untouched when a favorite write from the previous view fails (#484)', async () => {
+        // The rollback may revert only what the write changed, never restore the old view's list.
+        let failFavorite: (error: Error) => void = () => undefined;
+        mockToggleImageFavorite.mockReturnValueOnce(new Promise((_, reject) => (failFavorite = reject)));
+        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+        const { result } = renderHook(() => useAppActions(props));
+
+        act(() => result.current.handleBulkFavorite());
+        const otherView = [{ id: 'other', isFavorite: false, isPinned: false, filename: 'other.png', timestamp: 1 }];
+        mockLiveImages = otherView;
+        await act(async () => failFavorite(new Error('database is locked')));
+
+        await waitFor(() => expect(mockAddToast).toHaveBeenCalledWith('Failed to update favorite state', 'error'));
+        expect(mockLiveImages).toBe(otherView);
+        errorSpy.mockRestore();
     });
 
     it('should toggle a viewer pin without a success toast', async () => {
@@ -352,7 +547,7 @@ describe('useAppActions', () => {
             timestamp: 300,
         } as unknown as AIImage;
         const activeImageState = {
-            getImage: (id: string) => id === directImage.id ? directImage : undefined,
+            getImage: (id: string) => (id === directImage.id ? directImage : undefined),
             updateImage: (id: string, updater: (image: AIImage) => AIImage) => {
                 if (id === directImage.id) directImage = updater(directImage);
             },
@@ -378,7 +573,7 @@ describe('useAppActions', () => {
             timestamp: 300,
         } as unknown as AIImage;
         const activeImageState = {
-            getImage: (id: string) => id === directImage.id ? directImage : undefined,
+            getImage: (id: string) => (id === directImage.id ? directImage : undefined),
             updateImage: (id: string, updater: (image: AIImage) => AIImage) => {
                 if (id === directImage.id) directImage = updater(directImage);
             },
@@ -404,7 +599,7 @@ describe('useAppActions', () => {
             timestamp: 300,
         } as unknown as AIImage;
         const activeImageState = {
-            getImage: (id: string) => id === directImage.id ? directImage : undefined,
+            getImage: (id: string) => (id === directImage.id ? directImage : undefined),
             updateImage: (id: string, updater: (image: AIImage) => AIImage) => {
                 if (id === directImage.id) directImage = updater(directImage);
             },
@@ -452,7 +647,7 @@ describe('useAppActions', () => {
     });
 
     it('should show the bulk pin toast without waiting for collection refresh', async () => {
-        mockRefreshCollections.mockImplementation(() => new Promise(() => { }));
+        mockRefreshCollections.mockImplementation(() => new Promise(() => {}));
         const { result } = renderHook(() => useAppActions(props));
 
         await act(async () => {
@@ -553,12 +748,7 @@ describe('useAppActions', () => {
 
         await act(async () => result.current.handleExportConfirm('videos.zip', 'C:/out'));
 
-        expect(mockFileOps.exportImages).toHaveBeenCalledWith(
-            'videos.zip',
-            videoProps.selectedIds,
-            'C:/out',
-            expect.any(Function)
-        );
+        expect(mockFileOps.exportImages).toHaveBeenCalledWith('videos.zip', videoProps.selectedIds, 'C:/out', expect.any(Function));
     });
 
     it('bulk-unfavorites selected favorites and rolls back favorite failures', async () => {
@@ -568,13 +758,14 @@ describe('useAppActions', () => {
         expect(mockToggleImageFavorite).toHaveBeenCalledWith('2', false);
         expect(mockAddToast).toHaveBeenCalledWith('Unfavorited 1 item', 'success');
         first.unmount();
+        mockSetImages.mockClear();
 
         mockToggleImageFavorite.mockRejectedValueOnce(new Error('favorite failed'));
         const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
         const second = renderHook(() => useAppActions(props));
         act(() => second.result.current.handleFavoriteImage('1'));
         await waitFor(() => expect(mockAddToast).toHaveBeenCalledWith('Failed to update favorite state', 'error'));
-        expect(mockSetImages).toHaveBeenCalledWith(mockStoreImages);
+        expect(replaySetImages(mockStoreImages)).toEqual(mockStoreImages);
         errorSpy.mockRestore();
     });
 
@@ -608,25 +799,25 @@ describe('useAppActions', () => {
         const { result } = renderHook(() => useAppActions(props));
         await act(async () => result.current.handleBulkMask('1', true));
         const maskTrue = mockSetImages.mock.calls.at(-1)?.[0] as (images: typeof mockStoreImages) => Array<{ userMasked?: boolean }>;
-        expect(maskTrue(mockStoreImages).map(image => image.userMasked)).toEqual([true, undefined]);
+        expect(maskTrue(mockStoreImages).map((image) => image.userMasked)).toEqual([true, undefined]);
         expect(mockUpdateImagesQueryCaches).toHaveBeenCalledOnce();
         const updateCachedImage = mockUpdateImagesQueryCaches.mock.calls[0][1] as (image: AIImage) => AIImage;
         expect(updateCachedImage({ ...mockStoreImages[0], userMasked: false } as AIImage).userMasked).toBe(true);
-        expect(mockToggleImageMask).toHaveBeenCalledWith('1', true);
+        expect(mockSetImageMasks).toHaveBeenLastCalledWith([{ id: '1', userMasked: true }]);
         expect(mockAddToast).toHaveBeenCalledWith('1 item Manually Masked', 'info');
 
         await act(async () => result.current.handleBulkMask('1', false));
         expect(mockAddToast).toHaveBeenCalledWith('1 item Unmasked', 'info');
         await act(async () => result.current.handleBulkMask('1', null));
         const maskAuto = mockSetImages.mock.calls.at(-1)?.[0] as (images: typeof mockStoreImages) => Array<{ userMasked?: boolean }>;
-        expect(maskAuto(mockStoreImages).map(image => image.userMasked)).toEqual([undefined, undefined]);
-        expect(mockToggleImageMask).toHaveBeenCalledWith('1', null);
+        expect(maskAuto(mockStoreImages).map((image) => image.userMasked)).toEqual([undefined, undefined]);
+        expect(mockSetImageMasks).toHaveBeenLastCalledWith([{ id: '1', userMasked: null }]);
         expect(mockAddToast).toHaveBeenCalledWith('1 item Reset to Auto Mask', 'info');
 
         await act(async () => result.current.handleBulkMask());
         const maskToggle = mockSetImages.mock.calls.at(-1)?.[0] as (images: typeof mockStoreImages) => Array<{ userMasked?: boolean }>;
-        expect(maskToggle(mockStoreImages).map(image => image.userMasked)).toEqual([true, undefined]);
-        expect(mockToggleImageMask).toHaveBeenCalledWith('1', true);
+        expect(maskToggle(mockStoreImages).map((image) => image.userMasked)).toEqual([true, undefined]);
+        expect(mockSetImageMasks).toHaveBeenLastCalledWith([{ id: '1', userMasked: true }]);
         expect(mockAddToast).toHaveBeenCalledWith('1 item Mask Toggled', 'info');
         expect(mockRebuildThumbnailFacetCache).toHaveBeenCalled();
         expect(mockIncrementFacetCacheVersion).toHaveBeenCalled();
@@ -636,19 +827,19 @@ describe('useAppActions', () => {
     it('uses the last selection for masking and no-ops without targets', async () => {
         const last = renderHook(() => useAppActions({ ...props, selectedIds: new Set(), lastSelectedId: '2' }));
         await act(async () => last.result.current.handleBulkMask());
-        expect(mockToggleImageMask).toHaveBeenCalledWith('2', true);
+        expect(mockSetImageMasks).toHaveBeenLastCalledWith([{ id: '2', userMasked: true }]);
         last.unmount();
 
-        mockToggleImageMask.mockClear();
+        mockSetImageMasks.mockClear();
         const none = renderHook(() => useAppActions({ ...props, selectedIds: new Set(), lastSelectedId: null }));
         await act(async () => none.result.current.handleBulkMask());
-        expect(mockToggleImageMask).not.toHaveBeenCalled();
+        expect(mockSetImageMasks).not.toHaveBeenCalled();
     });
 
     it('skips persistence when a toggled mask target is no longer in the image store', async () => {
         const { result } = renderHook(() => useAppActions(props));
         await act(async () => result.current.handleBulkMask('missing'));
-        expect(mockToggleImageMask).not.toHaveBeenCalled();
+        expect(mockSetImageMasks).not.toHaveBeenCalled();
         expect(mockAddToast).toHaveBeenCalledWith('1 item Mask Toggled', 'info');
     });
 
@@ -658,6 +849,57 @@ describe('useAppActions', () => {
         const multi = renderHook(() => useAppActions({ ...props, selectedIds: new Set(['1', '2']) }));
         await act(async () => multi.result.current.handleBulkMask(undefined, true));
         expect(mockAddToast).toHaveBeenCalledWith('2 items Manually Masked', 'info');
+    });
+
+    // A bulk force-mask of 12–36 images ran one write per image, all at once. Most failed with
+    // "database is locked", nothing said so, and in hide mode the images stayed on screen blurred
+    // until a later reload showed them unmasked (#463).
+    it('writes a bulk mask as one call for the whole selection', async () => {
+        mockPrivacyEnabled = true;
+        mockSettings = { ...mockSettings, maskingMode: 'hide' };
+        const { result } = renderHook(() => ({
+            actions: useAppActions({ ...props, selectedIds: new Set(['1', '2']) }),
+            queryClient: useQueryClient(),
+        }));
+        const invalidateQueries = vi.spyOn(result.current.queryClient, 'invalidateQueries');
+
+        await act(async () => result.current.actions.handleBulkMask(undefined, true));
+
+        expect(mockSetImageMasks).toHaveBeenCalledOnce();
+        expect(mockSetImageMasks).toHaveBeenCalledWith([
+            { id: '1', userMasked: true },
+            { id: '2', userMasked: true },
+        ]);
+        // Hide mode removes masked images by reloading the gallery.
+        expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['images'] });
+        expect(mockAddToast).toHaveBeenCalledWith('2 items Manually Masked', 'info');
+    });
+
+    it('rolls back a failed bulk mask on screen and reports it', async () => {
+        const actualCache = await vi.importActual<typeof import('../../utils/imageQueryCache')>('../../utils/imageQueryCache');
+        mockUpdateImagesQueryCaches.mockImplementation(actualCache.updateImagesQueryCaches);
+        mockSetImageMasks.mockRejectedValue(new Error('database is locked'));
+        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+        const { result } = renderHook(() => ({
+            actions: useAppActions({ ...props, selectedIds: new Set(['1', '2']) }),
+            queryClient: useQueryClient(),
+        }));
+        result.current.queryClient.setQueryData(mockImagesQueryKey, { pages: [{ images: mockStoreImages }], pageParams: [0] });
+        const cachedMasks = () =>
+            result.current.queryClient
+                .getQueryData<{ pages: { images: AIImage[] }[] }>(mockImagesQueryKey)
+                ?.pages[0].images.map((image) => image.userMasked);
+
+        await act(async () => {
+            await result.current.actions.handleBulkMask(undefined, true).catch(() => undefined);
+        });
+
+        expect(mockAddToast).toHaveBeenCalledWith('Failed to update content mask', 'error');
+        expect(mockAddToast).not.toHaveBeenCalledWith('2 items Manually Masked', 'info');
+        expect(replaySetImages(mockStoreImages)).toEqual(mockStoreImages);
+        expect(cachedMasks()).toEqual([undefined, undefined]);
+        errorSpy.mockRestore();
+        mockUpdateImagesQueryCaches.mockReset();
     });
 
     it('disables privacy mode when already enabled', () => {
@@ -689,13 +931,15 @@ describe('useAppActions', () => {
         mockGeminiApiKey = 'key';
         const recoveredImage = mockStoreImages[0] as AIImage;
         const recoverMetadata = vi.fn().mockResolvedValue(recoveredImage);
-        const { result } = renderHook(() => useAppActions({
-            ...props,
-            viewingImageId: '1',
-            selectedImageIndex: 1,
-            selectedIds: new Set(['2']),
-            fileOps: { ...mockFileOps, recoverMetadata },
-        }));
+        const { result } = renderHook(() =>
+            useAppActions({
+                ...props,
+                viewingImageId: '1',
+                selectedImageIndex: 1,
+                selectedIds: new Set(['2']),
+                fileOps: { ...mockFileOps, recoverMetadata },
+            })
+        );
 
         act(() => result.current.openMetadataRecovery());
         await act(async () => result.current.executeMetadataRecovery('midjourney'));
@@ -710,13 +954,15 @@ describe('useAppActions', () => {
         mockGeminiApiKey = 'key';
         const frozenViewerImages = [mockStoreImages[1], mockStoreImages[0]] as AIImage[];
         const recoverMetadata = vi.fn().mockResolvedValue(frozenViewerImages[0]);
-        const { result } = renderHook(() => useAppActions({
-            ...props,
-            selectedImageIndex: 0,
-            viewerImages: frozenViewerImages,
-            selectedIds: new Set(['1']),
-            fileOps: { ...mockFileOps, recoverMetadata },
-        }));
+        const { result } = renderHook(() =>
+            useAppActions({
+                ...props,
+                selectedImageIndex: 0,
+                viewerImages: frozenViewerImages,
+                selectedIds: new Set(['1']),
+                fileOps: { ...mockFileOps, recoverMetadata },
+            })
+        );
 
         act(() => result.current.openMetadataRecovery());
         await act(async () => result.current.executeMetadataRecovery('generic'));
@@ -733,13 +979,15 @@ describe('useAppActions', () => {
         expect(mockAddToast).toHaveBeenCalledWith('Prompt Recovery is unavailable in this runtime.', 'error');
         unavailable.unmount();
 
-        const recoverMetadata = vi.fn(async (id: string) => mockStoreImages.find(image => image.id === id) as AIImage);
-        const byIndex = renderHook(() => useAppActions({
-            ...props,
-            selectedImageIndex: 1,
-            selectedIds: new Set(),
-            fileOps: { ...mockFileOps, recoverMetadata },
-        }));
+        const recoverMetadata = vi.fn(async (id: string) => mockStoreImages.find((image) => image.id === id) as AIImage);
+        const byIndex = renderHook(() =>
+            useAppActions({
+                ...props,
+                selectedImageIndex: 1,
+                selectedIds: new Set(),
+                fileOps: { ...mockFileOps, recoverMetadata },
+            })
+        );
         act(() => byIndex.result.current.openMetadataRecovery());
         await act(async () => byIndex.result.current.executeMetadataRecovery('generic'));
         expect(recoverMetadata).toHaveBeenCalledWith('2', 'generic');
@@ -747,11 +995,13 @@ describe('useAppActions', () => {
         byIndex.unmount();
 
         recoverMetadata.mockClear();
-        const bySelection = renderHook(() => useAppActions({
-            ...props,
-            selectedIds: new Set(['1']),
-            fileOps: { ...mockFileOps, recoverMetadata },
-        }));
+        const bySelection = renderHook(() =>
+            useAppActions({
+                ...props,
+                selectedIds: new Set(['1']),
+                fileOps: { ...mockFileOps, recoverMetadata },
+            })
+        );
         act(() => bySelection.result.current.openMetadataRecovery());
         await act(async () => bySelection.result.current.executeMetadataRecovery('sdxl'));
         expect(recoverMetadata).toHaveBeenCalledWith('1', 'sdxl');
@@ -763,11 +1013,13 @@ describe('useAppActions', () => {
         const recoveredImage = { ...mockStoreImages[0], id: 'maintenance-image' } as AIImage;
         const recoverMetadata = vi.fn().mockResolvedValue(recoveredImage);
         const onRecovered = vi.fn();
-        const { result } = renderHook(() => useAppActions({
-            ...props,
-            viewingImageId: 'gallery-image',
-            fileOps: { ...mockFileOps, recoverMetadata },
-        }));
+        const { result } = renderHook(() =>
+            useAppActions({
+                ...props,
+                viewingImageId: 'gallery-image',
+                fileOps: { ...mockFileOps, recoverMetadata },
+            })
+        );
 
         act(() => result.current.openMetadataRecovery('maintenance-image', onRecovered));
         await act(async () => result.current.executeMetadataRecovery('generic'));
@@ -783,10 +1035,12 @@ describe('useAppActions', () => {
         mockGeminiApiKey = 'key';
         const recoverMetadata = vi.fn().mockResolvedValue(null);
         const onRecovered = vi.fn();
-        const { result } = renderHook(() => useAppActions({
-            ...props,
-            fileOps: { ...mockFileOps, recoverMetadata },
-        }));
+        const { result } = renderHook(() =>
+            useAppActions({
+                ...props,
+                fileOps: { ...mockFileOps, recoverMetadata },
+            })
+        );
 
         act(() => result.current.openMetadataRecovery('maintenance-image', onRecovered));
         await act(async () => result.current.executeMetadataRecovery('generic'));
@@ -825,5 +1079,243 @@ describe('useAppActions', () => {
         expect(mockAddToast).toHaveBeenCalledWith('Backfill complete: 3 images updated', 'success');
         await act(async () => result.current.runBackfill());
         expect(mockAddToast).toHaveBeenCalledWith('Backfill complete: No images needed updating', 'success');
+    });
+
+    // A failed write may revert only the field it changed: a change another action made meanwhile is
+    // in the database, so the gallery and the caches must keep showing it (#492).
+    describe('field-scoped rollback (#492)', () => {
+        type CachedImages = { pages: { images: AIImage[] }[] };
+
+        const pendingWrite = () => {
+            let fail: (error: Error) => void = () => undefined;
+            const promise = new Promise<void>((_, reject) => (fail = reject));
+            return { promise, fail: () => fail(new Error('database is locked')) };
+        };
+
+        // A client of our own: the shared test wrapper builds a new one on every render.
+        const renderWithCache = (overrides: { activeImageState?: ActiveImageStateAdapter; selectedIds?: Set<string> } = {}) => {
+            const queryClient = new QueryClient();
+            queryClient.setQueryData(mockImagesQueryKey, { pages: [{ images: mockStoreImages }], pageParams: [0] });
+            const view = renderPlainHook(() => useAppActions({ ...props, ...overrides }), {
+                wrapper: ({ children }: { children: React.ReactNode }) => (
+                    <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+                ),
+            });
+            // The mocked store does not re-render on setImages as Zustand does: publish the live
+            // list and render again, so the next action starts from what is on screen.
+            const publish = () => {
+                mockStoreImages = mockLiveImages ?? mockStoreImages;
+                view.rerender();
+            };
+            const live = (id: string) => (mockLiveImages ?? mockStoreImages).find((image) => image.id === id);
+            const cached = (id: string) =>
+                queryClient.getQueryData<CachedImages>(mockImagesQueryKey)?.pages[0].images.find((image) => image.id === id);
+            return { result: view.result, publish, live, cached, queryClient };
+        };
+
+        beforeEach(() => {
+            vi.spyOn(console, 'error').mockImplementation(() => undefined);
+        });
+
+        it('keeps a pin that landed while a favorite write was pending when the favorite fails', async () => {
+            const favorite = pendingWrite();
+            mockToggleImageFavorite.mockReturnValueOnce(favorite.promise);
+            const { result, publish, live, cached } = renderWithCache();
+
+            act(() => result.current.handleFavoriteImage('1'));
+            publish();
+            await act(async () => result.current.handlePinImage('1', true, { showToast: false }));
+            await waitFor(() => expect(mockRefreshCollections).toHaveBeenCalled());
+            publish();
+            await act(async () => favorite.fail());
+            await waitFor(() => expect(mockAddToast).toHaveBeenCalledWith('Failed to update favorite state', 'error'));
+
+            expect(live('1')).toEqual(expect.objectContaining({ isFavorite: false, isPinned: true }));
+            expect(cached('1')).toEqual(expect.objectContaining({ isFavorite: false, isPinned: true }));
+            expect(countPendingImageFieldWritesForTests()).toBe(0);
+        });
+
+        it('keeps a favorite that landed while a pin write was pending when the pin fails', async () => {
+            const pin = pendingWrite();
+            mockToggleImagePin.mockReturnValueOnce(pin.promise);
+            const { result, publish, live, cached } = renderWithCache();
+
+            act(() => result.current.handlePinImage('1', true, { showToast: false }));
+            publish();
+            await act(async () => result.current.handleFavoriteImage('1'));
+            await waitFor(() => expect(mockRefreshCollections).toHaveBeenCalled());
+            publish();
+            await act(async () => pin.fail());
+            await waitFor(() => expect(mockAddToast).toHaveBeenCalledWith('Failed to update pinned state', 'error'));
+
+            expect(live('1')).toEqual(expect.objectContaining({ isFavorite: true, isPinned: false }));
+            expect(cached('1')).toEqual(expect.objectContaining({ isFavorite: true, isPinned: false }));
+            expect(countPendingImageFieldWritesForTests()).toBe(0);
+        });
+
+        it('keeps a pin on a directly opened asset when its earlier favorite write fails', async () => {
+            let directImage = {
+                id: 'direct',
+                isFavorite: false,
+                isPinned: false,
+                filename: 'direct.png',
+                timestamp: 300,
+            } as unknown as AIImage;
+            const activeImageState = {
+                getImage: (id: string) => (id === directImage.id ? directImage : undefined),
+                updateImage: (id: string, updater: (image: AIImage) => AIImage) => {
+                    if (id === directImage.id) directImage = updater(directImage);
+                },
+                removeImage: vi.fn(),
+            };
+            const favorite = pendingWrite();
+            mockToggleImageFavorite.mockReturnValueOnce(favorite.promise);
+            const { result } = renderWithCache({ activeImageState });
+
+            act(() => result.current.handleFavoriteImage(directImage.id));
+            await act(async () => result.current.handlePinImage(directImage.id, true, { showToast: false }));
+            await waitFor(() => expect(mockRefreshCollections).toHaveBeenCalled());
+            await act(async () => favorite.fail());
+            await waitFor(() => expect(mockAddToast).toHaveBeenCalledWith('Failed to update favorite state', 'error'));
+
+            expect(directImage).toEqual(expect.objectContaining({ isFavorite: false, isPinned: true }));
+            expect(countPendingImageFieldWritesForTests()).toBe(0);
+        });
+
+        it('keeps a favorite that landed while a mask write was pending when the mask fails', async () => {
+            const actualCache = await vi.importActual<typeof import('../../utils/imageQueryCache')>('../../utils/imageQueryCache');
+            mockUpdateImagesQueryCaches.mockImplementation(actualCache.updateImagesQueryCaches);
+            const mask = pendingWrite();
+            mockSetImageMasks.mockReturnValueOnce(mask.promise);
+            const { result, publish, live, cached } = renderWithCache();
+
+            let maskWrite: Promise<void> = Promise.resolve();
+            act(() => {
+                maskWrite = result.current.handleBulkMask('1', true);
+            });
+            publish();
+            await act(async () => result.current.handleFavoriteImage('1'));
+            await waitFor(() => expect(mockRefreshCollections).toHaveBeenCalled());
+            publish();
+            await act(async () => {
+                mask.fail();
+                await maskWrite;
+            });
+
+            expect(mockAddToast).toHaveBeenCalledWith('Failed to update content mask', 'error');
+            expect(live('1')?.isFavorite).toBe(true);
+            expect(live('1')?.userMasked).toBeUndefined();
+            expect(cached('1')?.isFavorite).toBe(true);
+            expect(cached('1')?.userMasked).toBeUndefined();
+            expect(countPendingImageFieldWritesForTests()).toBe(0);
+            mockUpdateImagesQueryCaches.mockReset();
+        });
+
+        // Two writes to the same field: the screen must end on what the database holds once both settle.
+        it('keeps a later favorite that landed when an earlier favorite of the same image fails', async () => {
+            const first = pendingWrite();
+            mockToggleImageFavorite.mockReturnValueOnce(first.promise);
+            const { result, publish, live, cached } = renderWithCache();
+
+            act(() => result.current.handleFavoriteImage('1')); // favorite: pending
+            publish();
+            await act(async () => result.current.handleFavoriteImage('1')); // unfavorite: lands
+            publish();
+            await act(async () => result.current.handleFavoriteImage('1')); // favorite again: lands
+            await waitFor(() => expect(mockRefreshCollections).toHaveBeenCalledTimes(2));
+            publish();
+            await act(async () => first.fail());
+            await waitFor(() => expect(mockAddToast).toHaveBeenCalledWith('Failed to update favorite state', 'error'));
+
+            expect(live('1')?.isFavorite).toBe(true);
+            expect(cached('1')?.isFavorite).toBe(true);
+            expect(countPendingImageFieldWritesForTests()).toBe(0);
+        });
+
+        it('shows the original favorite state when a favorite and the unfavorite after it both fail', async () => {
+            const favorite = pendingWrite();
+            const unfavorite = pendingWrite();
+            mockToggleImageFavorite.mockReturnValueOnce(favorite.promise).mockReturnValueOnce(unfavorite.promise);
+            const { result, publish, live, cached } = renderWithCache();
+
+            act(() => result.current.handleFavoriteImage('1'));
+            publish();
+            act(() => result.current.handleFavoriteImage('1'));
+            publish();
+            await act(async () => favorite.fail());
+            publish();
+            await act(async () => unfavorite.fail());
+            await waitFor(() => expect(mockAddToast).toHaveBeenCalledTimes(2));
+
+            expect(live('1')?.isFavorite).toBe(false);
+            expect(cached('1')?.isFavorite).toBe(false);
+            expect(countPendingImageFieldWritesForTests()).toBe(0);
+        });
+
+        // Bulk-pin 1 and 2, unpin 1 while the bulk write is pending, then the bulk write fails at 1.
+        // Only 2 reverts, so the snapshot order from before the bulk pin no longer fits even though
+        // the list kept its order: the list must stay as it is and reload to sort the pins again.
+        it('reloads instead of restoring the snapshot order when a pin rollback reverts only some images', async () => {
+            mockStoreImages = mockStoreImages.map((image) => ({ ...image, isPinned: false }));
+            const bulk = pendingWrite();
+            mockToggleImagePin.mockReturnValueOnce(bulk.promise);
+            const { result, publish, live, queryClient } = renderWithCache({ selectedIds: new Set(['1', '2']) });
+
+            act(() => result.current.handleBulkPin());
+            publish();
+            const optimisticOrder = (mockLiveImages ?? []).map((image) => image.id);
+            await act(async () => result.current.handlePinImage('1', false, { showToast: false }));
+            await waitFor(() => expect(mockRefreshCollections).toHaveBeenCalled());
+            publish();
+            expect((mockLiveImages ?? []).map((image) => image.id)).toEqual(optimisticOrder);
+            const invalidateQueries = vi.spyOn(queryClient, 'invalidateQueries');
+            await act(async () => bulk.fail());
+            await waitFor(() => expect(mockAddToast).toHaveBeenCalledWith('Failed to update pinned images', 'error'));
+
+            expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['images'] });
+            expect((mockLiveImages ?? []).map((image) => image.id)).toEqual(optimisticOrder);
+            expect(optimisticOrder).not.toEqual(['1', '2']);
+            expect(live('1')?.isPinned).toBe(false);
+            expect(live('2')?.isPinned).toBe(false);
+            expect(countPendingImageFieldWritesForTests()).toBe(0);
+        });
+    });
+    // #527: during a user owner switch the backend scope already belongs to the target owner. A write now
+    // would land in the wrong owner's view, and an optimistic update would show a change that never happens.
+    describe('while an InvokeAI owner switch is pending', () => {
+        beforeEach(startOwnerSwitchForTest);
+        afterEach(endOwnerSwitchForTest);
+
+        type Actions = ReturnType<typeof useAppActions>;
+        it.each([
+            ['handleBulkFavorite', (a: Actions) => a.handleBulkFavorite()],
+            ['handleFavoriteImage', (a: Actions) => a.handleFavoriteImage('1')],
+            ['handleBulkPin', (a: Actions) => a.handleBulkPin()],
+            ['handlePinImage', (a: Actions) => a.handlePinImage('1', true)],
+            ['handleBulkMask', (a: Actions) => a.handleBulkMask('1', true)],
+            ['handleSetImageSourceKind', (a: Actions) => a.handleSetImageSourceKind(['1'], 'photograph')],
+            ['executeDelete', (a: Actions) => a.executeDelete()],
+            ['requestDeleteForId', (a: Actions) => a.requestDeleteForId('1')],
+            ['handleExportConfirm', (a: Actions) => a.handleExportConfirm('out.zip', 'D:/Exports')],
+            ['openMetadataRecovery', (a: Actions) => a.openMetadataRecovery('1')],
+            ['runBackfill', (a: Actions) => a.runBackfill()],
+        ])('%s refuses with a notice and changes nothing', async (_name, run) => {
+            const { result } = renderHook(() => useAppActions(props));
+
+            await act(async () => {
+                await run(result.current);
+            });
+
+            expect(mockAddToast).toHaveBeenCalledWith(OWNER_SWITCH_TOAST, 'info');
+            expect(mockSetImages).not.toHaveBeenCalled();
+            expect(mockToggleImageFavorite).not.toHaveBeenCalled();
+            expect(mockToggleImagePin).not.toHaveBeenCalled();
+            expect(mockSetImageMasks).not.toHaveBeenCalled();
+            expect(mockSetImageSourceKind).not.toHaveBeenCalled();
+            expect(mockFileOps.deleteImages).not.toHaveBeenCalled();
+            expect(mockFileOps.exportImages).not.toHaveBeenCalled();
+            expect(mockModalManager.openModal).not.toHaveBeenCalled();
+            expect(mockBackfillParameterColumns).not.toHaveBeenCalled();
+        });
     });
 });

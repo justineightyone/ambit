@@ -15,11 +15,15 @@ const metadata = (overrides: Partial<ImageMetadata> = {}): ImageMetadata => ({
 
 describe('getModelPresentation', () => {
     it('keeps user overrides ahead of extracted names and hashes', () => {
-        expect(getModelPresentation(metadata({
-            overrideModel: 'User model',
-            model: 'Resolved model',
-            modelHash: 'abc123',
-        }))).toEqual({ value: 'User model', isHashFallback: false, isOverride: true });
+        expect(
+            getModelPresentation(
+                metadata({
+                    overrideModel: 'User model',
+                    model: 'Resolved model',
+                    modelHash: 'abc123',
+                })
+            )
+        ).toEqual({ value: 'User model', isHashFallback: false, isOverride: true });
     });
 
     it('shows a resolved or parsed name ahead of its supporting hash', () => {
@@ -42,6 +46,23 @@ describe('getModelPresentation', () => {
         expect(getModelPresentation(metadata())).toEqual({
             value: 'Unknown',
             isHashFallback: false,
+            isOverride: false,
+        });
+    });
+
+    it('reads the name of a record-shaped model instead of throwing', () => {
+        const record = { name: 'Record model', key: 'k', hash: 'h', base: 'sdxl', type: 'main' };
+        expect(getModelPresentation(metadata({ model: record as unknown as string }))).toEqual({
+            value: 'Record model',
+            isHashFallback: false,
+            isOverride: false,
+        });
+    });
+
+    it('treats a record model without a string name as unknown and falls back to the hash', () => {
+        expect(getModelPresentation(metadata({ model: { key: 'k' } as unknown as string, modelHash: 'abc123' }))).toEqual({
+            value: 'abc123',
+            isHashFallback: true,
             isOverride: false,
         });
     });

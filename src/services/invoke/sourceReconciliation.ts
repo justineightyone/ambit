@@ -1,15 +1,12 @@
-import Database from '@tauri-apps/plugin-sql';
-import {
-    commands,
-    type InvokeImageReferenceSet,
-    type InvokeImageSourceUpdate,
-} from '../../bindings';
+import type { InvokeSourceDatabase } from './sourceDatabase';
+import { commands, type InvokeImageReferenceSet, type InvokeImageSourceUpdate } from '../../bindings';
 import { getInvokePathIdentity } from './pathIdentity';
 import { unwrap } from '../../utils/spectaUtils';
 import { createInvokeImagePathResolver } from './pathResolver';
 import { extractInvokeImageReferences } from './referenceExtractor';
 import { invokeOwnerPredicate, type InvokeSyncScope } from './syncScope';
 import type { StartupRepairCollector } from '../../utils/startupRepairDiagnostics';
+import { throwIfInvokeAborted } from './abort';
 
 interface InvokeSourceIdentityRow {
     source_rowid?: number;
@@ -26,7 +23,7 @@ interface InvokeSourceFactRow extends InvokeSourceIdentityRow {
 }
 
 interface ReconcileInvokeSourceFactsOptions {
-    db: Database;
+    db: InvokeSourceDatabase;
     columns: ReadonlySet<string>;
     pathResolver: ReturnType<typeof createInvokeImagePathResolver>;
     scope: InvokeSyncScope;
@@ -35,7 +32,13 @@ interface ReconcileInvokeSourceFactsOptions {
     diagnostics?: StartupRepairCollector;
 }
 
+// Fact batches carry metadata blobs and each one is a write transaction, so they stay small.
 const BATCH_SIZE = 500;
+// The identity pass reads only names and owners of every source row, and the legacy check only
+// paths, so they run in large steps: one step is still well under a second, and the switch panel
+// reports progress after each.
+const IDENTITY_BATCH_SIZE = 10_000;
+const VERIFY_BATCH_SIZE = 5_000;
 
 const pathKey = (path: string): string => getInvokePathIdentity(path);
 
@@ -48,11 +51,7 @@ const claimPath = (identities: Map<string, string | null>, path: string, sourceI
     }
 };
 
-const claimOwnerId = (
-    owners: Map<string, string | null>,
-    identity: string,
-    ownerId: string | null
-): void => {
+const claimOwnerId = (owners: Map<string, string | null>, identity: string, ownerId: string | null): void => {
     if (!owners.has(identity)) {
         owners.set(identity, ownerId);
     } else if (owners.get(identity) !== ownerId) {
@@ -60,11 +59,7 @@ const claimOwnerId = (
     }
 };
 
-const claimLegacyTarget = (
-    targets: Map<string, string | null>,
-    legacyPath: string,
-    canonicalPath: string
-): void => {
+const claimLegacyTarget = (targets: Map<string, string | null>, legacyPath: string, canonicalPath: string): void => {
     const legacyKey = pathKey(legacyPath);
     if (!targets.has(legacyKey)) {
         targets.set(legacyKey, canonicalPath);
@@ -77,11 +72,7 @@ const claimLegacyTarget = (
     }
 };
 
-const throwIfAborted = (signal?: AbortSignal): void => {
-    if (signal?.aborted) throw new Error('Aborted');
-};
-
-const supportsImageRowId = async (db: Database): Promise<boolean> => {
+const supportsImageRowId = async (db: InvokeSourceDatabase): Promise<boolean> => {
     try {
         await db.select('SELECT rowid AS source_rowid FROM images LIMIT 1');
         return true;
@@ -102,6 +93,7 @@ export const reconcileInvokeSourceFacts = async ({
     signal,
     diagnostics,
 }: ReconcileInvokeSourceFactsOptions): Promise<number> => {
+    throwIfInvokeAborted(signal);
     diagnostics?.stage('setup');
     const setupDone = diagnostics?.start('setup');
     if (scope.mode === 'owner' && !columns.has('user_id')) {
@@ -113,20 +105,19 @@ export const reconcileInvokeSourceFacts = async ({
     const ownerPredicate = invokeOwnerPredicate(scope, 'i');
     const whereClause = ownerPredicate.clause ? `WHERE ${ownerPredicate.clause}` : '';
     onProgress(0, 0, 'Indexing InvokeAI image files...');
-    const [identityCountRow] = await db.select<Array<{ count: number }>>(
-        'SELECT count(*) as count FROM images i'
-    );
+    const [identityCountRow] = await db.select<Array<{ count: number }>>('SELECT count(*) as count FROM images i');
+    throwIfInvokeAborted(signal);
     const [factCountRow] = await db.select<Array<{ count: number }>>(
         `SELECT count(*) as count FROM images i ${whereClause}`,
         ownerPredicate.params
     );
+    throwIfInvokeAborted(signal);
     const identityTotal = identityCountRow?.count ?? 0;
     const total = factCountRow?.count ?? 0;
     const useRowId = await supportsImageRowId(db);
+    throwIfInvokeAborted(signal);
     setupDone?.();
-    const cursorWhereClause = ownerPredicate.clause
-        ? `WHERE ${ownerPredicate.clause} AND i.rowid > ?`
-        : 'WHERE i.rowid > ?';
+    const cursorWhereClause = ownerPredicate.clause ? `WHERE ${ownerPredicate.clause} AND i.rowid > ?` : 'WHERE i.rowid > ?';
 
     const canonicalPathIdentities = new Map<string, string | null>();
     const canonicalPaths = new Map<string, string>();
@@ -141,26 +132,29 @@ export const reconcileInvokeSourceFacts = async ({
     diagnostics?.stage('identity');
 
     while (identityProcessed < identityTotal) {
-        throwIfAborted(signal);
+        throwIfInvokeAborted(signal);
         const readDone = diagnostics?.start('identity-read');
-        const rows = await db.select<InvokeSourceIdentityRow[]>(`
+        const rows = await db.select<InvokeSourceIdentityRow[]>(
+            `
             SELECT i.image_name${subfolderSelect},
                    ${columns.has('user_id') ? 'CAST(i.user_id AS TEXT)' : 'NULL'} AS user_id
                    ${useRowId ? ', i.rowid AS source_rowid' : ''}
             FROM images i
             ${useRowId ? 'WHERE i.rowid > ?' : ''}
             ORDER BY ${useRowId ? 'i.rowid ASC' : fallbackOrderBy}
-            LIMIT ${BATCH_SIZE}${useRowId ? '' : ` OFFSET ${identityOffset}`}
-        `, useRowId ? [identityCursor] : []);
+            LIMIT ${IDENTITY_BATCH_SIZE}${useRowId ? '' : ` OFFSET ${identityOffset}`}
+        `,
+            useRowId ? [identityCursor] : []
+        );
         readDone?.();
+        throwIfInvokeAborted(signal);
         diagnostics?.count('identityRows', rows.length);
         if (rows.length === 0) break;
 
         const pathsDone = diagnostics?.start('identity-paths');
-        const resolvedPaths = await Promise.all(rows.map(row =>
-            pathResolver.resolveImagePath(row.image_name, row.image_subfolder)
-        ));
+        const resolvedPaths = await Promise.all(rows.map((row) => pathResolver.resolveImagePath(row.image_name, row.image_subfolder)));
         pathsDone?.();
+        throwIfInvokeAborted(signal);
         const matchingDone = diagnostics?.start('identity-matching');
         rows.forEach((row, index) => {
             const resolved = resolvedPaths[index];
@@ -180,12 +174,8 @@ export const reconcileInvokeSourceFacts = async ({
         matchingDone?.();
 
         identityProcessed += rows.length;
-        onProgress(
-            Math.min(identityProcessed, identityTotal),
-            identityTotal,
-            'Mapping InvokeAI image locations...'
-        );
-        if (rows.length < BATCH_SIZE) break;
+        onProgress(Math.min(identityProcessed, identityTotal), identityTotal, 'Mapping InvokeAI image locations...');
+        if (rows.length < IDENTITY_BATCH_SIZE) break;
         if (useRowId) {
             const nextCursor = rows.at(-1)?.source_rowid;
             if (typeof nextCursor !== 'number') {
@@ -196,9 +186,10 @@ export const reconcileInvokeSourceFacts = async ({
             identityOffset += rows.length;
         }
         const yieldDone = diagnostics?.start('batch-yield');
-        await new Promise(resolve => setTimeout(resolve, 0));
+        await new Promise((resolve) => setTimeout(resolve, 0));
         yieldDone?.();
     }
+    throwIfInvokeAborted(signal);
     console.info(`[InvokeAI] Image-location mapping completed in ${Math.round(performance.now() - identityStartedAt)}ms.`);
 
     diagnostics?.stage('legacy-paths');
@@ -210,58 +201,51 @@ export const reconcileInvokeSourceFacts = async ({
             canonicalPath: legacyTargets.get(legacyKey),
             sourceIdentity,
         }))
-        .filter((candidate): candidate is {
-            legacyKey: string;
-            legacyPath: string;
-            canonicalPath: string;
-            sourceIdentity: string;
-        } => (
-            candidate.sourceIdentity !== null
-            && !!candidate.legacyPath
-            && !!candidate.canonicalPath
-            && !canonicalPathIdentities.has(candidate.legacyKey)
-        ));
-    const pathsToVerify = Array.from(new Set(aliasCandidates.flatMap(candidate => [
-        candidate.legacyPath,
-        candidate.canonicalPath,
-    ])));
+        .filter(
+            (
+                candidate
+            ): candidate is {
+                legacyKey: string;
+                legacyPath: string;
+                canonicalPath: string;
+                sourceIdentity: string;
+            } =>
+                candidate.sourceIdentity !== null &&
+                !!candidate.legacyPath &&
+                !!candidate.canonicalPath &&
+                !canonicalPathIdentities.has(candidate.legacyKey)
+        );
+    const pathsToVerify = Array.from(new Set(aliasCandidates.flatMap((candidate) => [candidate.legacyPath, candidate.canonicalPath])));
     const missingPathKeys = new Set<string>();
     aliasesDone?.();
 
     if (pathsToVerify.length > 0) {
         onProgress(0, pathsToVerify.length, 'Checking legacy image locations...');
     }
-    for (let offset = 0; offset < pathsToVerify.length; offset += BATCH_SIZE) {
-        throwIfAborted(signal);
-        diagnostics?.count('pathsChecked', Math.min(BATCH_SIZE, pathsToVerify.length - offset));
+    for (let offset = 0; offset < pathsToVerify.length; offset += VERIFY_BATCH_SIZE) {
+        throwIfInvokeAborted(signal);
+        diagnostics?.count('pathsChecked', Math.min(VERIFY_BATCH_SIZE, pathsToVerify.length - offset));
         const verifyDone = diagnostics?.start('legacy-paths');
-        const missingPaths = await unwrap(commands.verifyImagePaths(
-            pathsToVerify.slice(offset, offset + BATCH_SIZE)
-        ));
+        const missingPaths = await unwrap(commands.verifyImagePaths(pathsToVerify.slice(offset, offset + VERIFY_BATCH_SIZE)));
         verifyDone?.();
-        missingPaths.forEach(path => missingPathKeys.add(pathKey(path)));
-        onProgress(
-            Math.min(offset + BATCH_SIZE, pathsToVerify.length),
-            pathsToVerify.length,
-            'Checking legacy image locations...'
-        );
+        throwIfInvokeAborted(signal);
+        missingPaths.forEach((path) => missingPathKeys.add(pathKey(path)));
+        onProgress(Math.min(offset + VERIFY_BATCH_SIZE, pathsToVerify.length), pathsToVerify.length, 'Checking legacy image locations...');
     }
 
     diagnostics?.stage('inventory');
     const inventoryBuildDone = diagnostics?.start('inventory-build');
-    const safeLegacyAliases = new Set(aliasCandidates
-        .filter(candidate => (
-            missingPathKeys.has(candidate.legacyKey)
-            && !missingPathKeys.has(pathKey(candidate.canonicalPath))
-        ))
-        .map(candidate => candidate.legacyKey));
+    const safeLegacyAliases = new Set(
+        aliasCandidates
+            .filter((candidate) => missingPathKeys.has(candidate.legacyKey) && !missingPathKeys.has(pathKey(candidate.canonicalPath)))
+            .map((candidate) => candidate.legacyKey)
+    );
 
     const ownerInventory = Array.from(canonicalPathIdentities, ([key, sourceIdentity]) => ({
         id: canonicalPaths.get(key),
         invokeOwnerId: sourceIdentity ? (ownerIdBySourceIdentity.get(sourceIdentity) ?? null) : null,
-    }))
-        .filter((item): item is { id: string; invokeOwnerId: string | null } => !!item.id);
-    safeLegacyAliases.forEach(key => {
+    })).filter((item): item is { id: string; invokeOwnerId: string | null } => !!item.id);
+    safeLegacyAliases.forEach((key) => {
         const sourceIdentity = legacyPathIdentities.get(key);
         const id = legacyPaths.get(key);
         if (sourceIdentity && id) {
@@ -272,31 +256,28 @@ export const reconcileInvokeSourceFacts = async ({
         }
     });
     inventoryBuildDone?.();
-    throwIfAborted(signal);
+    throwIfInvokeAborted(signal);
     diagnostics?.count('inventorySubmitted', ownerInventory.length);
     const inventoryDone = diagnostics?.start('inventory');
-    const inventoryResult = await unwrap(commands.reconcileInvokeOwnerInventory({
-        dbPath: scope.dbPath,
-        images: ownerInventory,
-    }));
+    const inventoryResult = await unwrap(
+        commands.reconcileInvokeOwnerInventory({
+            dbPath: scope.dbPath,
+            images: ownerInventory,
+        })
+    );
     inventoryDone?.();
+    throwIfInvokeAborted(signal);
     diagnostics?.count('inventoryApplied', inventoryResult.activeUpdated + inventoryResult.removedUpdated);
     let updated = inventoryResult.activeUpdated + inventoryResult.removedUpdated;
 
-    const categorySelect = columns.has('image_category')
-        ? ', i.image_category'
-        : ', NULL AS image_category';
-    const originSelect = columns.has('image_origin')
-        ? ', i.image_origin'
-        : ', NULL AS image_origin';
-    const ownerSelect = columns.has('user_id')
-        ? ', CAST(i.user_id AS TEXT) AS user_id'
-        : ', NULL AS user_id';
+    const categorySelect = columns.has('image_category') ? ', i.image_category' : ', NULL AS image_category';
+    const originSelect = columns.has('image_origin') ? ', i.image_origin' : ', NULL AS image_origin';
+    const ownerSelect = columns.has('user_id') ? ', CAST(i.user_id AS TEXT) AS user_id' : ', NULL AS user_id';
     const metadataSelect = columns.has('metadata_json')
         ? ', i.metadata_json AS metadata_blob'
-        : (columns.has('metadata')
-            ? ', i.metadata AS metadata_blob'
-            : ', NULL AS metadata_blob');
+        : columns.has('metadata')
+          ? ', i.metadata AS metadata_blob'
+          : ', NULL AS metadata_blob';
     let processed = 0;
     let factCursor = 0;
     let factOffset = 0;
@@ -305,24 +286,27 @@ export const reconcileInvokeSourceFacts = async ({
     diagnostics?.stage('facts');
 
     while (processed < total) {
-        throwIfAborted(signal);
+        throwIfInvokeAborted(signal);
         const readDone = diagnostics?.start('fact-read');
-        const rows = await db.select<InvokeSourceFactRow[]>(`
+        const rows = await db.select<InvokeSourceFactRow[]>(
+            `
             SELECT i.image_name${subfolderSelect}${categorySelect}${originSelect}${ownerSelect}${metadataSelect}${useRowId ? ', i.rowid AS source_rowid' : ''}
             FROM images i
             ${useRowId ? cursorWhereClause : whereClause}
             ORDER BY ${useRowId ? 'i.rowid ASC' : fallbackOrderBy}
             LIMIT ${BATCH_SIZE}${useRowId ? '' : ` OFFSET ${factOffset}`}
-        `, useRowId ? [...ownerPredicate.params, factCursor] : ownerPredicate.params);
+        `,
+            useRowId ? [...ownerPredicate.params, factCursor] : ownerPredicate.params
+        );
         readDone?.();
+        throwIfInvokeAborted(signal);
         diagnostics?.count('factRows', rows.length);
         if (rows.length === 0) break;
 
         const pathsDone = diagnostics?.start('fact-paths');
-        const resolvedPaths = await Promise.all(rows.map(row =>
-            pathResolver.resolveImagePath(row.image_name, row.image_subfolder)
-        ));
+        const resolvedPaths = await Promise.all(rows.map((row) => pathResolver.resolveImagePath(row.image_name, row.image_subfolder)));
         pathsDone?.();
+        throwIfInvokeAborted(signal);
         const extractionDone = diagnostics?.start('fact-extraction');
         const updatesById = new Map<string, InvokeImageSourceUpdate>();
         const referenceSetsById = new Map<string, InvokeImageReferenceSet>();
@@ -363,23 +347,25 @@ export const reconcileInvokeSourceFacts = async ({
         });
         extractionDone?.();
 
-        throwIfAborted(signal);
+        throwIfInvokeAborted(signal);
         const updates = Array.from(updatesById.values());
         if (updates.length > 0) {
             diagnostics?.count('factsSubmitted', updates.length);
             const writeDone = diagnostics?.start('fact-write');
             const result = await unwrap(commands.reconcileInvokeImageSources(updates));
             writeDone?.();
+            throwIfInvokeAborted(signal);
             diagnostics?.count('factsApplied', result.activeUpdated + result.removedUpdated);
             updated += result.activeUpdated + result.removedUpdated;
         }
         const referenceSets = Array.from(referenceSetsById.values());
         if (referenceSets.length > 0) {
-            throwIfAborted(signal);
+            throwIfInvokeAborted(signal);
             diagnostics?.count('referenceSetsSubmitted', referenceSets.length);
             const referencesDone = diagnostics?.start('reference-write');
             const referencesResult = await unwrap(commands.replaceInvokeImageReferences(referenceSets));
             referencesDone?.();
+            throwIfInvokeAborted(signal);
             diagnostics?.count('referenceSourcesReplaced', referencesResult.sourcesReplaced);
         }
 
@@ -396,10 +382,11 @@ export const reconcileInvokeSourceFacts = async ({
             factOffset += rows.length;
         }
         const yieldDone = diagnostics?.start('batch-yield');
-        await new Promise(resolve => setTimeout(resolve, 0));
+        await new Promise((resolve) => setTimeout(resolve, 0));
         yieldDone?.();
     }
 
+    throwIfInvokeAborted(signal);
     console.info(`[InvokeAI] Image-detail reconciliation completed in ${Math.round(performance.now() - factsStartedAt)}ms.`);
 
     return updated;

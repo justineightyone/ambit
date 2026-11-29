@@ -19,11 +19,11 @@ interface ScopeAvailabilityOptions {
 
 /** Library-wide availability must not disappear when a search or collection is empty. */
 export function useLibraryScopeAvailability({ filters, settings, privacyEnabled, enabled }: ScopeAvailabilityOptions) {
-    const facetCacheVersion = useLibraryStore(state => state.facetCacheVersion);
-    const scopeCountsVersion = useLibraryStore(state => state.scopeCountsVersion);
-    const ownerScopeKey = useInvokeOwnerScopeStore(state => (
-        getInvokeOwnerQueryScopeKey(settings.invokeAiPath, state.ownerScopeState)
-    ));
+    const facetCacheVersion = useLibraryStore((state) => state.facetCacheVersion);
+    const scopeCountsVersion = useLibraryStore((state) => state.scopeCountsVersion);
+    // These scans compete with an owner-cache repair for the database pool, so they wait for it.
+    const isOwnerCacheRepairing = useLibraryStore((state) => state.isOwnerCacheRepairing);
+    const ownerScopeKey = useInvokeOwnerScopeStore((state) => getInvokeOwnerQueryScopeKey(settings.invokeAiPath, state.ownerScopeState));
     const keywords = getEffectiveMaskedKeywords(settings);
     const libraryFilters: FilterState = {
         ...createDefaultFilters(),
@@ -35,19 +35,27 @@ export function useLibraryScopeAvailability({ filters, settings, privacyEnabled,
     };
 
     return useQuery({
-        queryKey: ['libraryStats', 'scopeAvailability', facetCacheVersion, scopeCountsVersion,
-            libraryFilters.showGrids, libraryFilters.showIntermediates, libraryFilters.showInvokeImageAssets,
-            privacyEnabled, settings.maskingMode, keywords, ownerScopeKey],
+        queryKey: [
+            'libraryStats',
+            'scopeAvailability',
+            facetCacheVersion,
+            scopeCountsVersion,
+            libraryFilters.showGrids,
+            libraryFilters.showIntermediates,
+            libraryFilters.showInvokeImageAssets,
+            privacyEnabled,
+            settings.maskingMode,
+            keywords,
+            ownerScopeKey,
+        ],
         queryFn: () => {
             if (isBrowserMockMode()) {
                 return getBrowserMockScopeAvailability(libraryFilters, { privacyEnabled, settings });
             }
-            const { where, params } = buildSqlWhereClause(
-                libraryFilters, privacyEnabled, settings.maskingMode, keywords, []
-            );
+            const { where, params } = buildSqlWhereClause(libraryFilters, privacyEnabled, settings.maskingMode, keywords, []);
             return countLibraryScopes(where, params);
         },
-        enabled,
+        enabled: enabled && !isOwnerCacheRepairing,
         staleTime: 30_000,
         // No placeholder: neither loading nor a changed privacy/owner scope is zero availability.
     });

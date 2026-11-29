@@ -13,13 +13,19 @@ use std::{
     time::{Duration, Instant},
 };
 
-const FILE_LIMIT: usize = 256 * 1024;
+use crate::startup::{MAX_EVENTS_PER_LAUNCH, MAX_REPAIR_REPORTS};
+
+// About 300 bytes per event: room for every ordinary event plus both reserves.
+const FILE_LIMIT: usize = 1024 * 1024;
 const TERMINAL_RESERVE: usize = 32 * 1024;
-const REPAIR_RESERVE: usize = 8 * 1024;
+// Startup repair records (about 3.5 KB) plus up to MAX_REPAIR_REPORTS - 1 later repair reports (about 1.5 KB each).
+// The reserve is carved out of the ordinary budget, so the file's total cap is unchanged.
+const REPAIR_RESERVE: usize = 24 * 1024;
 const RETAIN_LAUNCHES: usize = 20;
-// StartupState admits at most 256 ordinary + 8*4 reserved + 7 repair events.
+// StartupState admits at most MAX_EVENTS_PER_LAUNCH ordinary + 8*4 reserved + 7 repair events
+// + (MAX_REPAIR_REPORTS - 1) later repair reports.
 // Even a completely blocked writer cannot let ordinary events consume reserves.
-const RENDERER_QUEUE_LIMIT: usize = 320;
+const RENDERER_QUEUE_LIMIT: usize = MAX_EVENTS_PER_LAUNCH + 8 * 4 + 7 + (MAX_REPAIR_REPORTS - 1);
 static ACTIVE: OnceLock<Arc<StartupJournal>> = OnceLock::new();
 const OBSERVATION_TIMES: [u64; 4] = [15_000, 30_000, 60_000, 120_000];
 const WEBVIEW_OBSERVATIONS: &[&str] = &[
@@ -55,6 +61,9 @@ const LIFECYCLE_OBSERVATIONS: &[&str] = &[
     "native-exit-requested",
     "native-window-destroyed",
     "native-exit",
+    // Native only. The gap from here to native-exit is window teardown and the
+    // SQL plugin closing its pools.
+    "shutdown-optimize-completed",
 ];
 const OBSERVATION_COUNT: usize = WEBVIEW_OBSERVATIONS.len() + LIFECYCLE_OBSERVATIONS.len();
 
@@ -105,6 +114,16 @@ enum JournalRecordKind {
     Terminal,
 }
 
+/// Timings that accompany one journal record.
+#[derive(Clone, Copy, Default)]
+struct RecordTimes {
+    /// Renderer-side elapsed time; present only for renderer events.
+    renderer_ms: Option<u64>,
+    duration_ms: Option<u64>,
+    /// Native elapsed time to record instead of the current clock.
+    native_elapsed_ms: Option<u64>,
+}
+
 pub fn install(started: Instant, identifier: &str) -> Arc<StartupJournal> {
     let directory =
         dirs::data_local_dir().map(|root| root.join(identifier).join("logs").join("startup"));
@@ -116,14 +135,8 @@ pub fn install(started: Instant, identifier: &str) -> Arc<StartupJournal> {
 
 // Callers can supply only a fixed stage and durations, never a formatted log line.
 pub fn owner_stage(stage: &str, succeeded: bool, duration_ms: u64) {
-    let phase = match stage {
-        "identity-normalization" => "owner-normalization",
-        "cache-snapshot" => "owner-cache-snapshot",
-        "cache-restore" => "owner-cache-restore",
-        "commit" => "owner-commit",
-        "refresh_invoke_owner_scope" => "owner-visibility-lock",
-        "reconcile_invoke_board_snapshot" => "owner-board-lock",
-        _ => return,
+    let Some(phase) = owner_stage_phase(stage) else {
+        return;
     };
     if let Some(journal) = ACTIVE.get() {
         journal.native(
@@ -131,6 +144,27 @@ pub fn owner_stage(stage: &str, succeeded: bool, duration_ms: u64) {
             if succeeded { "completed" } else { "failed" },
             Some(duration_ms),
         );
+    }
+}
+
+fn owner_stage_phase(stage: &str) -> Option<&'static str> {
+    Some(match stage {
+        "identity-normalization" => "owner-normalization",
+        "cache-snapshot" => "owner-cache-snapshot",
+        "cache-restore" => "owner-cache-restore",
+        "commit" => "owner-commit",
+        "refresh_invoke_owner_scope" => "owner-visibility-lock",
+        "reconcile_invoke_board_snapshot" => "owner-board-lock",
+        "visibility-connection" => "owner-visibility-connection",
+        _ => return None,
+    })
+}
+
+/// The visibility refresh's wait for the facet build lock, with the caller that held it.
+/// The holder is one of the fixed labels its callers pass, never formatted text (#578).
+pub fn owner_facet_wait(succeeded: bool, wait: crate::db::facets::FacetLockWait) {
+    if let Some(journal) = ACTIVE.get() {
+        journal.owner_facet_wait(succeeded, wait);
     }
 }
 
@@ -286,12 +320,13 @@ impl StartupJournal {
                 self.record(
                     kind,
                     "completed",
-                    None,
-                    None,
+                    RecordTimes {
+                        native_elapsed_ms: Some(callback_ms),
+                        ..RecordTimes::default()
+                    },
                     json!({"phase":kind,"status":"completed","durationMs":null,
                         "observerElapsedMs":self.elapsed_ms()}),
                     JournalRecordKind::Terminal,
-                    Some(callback_ms),
                 );
                 continue;
             }
@@ -384,7 +419,7 @@ impl StartupJournal {
             "lastRendererMilestone":inner.last_renderer_milestone,
             "lastRepairStage":inner.last_repair_stage,
             "outstandingPhases":outstanding,"outstandingPhasesTruncated":inner.outstanding_phases.len() > 16,
-            "phaseEvidenceMayBeIncomplete":inner.ordinary_events >= 256});
+            "phaseEvidenceMayBeIncomplete":inner.ordinary_events >= MAX_EVENTS_PER_LAUNCH});
         append(&mut inner, &observation, JournalRecordKind::Terminal);
     }
 
@@ -401,15 +436,33 @@ impl StartupJournal {
         self.record(
             phase,
             status,
-            None,
-            duration_ms,
+            RecordTimes {
+                duration_ms,
+                ..RecordTimes::default()
+            },
             json!({"phase":phase,"status":status,"durationMs":duration_ms}),
             if reserved {
                 JournalRecordKind::Terminal
             } else {
                 JournalRecordKind::Ordinary
             },
-            None,
+        );
+    }
+
+    fn owner_facet_wait(&self, succeeded: bool, wait: crate::db::facets::FacetLockWait) {
+        let phase = "owner-visibility-facet-wait";
+        let status = if succeeded { "completed" } else { "failed" };
+        self.record(
+            phase,
+            status,
+            RecordTimes {
+                duration_ms: Some(wait.waited_ms),
+                ..RecordTimes::default()
+            },
+            json!({"phase":phase,"status":status,"durationMs":wait.waited_ms,
+                "holder":wait.holder,"holderAgeMs":wait.holder_age_ms,
+                "releasedBy":wait.released_by,"releasedByHeldMs":wait.released_by_held_ms}),
+            JournalRecordKind::Ordinary,
         );
     }
 
@@ -425,8 +478,11 @@ impl StartupJournal {
         self.record(
             phase.as_str().unwrap_or("unknown"),
             status.as_str().unwrap_or("unknown"),
-            Some(event.elapsed_ms),
-            event.duration_ms,
+            RecordTimes {
+                renderer_ms: Some(event.elapsed_ms),
+                duration_ms: event.duration_ms,
+                native_elapsed_ms: Some(receipt_ms),
+            },
             json!(event),
             if crate::startup::is_repair(event.phase) {
                 JournalRecordKind::Repair
@@ -435,7 +491,6 @@ impl StartupJournal {
             } else {
                 JournalRecordKind::Ordinary
             },
-            Some(receipt_ms),
         );
         if let Some(report) = event.repair_report.as_ref() {
             self.log_repair_report(report);
@@ -484,12 +539,15 @@ impl StartupJournal {
         &self,
         phase: &str,
         status: &str,
-        renderer_ms: Option<u64>,
-        duration_ms: Option<u64>,
+        times: RecordTimes,
         event: Value,
         record_kind: JournalRecordKind,
-        native_elapsed_ms: Option<u64>,
     ) {
+        let RecordTimes {
+            renderer_ms,
+            duration_ms,
+            native_elapsed_ms,
+        } = times;
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
@@ -524,6 +582,18 @@ impl StartupJournal {
                     .as_str()
                     .map(|stage| format!("{phase}:{stage}"))
                     .unwrap_or_else(|| phase.to_owned())
+            } else if phase == "owner-repair-report" {
+                // One report per repair, in arrival order: the startup repair first, then any
+                // runtime owner switch, up to MAX_REPAIR_REPORTS a launch.
+                let taken = inner
+                    .repair_events
+                    .iter()
+                    .filter(|key| key.starts_with(phase))
+                    .count();
+                if taken >= MAX_REPAIR_REPORTS {
+                    return;
+                }
+                format!("{phase}:{taken}")
             } else {
                 phase.to_owned()
             };
@@ -534,7 +604,7 @@ impl StartupJournal {
                 inner.last_repair_stage = event["repairStage"].as_str().map(str::to_owned);
             }
         } else {
-            if inner.ordinary_events >= 256 {
+            if inner.ordinary_events >= MAX_EVENTS_PER_LAUNCH {
                 return;
             }
             inner.ordinary_events += 1;
@@ -870,7 +940,12 @@ mod tests {
     #[test]
     fn validated_queue_reserves_terminal_and_repair_records_under_saturation() {
         use tauri::Manager;
-        assert!(RENDERER_QUEUE_LIMIT >= 256 + 8 * 4 + 7);
+        const {
+            assert!(
+                RENDERER_QUEUE_LIMIT
+                    >= MAX_EVENTS_PER_LAUNCH + 8 * 4 + 7 + (MAX_REPAIR_REPORTS - 1)
+            )
+        };
         let directory = TestLogs::new();
         let journal = Arc::new(StartupJournal::new(Instant::now(), Some(&directory.0)));
         let app = tauri::test::mock_builder()
@@ -893,14 +968,17 @@ mod tests {
         malformed.elapsed_ms = u64::MAX;
         assert!(dispatch(malformed).is_err());
         assert!(journal.renderer_pending.lock().unwrap().is_empty());
-        for _ in 0..256 {
+        for _ in 0..MAX_EVENTS_PER_LAUNCH {
             dispatch(renderer_event(&journal, "collection-counts", "completed")).unwrap();
         }
         assert!(dispatch(renderer_event(&journal, "collection-counts", "completed")).is_err());
         dispatch(repair_report_event(&journal, "completed")).unwrap();
         dispatch(renderer_event(&journal, "ready", "completed")).unwrap();
         assert!(dispatch(renderer_event(&journal, "ready", "completed")).is_err());
-        assert_eq!(journal.renderer_pending.lock().unwrap().len(), 258);
+        assert_eq!(
+            journal.renderer_pending.lock().unwrap().len(),
+            MAX_EVENTS_PER_LAUNCH + 2
+        );
         journal.end();
         let records = events(&directory.0);
         assert_eq!(
@@ -1126,7 +1204,9 @@ mod tests {
     fn ordinary_saturation_preserves_terminal_summary_and_milestones() {
         let directory = TestLogs::new();
         let journal = StartupJournal::new(Instant::now(), Some(&directory.0));
-        for _ in 0..1000 {
+        // A long session's late phases must still be recorded: the cap was once 256 (#552).
+        const { assert!(MAX_EVENTS_PER_LAUNCH >= 2048) };
+        for _ in 0..MAX_EVENTS_PER_LAUNCH + 100 {
             journal.renderer(&renderer_event(&journal, "collection-counts", "completed"));
         }
         journal.renderer(&renderer_event(&journal, "splash", "completed"));
@@ -1138,7 +1218,7 @@ mod tests {
                 .iter()
                 .filter(|event| event["event"]["phase"] == "collection-counts")
                 .count(),
-            256
+            MAX_EVENTS_PER_LAUNCH
         );
         let summary = records.last().unwrap();
         assert_eq!(summary["outcome"], "ready");
@@ -1178,7 +1258,6 @@ mod tests {
         }
         let report = repair_report_event(&journal, "completed");
         journal.renderer(&report);
-        journal.renderer(&report);
         journal.renderer(&renderer_event(&journal, "ready", "completed"));
         journal.end();
         let records = events(&directory.0);
@@ -1208,26 +1287,70 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_report_survives_readiness_and_journal_deduplicates_later_outcomes() {
+    fn repair_reports_after_ready_are_kept_in_arrival_order() {
         let directory = TestLogs::new();
         let journal = StartupJournal::new(Instant::now(), Some(&directory.0));
         journal.renderer(&renderer_event(&journal, "ready", "completed"));
         journal.renderer(&repair_report_event(&journal, "failed"));
         journal.renderer(&repair_report_event(&journal, "cancelled"));
+        let statuses: Vec<_> = events(&directory.0)
+            .iter()
+            .filter(|record| record["event"]["phase"] == "owner-repair-report")
+            .map(|record| record["event"]["status"].clone())
+            .collect();
+        assert_eq!(statuses, [json!("failed"), json!("cancelled")]);
+    }
+
+    #[test]
+    fn a_ninth_repair_report_is_dropped_without_displacing_startup_or_terminal_records() {
+        let directory = TestLogs::new();
+        let journal = StartupJournal::new(Instant::now(), Some(&directory.0));
+        // The startup repair's records first, then one report per later owner switch.
+        journal.renderer(&repair_report_event(&journal, "completed"));
+        journal.renderer(&renderer_event(&journal, "ready", "completed"));
+        for _ in 1..=MAX_REPAIR_REPORTS {
+            journal.renderer(&repair_report_event(&journal, "completed"));
+        }
+        {
+            let inner = journal.inner.lock().unwrap();
+            assert!(inner.repair_bytes <= REPAIR_RESERVE);
+            assert!(inner.bytes <= FILE_LIMIT - TERMINAL_RESERVE);
+        }
+        journal.end();
         let records = events(&directory.0);
-        assert_eq!(
-            records
-                .iter()
-                .filter(|record| record["event"]["phase"] == "owner-repair-report")
-                .count(),
-            1
+        let reports: Vec<_> = records
+            .iter()
+            .filter(|record| record["event"]["phase"] == "owner-repair-report")
+            .collect();
+        assert_eq!(reports.len(), MAX_REPAIR_REPORTS);
+        assert!(records
+            .iter()
+            .any(|record| record["event"]["phase"] == "ready"));
+        assert_eq!(records.last().unwrap()["outcome"], "ready");
+        assert!(journal.inner.lock().unwrap().bytes <= FILE_LIMIT);
+    }
+
+    #[test]
+    fn eight_full_repair_reports_fit_inside_the_repair_reserve() {
+        let directory = TestLogs::new();
+        let journal = StartupJournal::new(Instant::now(), Some(&directory.0));
+        for _ in 0..MAX_REPAIR_REPORTS {
+            journal.renderer(&repair_report_event(&journal, "completed"));
+        }
+        let inner = journal.inner.lock().unwrap();
+        // A report that does not fit would be dropped silently; all eight must be on disk.
+        assert!(
+            inner.repair_bytes * 2 < REPAIR_RESERVE,
+            "reports use {} bytes",
+            inner.repair_bytes
         );
         assert_eq!(
-            records
+            inner
+                .repair_events
                 .iter()
-                .find(|record| record["event"]["phase"] == "owner-repair-report")
-                .unwrap()["event"]["status"],
-            "failed"
+                .filter(|key| key.starts_with("owner-repair-report"))
+                .count(),
+            MAX_REPAIR_REPORTS
         );
     }
     #[test]
@@ -1302,6 +1425,54 @@ mod tests {
         journal.renderer(&renderer_event(&journal, "startup-failure", "failed"));
         journal.end();
         assert_eq!(events(&directory.0).last().unwrap()["outcome"], "failed");
+    }
+    // An owner switch's time before the visibility lock is split into the connection and the
+    // facet build lock wait, and the wait names its holder, so a long switch says what it
+    // queued behind (#578).
+    #[test]
+    fn visibility_waits_are_recorded_with_durations_and_the_lock_holder() {
+        let directory = TestLogs::new();
+        let journal = StartupJournal::new(Instant::now(), Some(&directory.0));
+        let connection = owner_stage_phase("visibility-connection").unwrap();
+        journal.native(connection, "completed", Some(3));
+        journal.owner_facet_wait(
+            true,
+            crate::db::facets::FacetLockWait {
+                waited_ms: 236_000,
+                holder: Some("owner cache claim"),
+                holder_age_ms: Some(20),
+                released_by: Some("incremental rebuild"),
+                released_by_held_ms: Some(330_000),
+            },
+        );
+        journal.owner_facet_wait(
+            false,
+            crate::db::facets::FacetLockWait {
+                waited_ms: 40,
+                holder: Some("full rebuild"),
+                holder_age_ms: Some(5),
+                released_by: None,
+                released_by_held_ms: None,
+            },
+        );
+
+        let records = events(&directory.0);
+        let event = |index: usize| &records[records.len() - 3 + index]["event"];
+        assert_eq!(event(0)["phase"], "owner-visibility-connection");
+        assert_eq!(event(0)["status"], "completed");
+        assert_eq!(event(0)["durationMs"], 3);
+        assert_eq!(event(1)["phase"], "owner-visibility-facet-wait");
+        assert_eq!(event(1)["status"], "completed");
+        assert_eq!(event(1)["durationMs"], 236_000);
+        assert_eq!(event(1)["holder"], "owner cache claim");
+        assert_eq!(event(1)["holderAgeMs"], 20);
+        assert_eq!(event(1)["releasedBy"], "incremental rebuild");
+        assert_eq!(event(1)["releasedByHeldMs"], 330_000);
+        // A failed wait keeps its real duration and holder.
+        assert_eq!(event(2)["status"], "failed");
+        assert_eq!(event(2)["durationMs"], 40);
+        assert_eq!(event(2)["holder"], "full rebuild");
+        assert!(event(2)["releasedBy"].is_null());
     }
     #[test]
     fn post_readiness_failure_cannot_reclassify_a_successful_launch() {

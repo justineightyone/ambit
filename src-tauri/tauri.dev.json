@@ -1,7 +1,7 @@
 {
     "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
     "productName": "Ambit (Dev)",
-    "version": "0.14.0",
+    "version": "0.17.0",
     "identifier": "com.ambit.dev",
     "build": {
         "frontendDist": "../dist",
@@ -28,12 +28,17 @@
             ],
             "assetProtocol": {
                 "enable": true,
-                "scope": [
-                    "**",
-                    "C:\\**",
-                    "D:\\**",
-                    "$HOME\\**"
-                ]
+                "scope": {
+                    "allow": [
+                        "**",
+                        "C:\\**",
+                        "D:\\**",
+                        "$HOME\\**"
+                    ],
+                    "deny": [
+                        "$APPLOCALDATA/library-grants.json*"
+                    ]
+                }
             }
         }
     },

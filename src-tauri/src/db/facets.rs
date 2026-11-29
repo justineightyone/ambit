@@ -2,7 +2,8 @@ use super::{configure_connection, resolve_db_path, ProgressPayload};
 use regex::Regex;
 use rusqlite::{params, types::Value, OptionalExtension};
 use std::collections::BTreeSet;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::Instant;
 use tauri::Emitter;
 
@@ -10,12 +11,124 @@ const SLOW_RESOURCE_REFRESH_LOG_THRESHOLD_MS: u128 = 100;
 const RESOURCE_INDEX_PROGRESS_INTERVAL_MS: u128 = 250;
 
 static FACET_BUILD_COORDINATOR: OnceLock<Mutex<()>> = OnceLock::new();
+// The last caller to take the facet build lock, and when. It is never cleared, and it is
+// written just after the lock is taken, so a reader can see the previous holder for a moment
+// after a new one took the lock. A waiter reads it when its try_lock fails (usually the
+// caller holding the lock then) and again once it holds the lock (the caller that released
+// it last). The lock is not FIFO, so a long wait can span several holders (#578).
+static FACET_BUILD_HOLDER: Mutex<Option<(&'static str, Instant)>> = Mutex::new(None);
 
-pub(crate) fn lock_facet_builds() -> Result<MutexGuard<'static, ()>, String> {
-    FACET_BUILD_COORDINATOR
-        .get_or_init(|| Mutex::new(()))
+/// Runs tests that take the facet build lock one at a time, so one test's holder label never
+/// lands in another's assertions.
+#[cfg(test)]
+pub(crate) fn serialize_facet_lock_test() -> MutexGuard<'static, ()> {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    SERIAL
         .lock()
-        .map_err(|_| "Facet build coordinator is unavailable".to_string())
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Counts observed waiters that found the lock busy, so a test can release a holder only once
+/// its waiter is queued instead of guessing with a sleep.
+#[cfg(test)]
+static BLOCKED_FACET_WAITERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// What a caller of the facet build lock waited on, when the lock was busy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FacetLockWait {
+    pub waited_ms: u64,
+    /// The fixed label of the caller seen holding the lock when the wait began.
+    pub holder: Option<&'static str>,
+    /// How long that caller had held it when the wait began.
+    pub holder_age_ms: Option<u64>,
+    /// The fixed label of the caller that held the lock last before this one took it.
+    pub released_by: Option<&'static str>,
+    /// How long that caller had held it when this one took it.
+    pub released_by_held_ms: Option<u64>,
+}
+
+impl FacetLockWait {
+    /// Completes a wait that began at `started`. A blocked wait reads the holder record once
+    /// more: it still names the caller that released the lock, until this caller records itself.
+    fn finish(started: Instant, first_seen: Option<(&'static str, u64)>, blocked: bool) -> Self {
+        let released = if blocked {
+            current_facet_build_holder()
+        } else {
+            None
+        };
+        Self {
+            waited_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+            holder: first_seen.map(|(label, _)| label),
+            holder_age_ms: first_seen.map(|(_, age)| age),
+            released_by: released.map(|(label, _)| label),
+            released_by_held_ms: released.map(|(_, age)| age),
+        }
+    }
+}
+
+fn facet_build_coordinator() -> &'static Mutex<()> {
+    FACET_BUILD_COORDINATOR.get_or_init(|| Mutex::new(()))
+}
+
+fn record_facet_build_holder(label: &'static str) {
+    *FACET_BUILD_HOLDER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((label, Instant::now()));
+}
+
+fn current_facet_build_holder() -> Option<(&'static str, u64)> {
+    FACET_BUILD_HOLDER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .map(|(label, since)| {
+            (
+                label,
+                since.elapsed().as_millis().min(u64::MAX as u128) as u64,
+            )
+        })
+}
+
+/// Takes the facet build lock, blocking, and reports the wait and who held the lock. The wait
+/// is reported whether or not the lock was taken.
+pub(crate) fn lock_facet_builds_observed(
+    label: &'static str,
+) -> (Result<MutexGuard<'static, ()>, String>, FacetLockWait) {
+    const UNAVAILABLE: &str = "Facet build coordinator is unavailable";
+    let started = Instant::now();
+    let coordinator = facet_build_coordinator();
+    let (guard, first_seen, blocked) = match coordinator.try_lock() {
+        Ok(guard) => (Ok(guard), None, false),
+        Err(TryLockError::WouldBlock) => {
+            let first_seen = current_facet_build_holder();
+            #[cfg(test)]
+            BLOCKED_FACET_WAITERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let guard = coordinator.lock().map_err(|_| UNAVAILABLE.to_string());
+            (guard, first_seen, true)
+        }
+        Err(TryLockError::Poisoned(_)) => (Err(UNAVAILABLE.to_string()), None, false),
+    };
+    let wait = FacetLockWait::finish(started, first_seen, blocked);
+    if guard.is_ok() {
+        record_facet_build_holder(label);
+    }
+    (guard, wait)
+}
+
+/// The holder fields of a wait, for a log line: fixed labels and numbers only.
+pub(crate) fn facet_lock_wait_log_fields(wait: &FacetLockWait) -> String {
+    let age = |ms: Option<u64>| ms.map_or_else(|| "none".to_string(), |ms| ms.to_string());
+    format!(
+        "holder={} holder_age_ms={} released_by={} released_by_held_ms={}",
+        wait.holder.unwrap_or("none"),
+        age(wait.holder_age_ms),
+        wait.released_by.unwrap_or("none"),
+        age(wait.released_by_held_ms)
+    )
+}
+
+pub(crate) fn lock_facet_builds(label: &'static str) -> Result<MutexGuard<'static, ()>, String> {
+    lock_facet_builds_observed(label).0
 }
 
 fn create_facet_staging_table(conn: &rusqlite::Connection) -> Result<(), String> {
@@ -50,7 +163,10 @@ fn swap_staged_facet_cache(conn: &mut rusqlite::Connection) -> Result<usize, Str
             row.get(0)
         })
         .map_err(|error| error.to_string())?;
-    let tx = conn.transaction().map_err(|error| error.to_string())?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|error| error.to_string())?;
+    let _hold = super::write_hold::WriteHold::begin("facets.swap_staged_cache");
     tx.execute("DELETE FROM main.facet_cache", [])
         .map_err(|error| error.to_string())?;
     tx.execute(
@@ -59,9 +175,11 @@ fn swap_staged_facet_cache(conn: &mut rusqlite::Connection) -> Result<usize, Str
         [],
     )
     .map_err(|error| error.to_string())?;
-    tx.commit().map_err(|error| error.to_string())?;
-    conn.execute("DROP TABLE temp.facet_cache", [])
+    tx.execute("DROP TABLE temp.facet_cache", [])
         .map_err(|error| error.to_string())?;
+    // The staged rows come from an older snapshot; mask them against the live images.
+    apply_live_privacy_to_facet_cache(&tx)?;
+    tx.commit().map_err(|error| error.to_string())?;
     Ok(count as usize)
 }
 
@@ -104,171 +222,33 @@ fn with_active_scope_model_invalidation_suppressed<T>(
 
 #[tauri::command(rename_all = "camelCase")]
 #[specta::specta]
-pub async fn rebuild_facet_cache(app: tauri::AppHandle) -> Result<usize, String> {
+pub async fn rebuild_facet_cache(
+    app: tauri::AppHandle,
+    build_id: Option<String>,
+) -> Result<usize, String> {
+    let epoch = super::background_work::current_epoch();
     tauri::async_runtime::spawn_blocking(move || {
-        let _coordinator = lock_facet_builds()?;
+        let job = build_id
+            .as_deref()
+            .map(super::background_work::register_job);
+        let stop = job.as_ref().map(|job| job.flag());
+        let _coordinator = lock_facet_builds_unless_stopped("full rebuild", stop.as_ref())?;
         let start_total = std::time::Instant::now();
         let db_path = resolve_db_path(&app)?;
         let mut conn = rusqlite::Connection::open(&db_path).map_err(|e| e.to_string())?;
         configure_connection(&conn).map_err(|e| e.to_string())?;
+        // A reload, exit or stop request ends this rebuild; its open transaction rolls back.
+        super::background_work::stop_when_epoch_changes_or_job_stopped(&conn, epoch, stop.clone());
 
-        println!("[FacetCache] Starting rebuild...");
-        let _ = app.emit(
-            "facet_cache_progress",
-            ProgressPayload {
-                current: 0,
-                total: 8,
-                message: "Starting facet cache build...".into(),
-            },
-        );
+        let count_result = build_full_facet_cache(&mut conn, stop.as_ref(), |payload| {
+            let _ = app.emit("facet_cache_progress", payload);
+        })
+        .map_err(|error| {
+            super::background_work::clean_up_stopped_connection(&conn, STAGING_TABLES);
+            stopped_error(stop.as_ref(), error)
+        })?;
 
-        // --- PHASE 1: HARVEST ---
-        {
-            let tx = conn.transaction().map_err(|e| e.to_string())?;
-            println!("[FacetCache] Harvesting models from images...");
-            let start_harvest = std::time::Instant::now();
-            let _ = app.emit(
-                "facet_cache_progress",
-                ProgressPayload {
-                    current: 1,
-                    total: 8,
-                    message: "Harvesting models from library...".into(),
-                },
-            );
-
-            harvest_models(&tx)?;
-
-            tx.commit().map_err(|e| e.to_string())?;
-            println!(
-                "[FacetCache] Harvest completed in {:?}.",
-                start_harvest.elapsed()
-            );
-        }
-
-        // --- PHASE 2: BUILD CACHE ---
-        // A TEMP table shadows the live cache on this connection. The expensive build
-        // therefore keeps only a WAL read snapshot; normal library writes remain available.
-        create_facet_staging_table(&conn)?;
-        let count_result = {
-            let tx = conn.transaction().map_err(|e| e.to_string())?;
-
-            // Clear existing cache
-            tx.execute("DELETE FROM facet_cache", [])
-                .map_err(|e| e.to_string())?;
-
-            // 1. Checkpoints
-            println!("[FacetCache] Building checkpoints...");
-            let start_cp = std::time::Instant::now();
-            let _ = app.emit(
-                "facet_cache_progress",
-                ProgressPayload {
-                    current: 2,
-                    total: 8,
-                    message: "Building checkpoints cache...".into(),
-                },
-            );
-            build_checkpoint_facets(&tx)?;
-            println!(
-                "[FacetCache] Checkpoints built in {:?}.",
-                start_cp.elapsed()
-            );
-
-            // 2. LoRAs
-            println!("[FacetCache] Building LoRAs...");
-            let start_lora = std::time::Instant::now();
-            let _ = app.emit(
-                "facet_cache_progress",
-                ProgressPayload {
-                    current: 3,
-                    total: 8,
-                    message: "Building LoRAs cache...".into(),
-                },
-            );
-            build_resource_facets(&tx, "loras", "loras")?;
-            println!("[FacetCache] LoRAs built in {:?}.", start_lora.elapsed());
-
-            // 3. Embeddings
-            println!("[FacetCache] Building Embeddings...");
-            let start_emb = std::time::Instant::now();
-            let _ = app.emit(
-                "facet_cache_progress",
-                ProgressPayload {
-                    current: 4,
-                    total: 8,
-                    message: "Building Embeddings cache...".into(),
-                },
-            );
-            build_resource_facets(&tx, "embeddings", "embeddings")?;
-            println!(
-                "[FacetCache] Embeddings built in {:?}.",
-                start_emb.elapsed()
-            );
-
-            // 4. Hypernetworks
-            println!("[FacetCache] Building Hypernetworks...");
-            let start_hyper = std::time::Instant::now();
-            let _ = app.emit(
-                "facet_cache_progress",
-                ProgressPayload {
-                    current: 5,
-                    total: 8,
-                    message: "Building Hypernetworks cache...".into(),
-                },
-            );
-            build_resource_facets(&tx, "hypernetworks", "hypernetworks")?;
-            println!(
-                "[FacetCache] Hypernetworks built in {:?}.",
-                start_hyper.elapsed()
-            );
-
-            // 5. Tools
-            let _ = app.emit(
-                "facet_cache_progress",
-                ProgressPayload {
-                    current: 6,
-                    total: 8,
-                    message: "Building tools cache...".into(),
-                },
-            );
-            build_tool_facets(&tx)?;
-
-            // 6. ControlNets
-            let _ = app.emit(
-                "facet_cache_progress",
-                ProgressPayload {
-                    current: 7,
-                    total: 8,
-                    message: "Building ControlNet cache...".into(),
-                },
-            );
-            build_resource_facets(&tx, "control_nets", "control_nets")?;
-
-            // 7. IP-Adapters
-            let _ = app.emit(
-                "facet_cache_progress",
-                ProgressPayload {
-                    current: 8,
-                    total: 8,
-                    message: "Building IP-Adapter cache...".into(),
-                },
-            );
-            build_resource_facets(&tx, "ip_adapters", "ip_adapters")?;
-
-            sanitize_owner_hidden_facet_thumbnails(&tx)?;
-
-            tx.commit().map_err(|e| e.to_string())?;
-
-            // Replace the live cache in one short transaction after the staged build.
-            let count = swap_staged_facet_cache(&mut conn)?;
-
-            // Update stats after rebuild
-            let _ = conn.execute("ANALYZE facet_cache", []);
-            let _ = conn.execute("ANALYZE models", []);
-
-            count
-        };
-
-        println!(
+        log::info!(
             "[FacetCache] Rebuild complete in {:?}. Total entries: {}",
             start_total.elapsed(),
             count_result
@@ -288,13 +268,311 @@ pub async fn rebuild_facet_cache(app: tauri::AppHandle) -> Result<usize, String>
     .map_err(|e| e.to_string())?
 }
 
+/// Stops the facet build started with `build_id`, or the one about to start with it.
+/// The page sends this only for a build it is still waiting for. The build rolls
+/// back, so the live facet cache keeps its last state.
+#[tauri::command(rename_all = "camelCase")]
+#[specta::specta]
+pub fn stop_facet_build(build_id: String) {
+    super::background_work::stop_job(&build_id);
+}
+
+/// TEMP tables a facet build stages into; a stopped build drops them.
+const STAGING_TABLES: &[&str] = &["facet_cache", "harvested_models", "facet_source"];
+
+/// Where a facet build reads image rows from.
+///
+/// A full build reads `scoped_images` once into `temp.facet_source`. An image row is
+/// about 40 KB, and every scan of the view walks each row's overflow pages to reach
+/// late columns such as `thumbnail_path` and `tool`. The extraction holds only the
+/// columns the facet builders read, so the builders scan it cheaply (#565).
+/// An incremental repair reads `scoped_images` as it always did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FacetSource {
+    Scoped,
+    Extract,
+}
+
+impl FacetSource {
+    /// A compile-time constant, never user input.
+    fn table(self) -> &'static str {
+        match self {
+            FacetSource::Scoped => "scoped_images",
+            FacetSource::Extract => "temp.facet_source",
+        }
+    }
+
+    /// The model name in `metadata_json`, the last fallback for a checkpoint name.
+    fn metadata_model(self) -> &'static str {
+        match self {
+            FacetSource::Scoped => "json_extract(metadata_json, '$.model')",
+            FacetSource::Extract => "metadata_model",
+        }
+    }
+}
+
+/// Reads the visible rows of `scoped_images` once, with the columns the facet builders need.
+/// Every builder filters `is_deleted = 0`, so deleted rows are left out.
+/// `metadata_model` is filled only for the rows the checkpoint thumbnail statements read
+/// (`cp_thumbs`, `cp_safe_thumbs`) and only where the first two name columns are empty, so a
+/// malformed `metadata_json` on any other row cannot fail the build, as before.
+fn create_facet_source(conn: &rusqlite::Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS temp.facet_source;
+         CREATE TEMP TABLE facet_source AS
+         SELECT id, timestamp, is_pinned, is_deleted, invoke_scope_hidden, is_invoke_asset_gen,
+                privacy_hidden, thumbnail_path, model_hash, resolved_model_name, model_name, tool,
+                CASE WHEN NULLIF(resolved_model_name, '') IS NULL AND model_name IS NULL
+                          AND is_deleted = 0 AND IFNULL(is_invoke_asset_gen, 0) = 0
+                          AND thumbnail_path IS NOT NULL AND thumbnail_path != ''
+                     THEN json_extract(metadata_json, '$.model') END AS metadata_model
+         FROM scoped_images
+         WHERE invoke_scope_hidden = 0 AND is_deleted = 0;
+         CREATE INDEX temp.facet_source_id ON facet_source(id);",
+    )
+    .map_err(|error| format!("Failed to extract the facet source rows: {}", error))
+}
+
+/// The message a facet build fails with when it was asked to stop.
+pub(crate) const FACET_BUILD_STOPPED: &str = "Facet build was stopped.";
+
+fn is_stop_requested(stop: Option<&Arc<AtomicBool>>) -> bool {
+    stop.is_some_and(|stopped| stopped.load(Ordering::SeqCst))
+}
+
+fn ensure_not_stopped(stop: Option<&Arc<AtomicBool>>) -> Result<(), String> {
+    if is_stop_requested(stop) {
+        Err(FACET_BUILD_STOPPED.to_string())
+    } else {
+        Ok(())
+    }
+}
+
+/// A statement interrupted by the stop handler reports SQLite's own message; say why instead.
+fn stopped_error(stop: Option<&Arc<AtomicBool>>, error: String) -> String {
+    if is_stop_requested(stop) {
+        FACET_BUILD_STOPPED.to_string()
+    } else {
+        error
+    }
+}
+
+/// Takes the facet build lock. A build with a stop flag gives up waiting once it is
+/// stopped, so a stopped build queued behind another holder returns at once (#533).
+/// A wait longer than a second is logged with `label`, to show what a slow step waited for.
+pub(crate) fn lock_facet_builds_unless_stopped(
+    label: &'static str,
+    stop: Option<&Arc<AtomicBool>>,
+) -> Result<MutexGuard<'static, ()>, String> {
+    let (guard, wait) = match stop {
+        None => {
+            let (guard, wait) = lock_facet_builds_observed(label);
+            (guard?, wait)
+        }
+        Some(_) => {
+            let started = Instant::now();
+            let coordinator = facet_build_coordinator();
+            let mut first_seen = None;
+            let mut blocked = false;
+            let guard = loop {
+                ensure_not_stopped(stop)?;
+                match coordinator.try_lock() {
+                    Ok(guard) => break guard,
+                    Err(TryLockError::WouldBlock) => {
+                        if !blocked {
+                            blocked = true;
+                            first_seen = current_facet_build_holder();
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50))
+                    }
+                    Err(TryLockError::Poisoned(_)) => {
+                        return Err("Facet build coordinator is unavailable".to_string())
+                    }
+                }
+            };
+            let wait = FacetLockWait::finish(started, first_seen, blocked);
+            record_facet_build_holder(label);
+            (guard, wait)
+        }
+    };
+    if wait.waited_ms >= 1_000 {
+        log::info!(
+            "[FacetCache] {label} waited {} ms for the facet build lock {}",
+            wait.waited_ms,
+            facet_lock_wait_log_fields(&wait)
+        );
+    }
+    Ok(guard)
+}
+
+fn build_full_facet_cache(
+    conn: &mut rusqlite::Connection,
+    stop: Option<&Arc<AtomicBool>>,
+    mut emit: impl FnMut(ProgressPayload),
+) -> Result<usize, String> {
+    ensure_not_stopped(stop)?;
+    log::debug!("[FacetCache] Starting rebuild...");
+    emit(ProgressPayload {
+        current: 0,
+        total: 8,
+        message: "Starting facet cache build...".into(),
+    });
+
+    // --- PHASE 1: HARVEST ---
+    {
+        log::debug!("[FacetCache] Harvesting models from images...");
+        let start_harvest = std::time::Instant::now();
+        emit(ProgressPayload {
+            current: 1,
+            total: 8,
+            message: "Harvesting models from library...".into(),
+        });
+
+        harvest_models_staged(conn)?;
+        log::info!(
+            "[FacetCache] Harvest completed in {:?}.",
+            start_harvest.elapsed()
+        );
+    }
+    ensure_not_stopped(stop)?;
+
+    // --- PHASE 2: BUILD CACHE ---
+    // A TEMP table shadows the live cache on this connection. The expensive build
+    // therefore keeps only a WAL read snapshot; normal library writes remain available.
+    create_facet_staging_table(conn)?;
+    let count_result = {
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+        // Clear existing cache
+        tx.execute("DELETE FROM facet_cache", [])
+            .map_err(|e| e.to_string())?;
+
+        // One read of the library rows for every statement below (#565).
+        let start_source = std::time::Instant::now();
+        create_facet_source(&tx)?;
+        log::info!(
+            "[FacetCache] Source rows extracted in {:?}.",
+            start_source.elapsed()
+        );
+        ensure_not_stopped(stop)?;
+        let source = FacetSource::Extract;
+
+        // 1. Checkpoints
+        log::debug!("[FacetCache] Building checkpoints...");
+        let start_cp = std::time::Instant::now();
+        emit(ProgressPayload {
+            current: 2,
+            total: 8,
+            message: "Building checkpoints cache...".into(),
+        });
+        build_checkpoint_facets(&tx, source)?;
+        log::info!(
+            "[FacetCache] Checkpoints built in {:?}.",
+            start_cp.elapsed()
+        );
+
+        // 2. LoRAs
+        log::debug!("[FacetCache] Building LoRAs...");
+        let start_lora = std::time::Instant::now();
+        emit(ProgressPayload {
+            current: 3,
+            total: 8,
+            message: "Building LoRAs cache...".into(),
+        });
+        build_resource_facets(&tx, "loras", "loras", source)?;
+        log::info!("[FacetCache] LoRAs built in {:?}.", start_lora.elapsed());
+
+        // 3. Embeddings
+        log::debug!("[FacetCache] Building Embeddings...");
+        let start_emb = std::time::Instant::now();
+        emit(ProgressPayload {
+            current: 4,
+            total: 8,
+            message: "Building Embeddings cache...".into(),
+        });
+        build_resource_facets(&tx, "embeddings", "embeddings", source)?;
+        log::info!(
+            "[FacetCache] Embeddings built in {:?}.",
+            start_emb.elapsed()
+        );
+
+        // 4. Hypernetworks
+        log::debug!("[FacetCache] Building Hypernetworks...");
+        let start_hyper = std::time::Instant::now();
+        emit(ProgressPayload {
+            current: 5,
+            total: 8,
+            message: "Building Hypernetworks cache...".into(),
+        });
+        build_resource_facets(&tx, "hypernetworks", "hypernetworks", source)?;
+        log::info!(
+            "[FacetCache] Hypernetworks built in {:?}.",
+            start_hyper.elapsed()
+        );
+
+        // 5. Tools
+        let start_tools = std::time::Instant::now();
+        emit(ProgressPayload {
+            current: 6,
+            total: 8,
+            message: "Building tools cache...".into(),
+        });
+        build_tool_facets(&tx, source)?;
+        log::info!("[FacetCache] Tools built in {:?}.", start_tools.elapsed());
+
+        // 6. ControlNets
+        let start_cn = std::time::Instant::now();
+        emit(ProgressPayload {
+            current: 7,
+            total: 8,
+            message: "Building ControlNet cache...".into(),
+        });
+        build_resource_facets(&tx, "control_nets", "control_nets", source)?;
+        log::info!(
+            "[FacetCache] ControlNets built in {:?}.",
+            start_cn.elapsed()
+        );
+
+        // 7. IP-Adapters
+        let start_ip = std::time::Instant::now();
+        emit(ProgressPayload {
+            current: 8,
+            total: 8,
+            message: "Building IP-Adapter cache...".into(),
+        });
+        build_resource_facets(&tx, "ip_adapters", "ip_adapters", source)?;
+        log::info!(
+            "[FacetCache] IP-Adapters built in {:?}.",
+            start_ip.elapsed()
+        );
+
+        sanitize_owner_hidden_facet_thumbnails(&tx)?;
+
+        tx.execute("DROP TABLE IF EXISTS temp.facet_source", [])
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        ensure_not_stopped(stop)?;
+
+        // Replace the live cache in one short transaction after the staged build.
+        let count = swap_staged_facet_cache(conn)?;
+
+        // Update stats after rebuild
+        let _ = conn.execute("ANALYZE facet_cache", []);
+        let _ = conn.execute("ANALYZE models", []);
+
+        count
+    };
+
+    Ok(count_result)
+}
+
 #[tauri::command(rename_all = "camelCase")]
 #[specta::specta]
 pub async fn rebuild_facet_cache_incremental(
     app: tauri::AppHandle,
     facet_type: String,
 ) -> Result<usize, String> {
-    rebuild_facet_cache_incremental_batch(app, vec![facet_type]).await
+    rebuild_facet_cache_incremental_batch(app, vec![facet_type], None).await
 }
 
 fn normalize_facet_type(facet_type: &str) -> Result<&'static str, String> {
@@ -664,12 +942,19 @@ fn manual_thumbnail_image(
     Ok(None)
 }
 
+struct FacetThumbnailFields {
+    thumbnail_path: Option<String>,
+    safe_thumbnail_path: Option<String>,
+    thumbnail_image_id: Option<String>,
+    thumbnail_is_sensitive: i64,
+}
+
 fn compute_thumbnail_fields(
     conn: &rusqlite::Connection,
     model: &FacetModelSource,
     dynamic_thumb: Option<&FacetThumb>,
     safe_thumb: Option<&FacetThumb>,
-) -> Result<(Option<String>, Option<String>, Option<String>, i64), String> {
+) -> Result<FacetThumbnailFields, String> {
     let manual_thumb = model
         .thumbnail_path
         .as_deref()
@@ -710,9 +995,9 @@ fn compute_thumbnail_fields(
 
     let sensitive = if model.thumbnail_sensitivity_override == Some(0) {
         0
-    } else if model.thumbnail_sensitivity_override == Some(1) {
-        1
-    } else if privacy_keyword_matches(conn, &model.name)? {
+    } else if model.thumbnail_sensitivity_override == Some(1)
+        || privacy_keyword_matches(conn, &model.name)?
+    {
         1
     } else if usable_manual_thumb.is_some() {
         manual_image.map(|(_, hidden, _)| hidden).unwrap_or(1)
@@ -724,12 +1009,12 @@ fn compute_thumbnail_fields(
         dynamic_thumb.map(|thumb| thumb.privacy_hidden).unwrap_or(0)
     };
 
-    Ok((
+    Ok(FacetThumbnailFields {
         thumbnail_path,
-        safe_thumb.map(|thumb| thumb.thumbnail_path.clone()),
+        safe_thumbnail_path: safe_thumb.map(|thumb| thumb.thumbnail_path.clone()),
         thumbnail_image_id,
-        sensitive,
-    ))
+        thumbnail_is_sensitive: sensitive,
+    })
 }
 
 fn sanitize_owner_hidden_facet_thumbnails(conn: &rusqlite::Connection) -> Result<usize, String> {
@@ -772,8 +1057,12 @@ fn insert_facet_row(
     dynamic_thumb: Option<&FacetThumb>,
     safe_thumb: Option<&FacetThumb>,
 ) -> Result<(), String> {
-    let (thumbnail_path, safe_thumbnail_path, thumbnail_image_id, thumbnail_is_sensitive) =
-        compute_thumbnail_fields(conn, model, dynamic_thumb, safe_thumb)?;
+    let FacetThumbnailFields {
+        thumbnail_path,
+        safe_thumbnail_path,
+        thumbnail_image_id,
+        thumbnail_is_sensitive,
+    } = compute_thumbnail_fields(conn, model, dynamic_thumb, safe_thumb)?;
     let has_sidecar = model
         .sidecar_thumbnail_path
         .as_ref()
@@ -1136,11 +1425,21 @@ fn refresh_tool_facet(conn: &rusqlite::Connection, name: &str) -> Result<bool, S
     Ok(true)
 }
 
+fn model_hash_exists(conn: &rusqlite::Connection, hash: &str) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.models WHERE hash = ?1)",
+        [hash],
+        |row| row.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
 fn refresh_resource_facet(
     conn: &rusqlite::Connection,
     config: ResourceFacetConfig,
     name: &str,
     now: u64,
+    stage_models: bool,
 ) -> Result<bool, String> {
     let started_at = std::time::Instant::now();
 
@@ -1207,25 +1506,41 @@ fn refresh_resource_facet(
         )
         .map_err(|e| e.to_string())?;
 
-    if has_images {
+    let model_hash = format!("{}{}", config.hash_prefix, name);
+    let model_params = params![
+        model_hash,
+        name,
+        config.harvest_source,
+        now as i64,
+        config.resource_type
+    ];
+    let mut model = select_model_source(conn, config.resource_type, name)?;
+    if has_images && stage_models {
+        // A read snapshot cannot write `models`: queue the row for the swap, and use the
+        // row the insert below would have read back (only `hash` is unique on `models`).
+        if model.is_none() && !model_hash_exists(conn, &model_hash)? {
+            conn.execute(
+                "INSERT OR IGNORE INTO temp.staged_resource_models
+                 (hash, name, lookup_source, scanned_at, resource_type)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                model_params,
+            )
+            .map_err(|e| e.to_string())?;
+            model = Some(fallback_model_source(name, Some(model_hash.clone()), None));
+        }
+    } else if has_images {
         with_active_scope_model_invalidation_suppressed(conn, || {
             conn.execute(
                 "INSERT OR IGNORE INTO models (hash, name, lookup_source, scanned_at, resource_type)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    format!("{}{}", config.hash_prefix, name),
-                    name,
-                    config.harvest_source,
-                    now as i64,
-                    config.resource_type
-                ],
+                model_params,
             )
             .map(|_| ())
             .map_err(|e| e.to_string())
         })?;
+        model = select_model_source(conn, config.resource_type, name)?;
     }
 
-    let model = select_model_source(conn, config.resource_type, name)?;
     let model_ms = model_started_at.elapsed();
     if stats.count == 0 && model.is_none() {
         conn.execute("DROP TABLE IF EXISTS live_resource_matches", [])
@@ -1316,8 +1631,7 @@ fn refresh_resource_facet(
     Ok(true)
 }
 
-#[cfg(test)]
-fn refresh_live_facet_resources(
+pub(crate) fn refresh_live_facet_resources(
     conn: &mut rusqlite::Connection,
     touches: &FacetResourceTouches,
 ) -> Result<usize, String> {
@@ -1340,13 +1654,29 @@ where
         emit_progress(resource_index_progress_payload(0, total, message, 0));
     }
 
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
-    let refreshed = refresh_live_facet_resources_in_transaction_with_progress(
-        &tx,
-        touches,
-        &mut emit_progress,
-    )?;
-    tx.commit().map_err(|e| e.to_string())?;
+    // Same staging as the incremental rebuild: the refresh reads for most of a minute on a
+    // large library, and doing it in place held the write lock all that time (#464).
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS temp.staged_resource_models;
+         CREATE TEMP TABLE staged_resource_models (
+            hash TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            lookup_source TEXT,
+            scanned_at INTEGER,
+            resource_type TEXT
+         );",
+    )
+    .map_err(|e| e.to_string())?;
+    let staged = create_facet_staging_table(conn)
+        .and_then(|()| stage_live_facet_resources(conn, touches, &mut emit_progress))
+        .and_then(|(refreshed, marker)| {
+            swap_staged_facet_resources(conn, &items, &marker).map(|()| refreshed)
+        });
+    let _ = conn.execute_batch(
+        "DROP TABLE IF EXISTS temp.facet_cache;
+         DROP TABLE IF EXISTS temp.staged_resource_models;",
+    );
+    let refreshed = staged?;
 
     if total > 0 {
         emit_progress(resource_index_progress_payload(
@@ -1357,17 +1687,87 @@ where
     Ok(refreshed)
 }
 
+fn stage_live_facet_resources<F>(
+    conn: &mut rusqlite::Connection,
+    touches: &FacetResourceTouches,
+    emit_progress: &mut F,
+) -> Result<(usize, Option<ScopeChangeMarker>), String>
+where
+    F: FnMut(ResourceIndexProgressPayload),
+{
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let marker = read_scope_change_marker(&tx)?;
+    let refreshed = refresh_live_facet_resources_in_transaction_with_progress(
+        &tx,
+        touches,
+        emit_progress,
+        true,
+    )?;
+    sanitize_owner_hidden_facet_thumbnails(&tx)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok((refreshed, marker))
+}
+
+/// Replaces the refreshed resources' live rows with the staged ones in one short
+/// transaction; see `swap_staged_facet_types` for why a stale snapshot still swaps.
+fn swap_staged_facet_resources(
+    conn: &mut rusqlite::Connection,
+    items: &[ResourceRefreshItem],
+    staged_marker: &Option<ScopeChangeMarker>,
+) -> Result<(), String> {
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let _hold = super::write_hold::WriteHold::begin("facets.swap_staged_resources");
+    with_active_scope_model_invalidation_suppressed(&tx, || {
+        tx.execute(
+            "INSERT OR IGNORE INTO main.models (hash, name, lookup_source, scanned_at, resource_type)
+             SELECT hash, name, lookup_source, scanned_at, resource_type
+             FROM temp.staged_resource_models ORDER BY rowid",
+            [],
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    })?;
+    for item in items {
+        // The same rows each refresh function deletes before rebuilding its resource.
+        let sql = match item.kind {
+            ResourceIndexKind::Tools => {
+                "DELETE FROM main.facet_cache WHERE facet_type = ?1 AND resource_name = ?2"
+            }
+            _ => {
+                "DELETE FROM main.facet_cache
+                 WHERE facet_type = ?1 AND LOWER(resource_name) = LOWER(?2)"
+            }
+        };
+        tx.execute(sql, params![item.kind.facet_type(), item.name])
+            .map_err(|e| e.to_string())?;
+    }
+    tx.execute(
+        "INSERT INTO main.facet_cache SELECT * FROM temp.facet_cache",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute("DROP TABLE temp.facet_cache", [])
+        .map_err(|e| e.to_string())?;
+    apply_live_privacy_to_facet_cache(&tx)?;
+    mark_owner_cache_dirty_if_changed(&tx, staged_marker)?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
 pub(crate) fn refresh_live_facet_resources_in_transaction(
     conn: &rusqlite::Connection,
     touches: &FacetResourceTouches,
 ) -> Result<usize, String> {
-    refresh_live_facet_resources_in_transaction_with_progress(conn, touches, &mut |_| {})
+    refresh_live_facet_resources_in_transaction_with_progress(conn, touches, &mut |_| {}, false)
 }
 
 fn refresh_live_facet_resources_in_transaction_with_progress<F>(
     conn: &rusqlite::Connection,
     touches: &FacetResourceTouches,
     emit_progress: &mut F,
+    stage_models: bool,
 ) -> Result<usize, String>
 where
     F: FnMut(ResourceIndexProgressPayload),
@@ -1388,7 +1788,7 @@ where
             ResourceIndexKind::Tools => refresh_tool_facet(conn, &item.name)?,
             _ => {
                 let config = resource_config(item.kind.facet_type())?;
-                refresh_resource_facet(conn, config, &item.name, now)?
+                refresh_resource_facet(conn, config, &item.name, now, stage_models)?
             }
         };
 
@@ -1415,17 +1815,31 @@ where
 pub async fn refresh_facet_cache_for_resources(
     app: tauri::AppHandle,
     touches: FacetResourceTouches,
+    build_id: Option<String>,
 ) -> Result<usize, String> {
+    let epoch = super::background_work::current_epoch();
     tauri::async_runtime::spawn_blocking(move || {
-        let _coordinator = lock_facet_builds()?;
+        let job = build_id
+            .as_deref()
+            .map(super::background_work::register_job);
+        let stop = job.as_ref().map(|job| job.flag());
+        let _coordinator = lock_facet_builds_unless_stopped("resource refresh", stop.as_ref())?;
         let start_total = std::time::Instant::now();
         let db_path = resolve_db_path(&app)?;
         let mut conn = rusqlite::Connection::open(&db_path).map_err(|e| e.to_string())?;
         configure_connection(&conn).map_err(|e| e.to_string())?;
+        // A reload, exit or stop request ends this rebuild; its open transaction rolls back.
+        super::background_work::stop_when_epoch_changes_or_job_stopped(&conn, epoch, stop.clone());
 
-        let refreshed =
-            refresh_live_facet_resources_with_progress(&mut conn, &touches, |payload| {
-                let _ = app.emit("discovery_scan_progress", payload);
+        let refreshed = ensure_not_stopped(stop.as_ref())
+            .and_then(|()| {
+                refresh_live_facet_resources_with_progress(&mut conn, &touches, |payload| {
+                    let _ = app.emit("discovery_scan_progress", payload);
+                })
+            })
+            .map_err(|error| {
+                super::background_work::clean_up_stopped_connection(&conn, STAGING_TABLES);
+                stopped_error(stop.as_ref(), error)
             })?;
         println!(
             "[FacetCache] Resource incremental refresh complete in {:?}. Rows refreshed: {}",
@@ -1439,10 +1853,20 @@ pub async fn refresh_facet_cache_for_resources(
     .map_err(|e| e.to_string())?
 }
 
+#[cfg(test)]
 fn rebuild_incremental_facet_types(
     conn: &mut rusqlite::Connection,
     facet_types: &[String],
 ) -> Result<Vec<String>, String> {
+    rebuild_incremental_facet_types_unless_stopped(conn, facet_types, None)
+}
+
+fn rebuild_incremental_facet_types_unless_stopped(
+    conn: &mut rusqlite::Connection,
+    facet_types: &[String],
+    stop: Option<&Arc<AtomicBool>>,
+) -> Result<Vec<String>, String> {
+    ensure_not_stopped(stop)?;
     let mut normalized_types: Vec<String> = Vec::new();
 
     for facet_type in facet_types {
@@ -1456,28 +1880,85 @@ fn rebuild_incremental_facet_types(
         return Ok(Vec::new());
     }
 
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
-
     // Modeling harvesting ensures any new models from recent image imports/edits are in 'models' table
-    harvest_models(&tx)?;
+    harvest_models_staged(conn)?;
+    ensure_not_stopped(stop)?;
 
-    for db_facet_type in &normalized_types {
+    // Build into a TEMP table that shadows the live cache on this connection, under a read
+    // snapshot only, then swap the rows in one short write transaction. Building in place
+    // held the write lock for the whole build, 30-40 s on a large library, and every user
+    // write in that window failed (#464).
+    create_facet_staging_table(conn)?;
+    let staged = stage_incremental_facet_types(conn, &normalized_types).and_then(|marker| {
+        ensure_not_stopped(stop)?;
+        swap_staged_facet_types(conn, &normalized_types, &marker)
+    });
+    if staged.is_err() {
+        let _ = conn.execute("DROP TABLE IF EXISTS temp.facet_cache", []);
+    }
+    staged?;
+
+    Ok(normalized_types)
+}
+
+/// The owner scope cache's change counter as a staged build saw it. Library and resource
+/// triggers advance it (m69-m85), so a swap can tell that its snapshot is out of date.
+#[derive(Debug, PartialEq, Eq)]
+struct ScopeChangeMarker {
+    scope_key: String,
+    generation: i64,
+}
+
+fn read_scope_change_marker(
+    conn: &rusqlite::Connection,
+) -> Result<Option<ScopeChangeMarker>, String> {
+    conn.query_row(
+        "SELECT s.scope_key, s.generation
+         FROM invoke_scope_cache_control control
+         JOIN invoke_scope_cache_state s ON s.scope_key = control.active_scope_key
+         WHERE control.state_key = 'current'",
+        [],
+        |row| {
+            Ok(ScopeChangeMarker {
+                scope_key: row.get(0)?,
+                generation: row.get(1)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+/// Brings swapped-in rows up to the live library: the staged rows come from an older
+/// snapshot, and an image masked or hidden since must not show as a facet thumbnail.
+fn apply_live_privacy_to_facet_cache(conn: &rusqlite::Connection) -> Result<(), String> {
+    sanitize_owner_hidden_facet_thumbnails(conn)?;
+    crate::db::commands::image_commands::mask_facet_cache_thumbnails(conn)
+}
+
+fn stage_incremental_facet_types(
+    conn: &mut rusqlite::Connection,
+    normalized_types: &[String],
+) -> Result<Option<ScopeChangeMarker>, String> {
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    // Read inside the build's snapshot, so the marker matches the rows staged.
+    let marker = read_scope_change_marker(&tx)?;
+
+    // A repair of one or two types would pay for the extraction; it reads the view.
+    let source = FacetSource::Scoped;
+    for db_facet_type in normalized_types {
         let facet_started_at = std::time::Instant::now();
 
-        tx.execute(
-            "DELETE FROM facet_cache WHERE facet_type = ?1",
-            [db_facet_type],
-        )
-        .map_err(|e| e.to_string())?;
-
         match db_facet_type.as_str() {
-            "checkpoints" => build_checkpoint_facets(&tx)?,
-            "tools" => build_tool_facets(&tx)?,
-            "loras" => build_resource_facets(&tx, "loras", "loras")?,
-            "embeddings" => build_resource_facets(&tx, "embeddings", "embeddings")?,
-            "hypernetworks" => build_resource_facets(&tx, "hypernetworks", "hypernetworks")?,
-            "control_nets" => build_resource_facets(&tx, "control_nets", "control_nets")?,
-            "ip_adapters" => build_resource_facets(&tx, "ip_adapters", "ip_adapters")?,
+            "checkpoints" => build_checkpoint_facets(&tx, source)?,
+            "tools" => build_tool_facets(&tx, source)?,
+            "loras" => build_resource_facets(&tx, "loras", "loras", source)?,
+            "embeddings" => build_resource_facets(&tx, "embeddings", "embeddings", source)?,
+            "hypernetworks" => {
+                build_resource_facets(&tx, "hypernetworks", "hypernetworks", source)?
+            }
+            "control_nets" => build_resource_facets(&tx, "control_nets", "control_nets", source)?,
+            "ip_adapters" => build_resource_facets(&tx, "ip_adapters", "ip_adapters", source)?,
             _ => unreachable!("facet types are normalized before rebuild"),
         }
 
@@ -1491,8 +1972,70 @@ fn rebuild_incremental_facet_types(
     sanitize_owner_hidden_facet_thumbnails(&tx)?;
 
     tx.commit().map_err(|e| e.to_string())?;
+    Ok(marker)
+}
 
-    Ok(normalized_types)
+/// Replaces the requested types' live rows with the staged ones in one transaction, so a
+/// reader sees either the old cache or all of the rebuilt types, never part of them.
+///
+/// A change committed while the rows were staged is not in them. The swap still goes ahead,
+/// so a busy library cannot keep the cache from ever updating, and the change converges:
+/// the trigger that advanced the marker also marked the owner scope cache dirty (or, during
+/// an owner-cache build, makes its commit fail and retry), so the owner repair rebuilds it.
+/// Each frontend writer also queues its own facet refresh after its write. Only privacy
+/// cannot wait for that, so the live mask is applied inside the swap.
+fn swap_staged_facet_types(
+    conn: &mut rusqlite::Connection,
+    normalized_types: &[String],
+    staged_marker: &Option<ScopeChangeMarker>,
+) -> Result<(), String> {
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let _hold = super::write_hold::WriteHold::begin("facets.swap_staged_types");
+    let placeholders = vec!["?"; normalized_types.len()].join(", ");
+    tx.execute(
+        &format!("DELETE FROM main.facet_cache WHERE facet_type IN ({placeholders})"),
+        rusqlite::params_from_iter(normalized_types),
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT INTO main.facet_cache SELECT * FROM temp.facet_cache",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute("DROP TABLE temp.facet_cache", [])
+        .map_err(|e| e.to_string())?;
+    // With the staging table gone these reach the live cache, against the live images.
+    apply_live_privacy_to_facet_cache(&tx)?;
+    mark_owner_cache_dirty_if_changed(&tx, staged_marker)?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
+fn mark_owner_cache_dirty_if_changed(
+    conn: &rusqlite::Connection,
+    staged_marker: &Option<ScopeChangeMarker>,
+) -> Result<(), String> {
+    let live_marker = read_scope_change_marker(conn)?;
+    if let (Some(staged), Some(live)) = (staged_marker, &live_marker) {
+        if staged != live {
+            // Defensive: the coordinator lock keeps an owner commit out of this window, so
+            // the trigger's dirty mark is still there. Never leave it 'ready' on old rows.
+            conn.execute(
+                "UPDATE invoke_scope_cache_state
+                 SET status = 'dirty', updated_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000
+                 WHERE scope_key = ?1 AND status = 'ready'",
+                [&live.scope_key],
+            )
+            .map_err(|e| e.to_string())?;
+            log::info!(
+                "[FacetCache] library changed during the staged rebuild (generation {} -> {}); the owner cache stays dirty for repair",
+                staged.generation,
+                live.generation
+            );
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -1500,15 +2043,28 @@ fn rebuild_incremental_facet_types(
 pub async fn rebuild_facet_cache_incremental_batch(
     app: tauri::AppHandle,
     facet_types: Vec<String>,
+    build_id: Option<String>,
 ) -> Result<usize, String> {
+    let epoch = super::background_work::current_epoch();
     tauri::async_runtime::spawn_blocking(move || {
-        let _coordinator = lock_facet_builds()?;
+        let job = build_id
+            .as_deref()
+            .map(super::background_work::register_job);
+        let stop = job.as_ref().map(|job| job.flag());
+        let _coordinator = lock_facet_builds_unless_stopped("incremental rebuild", stop.as_ref())?;
         let start_total = std::time::Instant::now();
         let db_path = resolve_db_path(&app)?;
         let mut conn = rusqlite::Connection::open(&db_path).map_err(|e| e.to_string())?;
         configure_connection(&conn).map_err(|e| e.to_string())?;
+        // A reload, exit or stop request ends this rebuild; its open transaction rolls back.
+        super::background_work::stop_when_epoch_changes_or_job_stopped(&conn, epoch, stop.clone());
 
-        let normalized_types = rebuild_incremental_facet_types(&mut conn, &facet_types)?;
+        let normalized_types =
+            rebuild_incremental_facet_types_unless_stopped(&mut conn, &facet_types, stop.as_ref())
+                .map_err(|error| {
+                    super::background_work::clean_up_stopped_connection(&conn, STAGING_TABLES);
+                    stopped_error(stop.as_ref(), error)
+                })?;
 
         let mut total_count = 0_i64;
         for db_facet_type in &normalized_types {
@@ -1716,8 +2272,11 @@ fn get_valid_facet_names_for_query(
         format!("WHERE invoke_scope_hidden = 0 AND ({requested_conditions})")
     };
 
+    // A collection outside the current owner scope gives no names (#572).
     let collection_join = collection_id
-        .map(|_| "JOIN collection_images ci_filter ON ci_filter.image_id = i.id AND ci_filter.collection_id = ?")
+        .map(|_| {
+            "JOIN collection_images ci_filter ON ci_filter.image_id = i.id AND ci_filter.collection_id = ?              AND ci_filter.collection_id IN (SELECT id FROM scoped_collections)"
+        })
         .unwrap_or("");
     let lora_join = if lora_name.is_some() {
         let clean_lora = resource_clean_ref_sql("il_filter.lora_name");
@@ -1839,6 +2398,10 @@ fn get_valid_facet_names_for_query(
                     control_nets.push(name);
                 }
             }
+            #[allow(
+                clippy::collapsible_match,
+                reason = "a guard with a side effect would make this arm unlike its siblings"
+            )]
             "ip_adapters" => {
                 if ip_set.insert(name.clone()) {
                     ip_adapters.push(name);
@@ -1859,11 +2422,50 @@ fn get_valid_facet_names_for_query(
     })
 }
 
+#[cfg(test)]
 fn harvest_models(conn: &rusqlite::Connection) -> Result<(), String> {
-    with_active_scope_model_invalidation_suppressed(conn, || harvest_models_inner(conn))
+    with_active_scope_model_invalidation_suppressed(conn, || harvest_models_into(conn, "models"))
 }
 
-fn harvest_models_inner(conn: &rusqlite::Connection) -> Result<(), String> {
+/// Harvests the library's models without holding the write lock for the scan (#464).
+/// The scan of `images` fills a TEMP table under a read snapshot; only the insert of
+/// its rows into `models`, almost always none new, runs in a write transaction.
+fn harvest_models_staged(conn: &mut rusqlite::Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS temp.harvested_models;
+         CREATE TEMP TABLE harvested_models AS
+         SELECT hash, name, lookup_source, scanned_at, resource_type FROM main.models WHERE 0;",
+    )
+    .map_err(|e| e.to_string())?;
+    let result = (|| {
+        let scan = conn.transaction().map_err(|e| e.to_string())?;
+        harvest_models_into(&scan, "temp.harvested_models")?;
+        scan.commit().map_err(|e| e.to_string())?;
+
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let _hold = super::write_hold::WriteHold::begin("facets.harvest_models");
+        with_active_scope_model_invalidation_suppressed(&tx, || {
+            // Rowid order keeps the scan's order, so a hash seen twice keeps the same name.
+            tx.execute(
+                "INSERT OR IGNORE INTO main.models (hash, name, lookup_source, scanned_at, resource_type)
+                 SELECT hash, name, lookup_source, scanned_at, resource_type
+                 FROM temp.harvested_models ORDER BY rowid",
+                [],
+            )
+            .map(|_| ())
+            .map_err(|e| format!("Harvest insert failed: {}", e))
+        })?;
+        tx.commit().map_err(|e| e.to_string())
+    })();
+    let dropped = conn
+        .execute("DROP TABLE IF EXISTS temp.harvested_models", [])
+        .map_err(|e| e.to_string());
+    result.and(dropped.map(|_| ()))
+}
+
+fn harvest_models_into(conn: &rusqlite::Connection, target: &str) -> Result<(), String> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -1873,7 +2475,8 @@ fn harvest_models_inner(conn: &rusqlite::Connection) -> Result<(), String> {
     // OPTIMIZATION: Use the `model_hash` and `resolved_model_name` columns directly
     // instead of parsing metadata_json.
     conn.execute(
-        "INSERT OR IGNORE INTO models (hash, name, lookup_source, scanned_at, resource_type)
+        &format!(
+            "INSERT OR IGNORE INTO {target} (hash, name, lookup_source, scanned_at, resource_type)
             SELECT DISTINCT
             model_hash,
             resolved_model_name,
@@ -1883,7 +2486,8 @@ fn harvest_models_inner(conn: &rusqlite::Connection) -> Result<(), String> {
             FROM scoped_images
             WHERE invoke_scope_hidden = 0
             AND model_hash IS NOT NULL
-            AND resolved_model_name IS NOT NULL",
+            AND resolved_model_name IS NOT NULL"
+        ),
         params![now],
     )
     .map_err(|e| format!("Harvest Checkpoints failed: {}", e))?;
@@ -1937,7 +2541,7 @@ fn harvest_models_inner(conn: &rusqlite::Connection) -> Result<(), String> {
 
         conn.execute(
             &format!(
-                "INSERT OR IGNORE INTO models (hash, name, lookup_source, scanned_at, resource_type)
+                "INSERT OR IGNORE INTO {} (hash, name, lookup_source, scanned_at, resource_type)
                 SELECT DISTINCT
                 '{}' || REPLACE(REPLACE(REPLACE(REPLACE(REPLACE({}, '.safetensors', ''), '.ckpt', ''), '.pt', ''), '.bin', ''), '.pth', ''),
                 REPLACE(REPLACE(REPLACE(REPLACE(REPLACE({}, '.safetensors', ''), '.ckpt', ''), '.pt', ''), '.bin', ''), '.pth', ''),
@@ -1948,6 +2552,7 @@ fn harvest_models_inner(conn: &rusqlite::Connection) -> Result<(), String> {
                 INNER JOIN scoped_images i ON i.id = jt.image_id
                 WHERE i.invoke_scope_hidden = 0
                 AND jt.{} IS NOT NULL AND jt.{} != ''",
+                target,
                 prefix, col,
                 col,
                 source,
@@ -1962,13 +2567,16 @@ fn harvest_models_inner(conn: &rusqlite::Connection) -> Result<(), String> {
     Ok(())
 }
 
-fn build_checkpoint_facets(conn: &rusqlite::Connection) -> Result<(), String> {
+fn build_checkpoint_facets(conn: &rusqlite::Connection, source: FacetSource) -> Result<(), String> {
     let started_at = std::time::Instant::now();
+    let rows = source.table();
+    let metadata_model = source.metadata_model();
     // 1. Calculate Counts and Usage Stats
     // COALESCE(NULLIF(..., ''), 'Unknown') aligns with frontend filter logic
     let phase_started = std::time::Instant::now();
     conn.execute(
-        "CREATE TEMP TABLE IF NOT EXISTS cp_counts AS
+        &format!(
+            "CREATE TEMP TABLE IF NOT EXISTS cp_counts AS
             SELECT
                 model_hash as mh,
                 COALESCE(NULLIF(resolved_model_name, ''), 'Unknown') as mn,
@@ -1976,10 +2584,11 @@ fn build_checkpoint_facets(conn: &rusqlite::Connection) -> Result<(), String> {
                 COUNT(DISTINCT id) as cnt,
                 MAX(timestamp) as last_used,
                 MIN(timestamp) as first_used
-            FROM scoped_images
+            FROM {rows}
             WHERE invoke_scope_hidden = 0 AND is_deleted = 0
             AND IFNULL(is_invoke_asset_gen, 0) = 0
-            GROUP BY mh, lmn",
+            GROUP BY mh, lmn"
+        ),
         [],
     )
     .map_err(|e| format!("Failed to create cp_counts temp table: {}", e))?;
@@ -1991,22 +2600,24 @@ fn build_checkpoint_facets(conn: &rusqlite::Connection) -> Result<(), String> {
     // 2. Calculate Best Dynamic Thumbnails (Pinned > Recent), including a safe candidate.
     let phase_started = std::time::Instant::now();
     conn.execute(
-        "CREATE TEMP TABLE IF NOT EXISTS cp_thumbs AS
+        &format!(
+            "CREATE TEMP TABLE IF NOT EXISTS cp_thumbs AS
             SELECT lmn, image_id, thumbnail_path, privacy_hidden FROM (
                 SELECT
-                    LOWER(COALESCE(NULLIF(resolved_model_name, ''), model_name, json_extract(metadata_json, '$.model'), 'Unknown')) as lmn,
+                    LOWER(COALESCE(NULLIF(resolved_model_name, ''), model_name, {metadata_model}, 'Unknown')) as lmn,
                     id as image_id,
                     thumbnail_path,
                     privacy_hidden,
                     ROW_NUMBER() OVER (
-                        PARTITION BY LOWER(COALESCE(NULLIF(resolved_model_name, ''), model_name, json_extract(metadata_json, '$.model'), 'Unknown'))
+                        PARTITION BY LOWER(COALESCE(NULLIF(resolved_model_name, ''), model_name, {metadata_model}, 'Unknown'))
                         ORDER BY i.is_pinned DESC, i.timestamp DESC
                     ) as rn
-                FROM scoped_images i
+                FROM {rows} i
                 WHERE invoke_scope_hidden = 0 AND is_deleted = 0
                 AND IFNULL(is_invoke_asset_gen, 0) = 0
                 AND thumbnail_path IS NOT NULL AND thumbnail_path != ''
-            ) WHERE lmn IS NOT NULL AND lmn != '' AND rn = 1",
+            ) WHERE lmn IS NOT NULL AND lmn != '' AND rn = 1"
+        ),
         []
     ).map_err(|e| format!("Failed to create cp_thumbs temp table: {}", e))?;
     println!(
@@ -2016,21 +2627,23 @@ fn build_checkpoint_facets(conn: &rusqlite::Connection) -> Result<(), String> {
 
     let phase_started = std::time::Instant::now();
     conn.execute(
-        "CREATE TEMP TABLE IF NOT EXISTS cp_safe_thumbs AS
+        &format!(
+            "CREATE TEMP TABLE IF NOT EXISTS cp_safe_thumbs AS
             SELECT lmn, image_id, thumbnail_path FROM (
                 SELECT
-                    LOWER(COALESCE(NULLIF(resolved_model_name, ''), model_name, json_extract(metadata_json, '$.model'), 'Unknown')) as lmn,
+                    LOWER(COALESCE(NULLIF(resolved_model_name, ''), model_name, {metadata_model}, 'Unknown')) as lmn,
                     id as image_id,
                     thumbnail_path,
                     ROW_NUMBER() OVER (
-                        PARTITION BY LOWER(COALESCE(NULLIF(resolved_model_name, ''), model_name, json_extract(metadata_json, '$.model'), 'Unknown'))
+                        PARTITION BY LOWER(COALESCE(NULLIF(resolved_model_name, ''), model_name, {metadata_model}, 'Unknown'))
                         ORDER BY i.is_pinned DESC, i.timestamp DESC
                     ) as rn
-                FROM scoped_images i
+                FROM {rows} i
                 WHERE invoke_scope_hidden = 0 AND is_deleted = 0
                 AND IFNULL(is_invoke_asset_gen, 0) = 0
                 AND privacy_hidden = 0 AND thumbnail_path IS NOT NULL AND thumbnail_path != ''
-            ) WHERE lmn IS NOT NULL AND lmn != '' AND rn = 1",
+            ) WHERE lmn IS NOT NULL AND lmn != '' AND rn = 1"
+        ),
         []
     ).map_err(|e| format!("Failed to create cp_safe_thumbs temp table: {}", e))?;
     println!(
@@ -2144,7 +2757,8 @@ fn build_checkpoint_facets(conn: &rusqlite::Connection) -> Result<(), String> {
     // Keep asset-only checkpoint names available for the scoped reveal overlay,
     // without adding their usage or thumbnails to the default-visible cache.
     conn.execute(
-        "INSERT OR IGNORE INTO facet_cache (facet_type, resource_name, resource_hash, count)
+        &format!(
+            "INSERT OR IGNORE INTO facet_cache (facet_type, resource_name, resource_hash, count)
             SELECT 'checkpoints', candidates.mn,
                 COALESCE(candidates.mh, 'orphan_' || candidates.mn), 0
             FROM (
@@ -2152,7 +2766,7 @@ fn build_checkpoint_facets(conn: &rusqlite::Connection) -> Result<(), String> {
                     MIN(COALESCE(NULLIF(resolved_model_name, ''), 'Unknown')) AS mn,
                     LOWER(COALESCE(NULLIF(resolved_model_name, ''), 'Unknown')) AS lmn,
                     MIN(NULLIF(model_hash, '')) AS mh
-                FROM scoped_images
+                FROM {rows}
                 WHERE invoke_scope_hidden = 0 AND is_deleted = 0
                 AND IFNULL(is_invoke_asset_gen, 0) = 1
                 GROUP BY lmn
@@ -2161,7 +2775,8 @@ fn build_checkpoint_facets(conn: &rusqlite::Connection) -> Result<(), String> {
                 SELECT 1 FROM facet_cache fc
                 WHERE fc.facet_type = 'checkpoints'
                 AND LOWER(fc.resource_name) = candidates.lmn
-            )",
+            )"
+        ),
         [],
     )
     .map_err(|e| format!("Failed to insert asset-only checkpoint candidates: {}", e))?;
@@ -2180,8 +2795,10 @@ fn build_resource_facets(
     conn: &rusqlite::Connection,
     facet_type: &str,
     json_key: &str,
+    source: FacetSource,
 ) -> Result<(), String> {
     let started_at = std::time::Instant::now();
+    let rows = source.table();
     // Optimization: Use JUNCTION TABLES instead of JSON extraction
 
     // Determine the junction table and ID column based on the facet type/json_key
@@ -2230,13 +2847,14 @@ fn build_resource_facets(
                         WHEN IFNULL(i.is_invoke_asset_gen, 0) = 0 THEN i.timestamp
                     END) as first_used
                 FROM {2} jt
-                JOIN scoped_images i ON i.id = jt.{3}
+                JOIN {4} i ON i.id = jt.{3}
                 WHERE i.invoke_scope_hidden = 0 AND i.is_deleted = 0
                 GROUP BY lclean_ref",
             temp_table,
             name_col,
             junction_table,
-            image_id_col
+            image_id_col,
+            rows
         ),
         [],
     )
@@ -2272,7 +2890,7 @@ fn build_resource_facets(
                         ORDER BY i.is_pinned DESC, i.timestamp DESC
                     ) as rn
                 FROM {2} jt
-                JOIN scoped_images i ON i.id = jt.{3}
+                JOIN {4} i ON i.id = jt.{3}
                 WHERE i.invoke_scope_hidden = 0 AND i.is_deleted = 0
                 AND IFNULL(i.is_invoke_asset_gen, 0) = 0
                 AND i.thumbnail_path IS NOT NULL AND i.thumbnail_path != ''
@@ -2280,7 +2898,8 @@ fn build_resource_facets(
             temp_thumbs,
             name_col,
             junction_table,
-            image_id_col
+            image_id_col,
+            rows
         ),
         []
     ).map_err(|e| format!("Failed to create {} table: {}", temp_thumbs, e))?;
@@ -2312,7 +2931,7 @@ fn build_resource_facets(
                         ORDER BY i.is_pinned DESC, i.timestamp DESC
                     ) as rn
                 FROM {2} jt
-                JOIN scoped_images i ON i.id = jt.{3}
+                JOIN {4} i ON i.id = jt.{3}
                 WHERE i.invoke_scope_hidden = 0 AND i.is_deleted = 0
                 AND IFNULL(i.is_invoke_asset_gen, 0) = 0
                 AND i.privacy_hidden = 0 AND i.thumbnail_path IS NOT NULL AND i.thumbnail_path != ''
@@ -2320,7 +2939,8 @@ fn build_resource_facets(
             temp_safe_thumbs,
             name_col,
             junction_table,
-            image_id_col
+            image_id_col,
+            rows
         ),
         []
     ).map_err(|e| format!("Failed to create {} table: {}", temp_safe_thumbs, e))?;
@@ -2453,10 +3073,12 @@ fn build_resource_facets(
     Ok(())
 }
 
-fn build_tool_facets(conn: &rusqlite::Connection) -> Result<(), String> {
+fn build_tool_facets(conn: &rusqlite::Connection, source: FacetSource) -> Result<(), String> {
+    let rows = source.table();
     // Optimization: Use DENORMALIZED tool column
     conn.execute(
-        "INSERT INTO facet_cache (facet_type, resource_name, resource_hash, count, last_used_at, created_at)
+        &format!(
+            "INSERT INTO facet_cache (facet_type, resource_name, resource_hash, count, last_used_at, created_at)
             SELECT 'tools',
                 all_tools.tool,
                 NULL,
@@ -2465,19 +3087,24 @@ fn build_tool_facets(conn: &rusqlite::Connection) -> Result<(), String> {
                 MIN(visible.timestamp)
             FROM (
                 SELECT DISTINCT COALESCE(tool, 'Unknown') AS tool
-                FROM scoped_images
+                FROM {rows}
                 WHERE invoke_scope_hidden = 0 AND is_deleted = 0
             ) all_tools
-            LEFT JOIN scoped_images visible
+            LEFT JOIN {rows} visible
               ON COALESCE(visible.tool, 'Unknown') = all_tools.tool
              AND visible.invoke_scope_hidden = 0
              AND visible.is_deleted = 0
              AND IFNULL(visible.is_invoke_asset_gen, 0) = 0
-            GROUP BY all_tools.tool",
+            GROUP BY all_tools.tool"
+        ),
         []
     ).map_err(|e| e.to_string())?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "facets_lock_bench.rs"]
+mod lock_bench;
 
 #[cfg(test)]
 mod tests {
@@ -2488,7 +3115,7 @@ mod tests {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         let migrations = init_db();
         for m in migrations {
-            conn.execute_batch(&m.sql).unwrap();
+            conn.execute_batch(m.sql).unwrap();
         }
 
         conn.execute(
@@ -2578,6 +3205,669 @@ mod tests {
         assert_eq!(live_after_swap, ("StagedReplacement".to_string(), 2));
     }
 
+    fn live_facet_rows(conn: &rusqlite::Connection) -> Vec<(String, String, i64)> {
+        let mut statement = conn
+            .prepare(
+                "SELECT facet_type, resource_name, count FROM main.facet_cache
+                 ORDER BY facet_type, resource_name",
+            )
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// Local images and two InvokeAI owners, with every column the facet builders read:
+    /// pinned, privacy-hidden, deleted, hidden and asset rows, a model named only in
+    /// `metadata_json`, and a junction row of each resource type for both owners.
+    fn create_two_owner_conn(mode: &str, owner: Option<&str>) -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        for m in init_db() {
+            conn.execute_batch(m.sql).unwrap();
+        }
+        conn.execute("DELETE FROM invoke_owner_scope_state", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO invoke_owner_scope_state
+             (state_key, db_path, images_root, scope_mode, owner_id, updated_at, boards_verified)
+             VALUES ('current', 'invoke.db', 'C:/Invoke', ?1, ?2, 1, 1)",
+            params![mode, owner],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO images (
+                id, path, timestamp, is_pinned, is_deleted, invoke_scope_hidden,
+                invoke_image_category, privacy_hidden, thumbnail_path, model_hash,
+                resolved_model_name, model_name, tool, metadata_json,
+                invoke_source_id, invoke_owner_id
+             ) VALUES
+             ('local-1','l1.png',100,0,0,0,NULL,0,'t/local-1.webp','h-local','LocalModel',NULL,'Automatic1111','{}',NULL,NULL),
+             ('local-2','l2.png',300,1,0,0,NULL,1,'t/local-2.webp','h-local','LocalModel',NULL,'Automatic1111','{}',NULL,NULL),
+             ('a-1','a1.png',200,0,0,0,'general',0,'t/a-1.webp','h-shared','SharedModel',NULL,'InvokeAI','{}','invoke.db','owner-a'),
+             ('a-2','a2.png',250,0,0,0,'general',0,'t/a-2.webp',NULL,NULL,'SharedModel','InvokeAI','{}','invoke.db','owner-a'),
+             ('a-3','a3.png',260,0,0,0,'general',0,'t/a-3.webp',NULL,'',NULL,NULL,'{\"model\":\"LocalModel\"}','invoke.db','owner-a'),
+             ('a-asset','aa.png',270,0,0,0,'user',0,'t/a-asset.webp','h-asset','AssetOnlyModel',NULL,'InvokeAI','{}','invoke.db','owner-a'),
+             ('a-hidden','ah.png',280,0,0,1,'general',0,'t/a-hidden.webp','h-hidden','HiddenModel',NULL,'HiddenTool','{}','invoke.db','owner-a'),
+             ('a-deleted','ad.png',290,0,1,0,'general',0,'t/a-deleted.webp','h-del','DeletedModel',NULL,'DeletedTool','{}','invoke.db','owner-a'),
+             ('b-1','b1.png',999,1,0,0,'general',0,'t/b-1.webp','h-b','OwnerBModel',NULL,'BTool','{}','invoke.db','owner-b'),
+             ('b-2','b2.png',998,1,0,0,'general',0,'t/b-2.webp','h-shared','SharedModel',NULL,'InvokeAI','{}','invoke.db','owner-b');
+             UPDATE images SET user_masked = 1 WHERE id = 'local-2';
+             INSERT INTO image_loras (image_id, lora_name) VALUES
+                ('local-1','LocalLora'), ('a-1','SharedLora'), ('a-2','SharedLora (v2)'),
+                ('a-hidden','HiddenLora'), ('b-1','BLora'), ('b-2','SharedLora');
+             INSERT INTO image_embeddings (image_id, embedding_name) VALUES
+                ('local-2','EmbLocal'), ('a-1','EmbA'), ('b-1','EmbB');
+             INSERT INTO image_hypernetworks (image_id, hypernetwork_name) VALUES
+                ('a-1','HyperA'), ('b-1','HyperB');
+             INSERT INTO image_controlnets (image_id, controlnet_name) VALUES
+                ('a-1','CnetA'), ('b-1','CnetB');
+             INSERT INTO image_ipadapters (image_id, ipadapter_name) VALUES
+                ('a-1','IpA'), ('b-1','IpB');",
+        )
+        .unwrap();
+        conn
+    }
+
+    /// Every column of a schema's `facet_cache`, one line a row, in a fixed order.
+    fn facet_dump(conn: &rusqlite::Connection, schema: &str) -> Vec<String> {
+        let mut statement = conn
+            .prepare(&format!(
+                "SELECT quote(facet_type)||'|'||quote(resource_name)||'|'||quote(resource_hash)
+                    ||'|'||quote(count)||'|'||quote(thumbnail_path)||'|'||quote(preview_url)
+                    ||'|'||quote(last_used_at)||'|'||quote(created_at)||'|'||quote(is_manual)
+                    ||'|'||quote(has_sidecar)||'|'||quote(is_user_override)
+                    ||'|'||quote(guidance_subtype)||'|'||quote(safe_thumbnail_path)
+                    ||'|'||quote(thumbnail_image_id)||'|'||quote(thumbnail_is_sensitive)
+                    ||'|'||quote(thumbnail_sensitivity_override)
+                 FROM {schema}.facet_cache ORDER BY facet_type, resource_name"
+            ))
+            .unwrap();
+        statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn build_every_facet(conn: &rusqlite::Connection, source: FacetSource) {
+        build_checkpoint_facets(conn, source).unwrap();
+        for facet_type in ["loras", "embeddings", "hypernetworks"] {
+            build_resource_facets(conn, facet_type, facet_type, source).unwrap();
+        }
+        build_tool_facets(conn, source).unwrap();
+        for facet_type in ["control_nets", "ip_adapters"] {
+            build_resource_facets(conn, facet_type, facet_type, source).unwrap();
+        }
+    }
+
+    /// The staged facet rows of a build that reads `scoped_images`, as before #565.
+    fn staged_dump_from_scoped_images(mode: &str, owner: Option<&str>) -> Vec<String> {
+        let mut conn = create_two_owner_conn(mode, owner);
+        harvest_models_staged(&mut conn).unwrap();
+        create_facet_staging_table(&conn).unwrap();
+        build_every_facet(&conn, FacetSource::Scoped);
+        facet_dump(&conn, "temp")
+    }
+
+    /// The live rows of the full build, after the swap and the privacy mask.
+    fn live_dump_from_full_build(mode: &str, owner: Option<&str>) -> Vec<String> {
+        let mut conn = create_two_owner_conn(mode, owner);
+        build_full_facet_cache(&mut conn, None, |_| {}).unwrap();
+        facet_dump(&conn, "main")
+    }
+
+    fn temp_table_exists(conn: &rusqlite::Connection, name: &str) -> bool {
+        conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_temp_master WHERE type = 'table' AND name = ?1",
+            [name],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+            > 0
+    }
+
+    // The one-pass extraction must not change a single facet: counts, covers, safe covers,
+    // sensitivity flags and dates, in every scope (#565).
+    #[test]
+    fn full_build_from_the_extraction_equals_the_build_from_scoped_images() {
+        let scopes: [(&str, Option<&str>); 3] = [
+            ("owner", Some("owner-a")),
+            ("owner", Some("owner-b")),
+            ("all", None),
+        ];
+        for (mode, owner) in scopes {
+            let expected = staged_dump_from_scoped_images(mode, owner);
+            let actual = live_dump_from_full_build(mode, owner);
+            // The build ends with the privacy mask; the fixture has no keyword to mask.
+            assert_eq!(actual, expected, "scope {mode}/{owner:?}");
+        }
+        // The fixture reaches the model names that only the thumbnail partition reads:
+        // `model_name` (a-2) and `metadata_json` (a-3), the newest safe cover of LocalModel.
+        let owner_a = live_dump_from_full_build("owner", Some("owner-a"));
+        let row = |facet_type: &str, name: &str| {
+            owner_a
+                .iter()
+                .find(|line| line.starts_with(&format!("'{facet_type}'|'{name}'|")))
+                .unwrap_or_else(|| panic!("{facet_type} {name} is listed: {owner_a:?}"))
+                .clone()
+        };
+        assert!(
+            row("checkpoints", "SharedModel").contains("|'t/a-2.webp'|"),
+            "the cover comes from the model_name fallback"
+        );
+        assert!(
+            row("checkpoints", "LocalModel").contains("|NULL|'t/a-3.webp'|'local-2'|"),
+            "the privacy-hidden cover keeps a safe alternative from the metadata_json fallback"
+        );
+        row("checkpoints", "AssetOnlyModel");
+        row("loras", "SharedLora");
+    }
+
+    // A build for owner A must never carry owner B's names, counts or covers.
+    #[test]
+    fn full_build_for_one_owner_holds_nothing_of_the_other_owner() {
+        let rows = live_dump_from_full_build("owner", Some("owner-a")).join("\n");
+        for foreign in [
+            "OwnerBModel",
+            "BLora",
+            "EmbB",
+            "HyperB",
+            "CnetB",
+            "IpB",
+            "BTool",
+            "b-1",
+            "b-2",
+            "t/b-1.webp",
+            "t/b-2.webp",
+        ] {
+            assert!(!rows.contains(foreign), "{foreign} leaked into {rows}");
+        }
+        // The shared name counts the owner's image only, with the owner's newest cover.
+        let shared = rows
+            .lines()
+            .find(|line| line.starts_with("'checkpoints'|'SharedModel'"))
+            .expect("SharedModel is listed");
+        assert!(shared.contains("|1|'t/a-2.webp'"), "{shared}");
+    }
+
+    // Only the rows the checkpoint thumbnail statements read have their `metadata_json` parsed
+    // (the schema cannot store malformed JSON, so the domain is checked by value): an asset, or
+    // a row with no thumbnail, keeps `metadata_model` empty, as the old statements never read
+    // it for them. A deleted row is not extracted at all: every builder skips it (#565).
+    #[test]
+    fn extraction_reads_the_metadata_model_only_for_the_thumbnail_rows() {
+        let conn = create_two_owner_conn("owner", Some("owner-a"));
+        conn.execute_batch(
+            "INSERT INTO images (
+                id, path, timestamp, is_deleted, invoke_scope_hidden, invoke_image_category,
+                thumbnail_path, resolved_model_name, model_name, metadata_json,
+                invoke_source_id, invoke_owner_id
+             ) VALUES
+             ('m-thumb','m1.png',10,0,0,'general','t/m1.webp',NULL,NULL,'{\"model\":\"FromJson\"}','invoke.db','owner-a'),
+             ('m-asset','m2.png',11,0,0,'user','t/m2.webp',NULL,NULL,'{\"model\":\"FromJson\"}','invoke.db','owner-a'),
+             ('m-no-thumb','m3.png',12,0,0,'general',NULL,NULL,NULL,'{\"model\":\"FromJson\"}','invoke.db','owner-a'),
+             ('m-empty-thumb','m4.png',13,0,0,'general','',NULL,NULL,'{\"model\":\"FromJson\"}','invoke.db','owner-a'),
+             ('m-deleted','m6.png',15,1,0,'general','t/m6.webp',NULL,NULL,'{\"model\":\"FromJson\"}','invoke.db','owner-a'),
+             ('m-named','m5.png',14,0,0,'general','t/m5.webp',NULL,'Named','{\"model\":\"FromJson\"}','invoke.db','owner-a');",
+        )
+        .unwrap();
+        create_facet_source(&conn).unwrap();
+        let mut statement = conn
+            .prepare(
+                "SELECT id, metadata_model FROM temp.facet_source WHERE id LIKE 'm-%' ORDER BY id",
+            )
+            .unwrap();
+        let rows: Vec<(String, Option<String>)> = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let expected = |model: Option<&str>| model.map(str::to_string);
+        assert_eq!(
+            rows,
+            vec![
+                ("m-asset".to_string(), expected(None)),
+                ("m-empty-thumb".to_string(), expected(None)),
+                ("m-named".to_string(), expected(None)),
+                ("m-no-thumb".to_string(), expected(None)),
+                ("m-thumb".to_string(), expected(Some("FromJson"))),
+            ]
+        );
+    }
+
+    // The builders read the extraction, not the library: with `scoped_images` emptied after
+    // the extraction, the staged rows are the same as before.
+    #[test]
+    fn builders_read_the_extracted_rows_not_scoped_images() {
+        let expected = staged_dump_from_scoped_images("owner", Some("owner-a"));
+        assert!(expected.len() > 10, "the fixture builds facets");
+
+        let mut conn = create_two_owner_conn("owner", Some("owner-a"));
+        harvest_models_staged(&mut conn).unwrap();
+        create_facet_staging_table(&conn).unwrap();
+        create_facet_source(&conn).unwrap();
+        conn.execute_batch("CREATE TEMP VIEW scoped_images AS SELECT * FROM main.images WHERE 0;")
+            .unwrap();
+        let visible: i64 = conn
+            .query_row("SELECT COUNT(*) FROM scoped_images", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(visible, 0, "the library view is shadowed");
+
+        build_every_facet(&conn, FacetSource::Extract);
+        assert_eq!(facet_dump(&conn, "temp"), expected);
+    }
+
+    // The late columns of a large image row sit behind overflow pages, so every statement
+    // that reads them from `scoped_images` costs another walk of the library (#565). Once the
+    // extraction exists, the full build must not need them from the library again: with the
+    // library's copy of those columns blanked from then on, the facets stay the same.
+    #[test]
+    fn full_build_does_not_read_the_late_image_columns_again_after_the_extraction() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let expected = live_dump_from_full_build("owner", Some("owner-a"));
+        assert!(expected.len() > 10, "the fixture builds facets");
+
+        let mut conn = create_two_owner_conn("owner", Some("owner-a"));
+        let extracted = Arc::new(AtomicBool::new(false));
+        let extracted_seen = extracted.clone();
+        conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            match ctx.action {
+                // The extraction's index is created right after its table is filled.
+                AuthAction::CreateTempIndex {
+                    index_name: "facet_source_id",
+                    ..
+                } => extracted_seen.store(true, Ordering::SeqCst),
+                AuthAction::Read {
+                    table_name: "images",
+                    column_name:
+                        "thumbnail_path" | "model_hash" | "tool" | "model_name" | "resolved_model_name",
+                } if extracted_seen.load(Ordering::SeqCst) => return Authorization::Ignore,
+                _ => {}
+            }
+            Authorization::Allow
+        }));
+
+        build_full_facet_cache(&mut conn, None, |_| {}).unwrap();
+        conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+
+        assert!(
+            extracted.load(Ordering::SeqCst),
+            "the build extracts its rows"
+        );
+        assert_eq!(facet_dump(&conn, "main"), expected);
+        // The finished build gives its memory back: nothing of the extraction stays on the connection.
+        assert!(!temp_table_exists(&conn, "facet_source"));
+    }
+
+    // The extraction is a TEMP table of the build's own transaction: a failed build leaves
+    // none behind, and neither does a stopped one.
+    #[test]
+    fn a_failed_build_leaves_no_extraction_behind() {
+        let mut conn = create_two_owner_conn("owner", Some("owner-a"));
+        // The checkpoint statement fails to prepare, after the extraction exists.
+        conn.execute_batch("ALTER TABLE privacy_mask_keywords RENAME TO moved_keywords;")
+            .unwrap();
+        let before = facet_dump(&conn, "main");
+
+        let error = build_full_facet_cache(&mut conn, None, |_| {}).expect_err("the build fails");
+        assert!(error.contains("privacy_mask_keywords"), "{error}");
+        assert!(!temp_table_exists(&conn, "facet_source"));
+        assert_eq!(facet_dump(&conn, "main"), before);
+    }
+
+    #[test]
+    fn a_stopped_build_leaves_no_extraction_behind_and_the_live_cache_unchanged() {
+        let mut conn = create_two_owner_conn("owner", Some("owner-a"));
+        conn.execute(
+            "INSERT INTO facet_cache (facet_type, resource_name, count)
+             VALUES ('tools', 'LiveBeforeStop', 5)",
+            [],
+        )
+        .unwrap();
+        let before = facet_dump(&conn, "main");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_in_build = stop.clone();
+        let result = build_full_facet_cache(&mut conn, Some(&stop), |payload| {
+            // Stop while the checkpoints are built, after the extraction.
+            if payload.current == 2 {
+                stop_in_build.store(true, Ordering::SeqCst);
+            }
+        });
+        assert_eq!(result, Err(FACET_BUILD_STOPPED.to_string()));
+        assert!(!temp_table_exists(&conn, "facet_source"));
+        assert_eq!(facet_dump(&conn, "main"), before);
+    }
+
+    // A connection stopped in the middle of the extraction cleans up with the staging list.
+    #[test]
+    fn stop_cleanup_drops_a_leftover_extraction() {
+        let conn = create_two_owner_conn("owner", Some("owner-a"));
+        create_facet_source(&conn).unwrap();
+        assert!(temp_table_exists(&conn, "facet_source"));
+        crate::db::background_work::clean_up_stopped_connection(&conn, STAGING_TABLES);
+        assert!(!temp_table_exists(&conn, "facet_source"));
+    }
+
+    // A switch stops the previous scope's build (#533). The stopped build must leave the
+    // live cache as it was, and its connection fit for the next build.
+    #[test]
+    fn stopped_full_build_keeps_the_live_cache_and_leaves_its_connection_usable() {
+        let mut expected_conn = create_valid_facet_conn();
+        build_full_facet_cache(&mut expected_conn, None, |_| {}).unwrap();
+        let expected = live_facet_rows(&expected_conn);
+
+        let mut conn = create_valid_facet_conn();
+        conn.execute(
+            "INSERT INTO facet_cache (facet_type, resource_name, count)
+             VALUES ('tools', 'StaleBeforeStop', 9)",
+            [],
+        )
+        .unwrap();
+        let before = live_facet_rows(&conn);
+        assert_ne!(before, expected, "the seed differs from a fresh build");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        crate::db::background_work::stop_when_epoch_changes_or_job_stopped(
+            &conn,
+            crate::db::background_work::current_epoch(),
+            Some(stop.clone()),
+        );
+        // Stop partway, while the LoRAs are being staged.
+        let stop_in_build = stop.clone();
+        let result = build_full_facet_cache(&mut conn, Some(&stop), |payload| {
+            if payload.current == 3 {
+                stop_in_build.store(true, Ordering::SeqCst);
+            }
+        });
+        assert!(result.is_err(), "a stopped build fails");
+        crate::db::background_work::clean_up_stopped_connection(&conn, STAGING_TABLES);
+        assert_eq!(live_facet_rows(&conn), before, "nothing was swapped in");
+
+        assert_eq!(
+            build_full_facet_cache(&mut conn, None, |_| {}).unwrap(),
+            expected.len()
+        );
+        assert_eq!(live_facet_rows(&conn), expected);
+    }
+
+    #[test]
+    fn stopped_incremental_build_keeps_the_live_cache() {
+        let mut conn = create_valid_facet_conn();
+        let before = live_facet_rows(&conn);
+        let stop = Arc::new(AtomicBool::new(true));
+        let error = rebuild_incremental_facet_types_unless_stopped(
+            &mut conn,
+            &["loras".to_string()],
+            Some(&stop),
+        )
+        .expect_err("a stopped build fails");
+        assert_eq!(error, FACET_BUILD_STOPPED);
+        assert_eq!(live_facet_rows(&conn), before);
+    }
+
+    // Waits until an observed waiter started after `before` was read is queued on the lock.
+    fn wait_for_a_blocked_facet_waiter(before: usize) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while BLOCKED_FACET_WAITERS.load(std::sync::atomic::Ordering::SeqCst) == before {
+            assert!(
+                Instant::now() < deadline,
+                "the waiter never queued on the lock"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    // Spawns a waiter on the facet build lock and returns once it is queued behind the holder.
+    fn spawn_queued_facet_waiter(
+        label: &'static str,
+    ) -> std::thread::JoinHandle<Result<FacetLockWait, String>> {
+        let before = BLOCKED_FACET_WAITERS.load(std::sync::atomic::Ordering::SeqCst);
+        let waiter = std::thread::spawn(move || {
+            let (guard, wait) = lock_facet_builds_observed(label);
+            guard.map(|_| wait)
+        });
+        wait_for_a_blocked_facet_waiter(before);
+        waiter
+    }
+
+    // A waiter names the caller holding the facet build lock and how long it had held it, so a
+    // slow owner switch shows which build it queued behind, not only that it waited (#578).
+    #[test]
+    fn a_waiter_names_the_facet_build_lock_holder() {
+        let _serial = serialize_facet_lock_test();
+        let (held_sender, held_receiver) = std::sync::mpsc::channel::<()>();
+        let (release_sender, release_receiver) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _guard = lock_facet_builds("test incremental holder").unwrap();
+            held_sender.send(()).unwrap();
+            let _ = release_receiver.recv_timeout(std::time::Duration::from_secs(5));
+        });
+        held_receiver.recv().unwrap();
+        let waiter = spawn_queued_facet_waiter("test waiter");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        release_sender.send(()).unwrap();
+        holder.join().unwrap();
+        let wait = waiter.join().unwrap().unwrap();
+
+        assert_eq!(wait.holder, Some("test incremental holder"));
+        assert!(wait.waited_ms >= 50, "waited {} ms", wait.waited_ms);
+        assert!(wait.holder_age_ms.is_some());
+    }
+
+    // The lock is not FIFO, so a long wait can span holders: the wait names the caller that
+    // released the lock to it, not only the one it first saw (#578).
+    #[test]
+    fn a_waiter_names_the_holder_that_released_the_lock() {
+        let _serial = serialize_facet_lock_test();
+        let (held_sender, held_receiver) = std::sync::mpsc::channel::<()>();
+        let (release_sender, release_receiver) = std::sync::mpsc::channel::<()>();
+        let first = std::thread::spawn(move || {
+            let _guard = lock_facet_builds("test first holder").unwrap();
+            held_sender.send(()).unwrap();
+            let _ = release_receiver.recv_timeout(std::time::Duration::from_secs(5));
+        });
+        held_receiver.recv().unwrap();
+        let waiter = spawn_queued_facet_waiter("test released waiter");
+        // A second holder took the lock in turn while the waiter was queued.
+        record_facet_build_holder("test second holder");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        release_sender.send(()).unwrap();
+        first.join().unwrap();
+        let wait = waiter.join().unwrap().unwrap();
+
+        assert_eq!(wait.holder, Some("test first holder"));
+        assert_eq!(wait.released_by, Some("test second holder"));
+        assert!(wait.released_by_held_ms.is_some_and(|held| held >= 50));
+    }
+
+    // A build that can be stopped records itself as the holder too, so a switch queued behind
+    // it can name it.
+    #[test]
+    fn a_stoppable_build_records_itself_as_the_holder() {
+        let _serial = serialize_facet_lock_test();
+        let (held_sender, held_receiver) = std::sync::mpsc::channel::<()>();
+        let (release_sender, release_receiver) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let stop = Arc::new(AtomicBool::new(false));
+            let _guard =
+                lock_facet_builds_unless_stopped("test stoppable holder", Some(&stop)).unwrap();
+            held_sender.send(()).unwrap();
+            let _ = release_receiver.recv_timeout(std::time::Duration::from_secs(5));
+        });
+        held_receiver.recv().unwrap();
+        let waiter = spawn_queued_facet_waiter("test stoppable waiter");
+        release_sender.send(()).unwrap();
+        holder.join().unwrap();
+        let wait = waiter.join().unwrap().unwrap();
+
+        assert_eq!(wait.holder, Some("test stoppable holder"));
+    }
+
+    // An owner switch stops the post-reparse facet refresh (#578): the switch gets the lock at
+    // once, and the stopped refresh leaves the owner caches as the reparse marked them, dirty,
+    // so the next launch's owner-cache repair still rebuilds the counts.
+    #[test]
+    fn a_stopped_metadata_facet_refresh_hands_the_lock_to_a_switch_and_leaves_its_repair_owed() {
+        let _serial = serialize_facet_lock_test();
+        let conn = create_valid_facet_conn();
+        conn.execute(
+            "INSERT INTO invoke_scope_cache_state (
+                scope_key, db_path, images_root, scope_mode, owner_id,
+                status, generation, built_generation, updated_at
+             ) VALUES ('all-users', 'C:/Invoke/invokeai.db', 'C:/Invoke', 'all', NULL, 'ready', 4, 4, 1)",
+            [],
+        )
+        .unwrap();
+        // A reparse write: the image triggers mark the owner caches dirty.
+        conn.execute(
+            "UPDATE images SET metadata_json = '{\"changed\":true}' WHERE id = 'img-a'",
+            [],
+        )
+        .unwrap();
+        let owner_cache = |conn: &rusqlite::Connection| -> (String, i64) {
+            conn.query_row(
+                "SELECT status, generation FROM invoke_scope_cache_state WHERE scope_key = 'all-users'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        let reparsed = owner_cache(&conn);
+        assert_eq!(reparsed.0, "dirty");
+        let before = live_facet_rows(&conn);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (held_sender, held_receiver) = std::sync::mpsc::channel::<()>();
+        let (go_sender, go_receiver) = std::sync::mpsc::channel::<()>();
+        let build_stop = stop.clone();
+        let refresh = std::thread::spawn(move || {
+            let mut conn = conn;
+            let guard = lock_facet_builds_unless_stopped("incremental rebuild", Some(&build_stop));
+            held_sender.send(()).unwrap();
+            let _ = go_receiver.recv_timeout(std::time::Duration::from_secs(5));
+            let result = rebuild_incremental_facet_types_unless_stopped(
+                &mut conn,
+                &[
+                    "checkpoints".to_string(),
+                    "loras".to_string(),
+                    "tools".to_string(),
+                ],
+                Some(&build_stop),
+            );
+            drop(guard);
+            (conn, result)
+        });
+        held_receiver.recv().unwrap();
+        let switch = spawn_queued_facet_waiter("owner visibility");
+
+        let stopped_at = Instant::now();
+        stop.store(true, Ordering::SeqCst);
+        go_sender.send(()).unwrap();
+        let wait = switch.join().unwrap().unwrap();
+        let handed_over_ms = stopped_at.elapsed().as_millis();
+        let (conn, result) = refresh.join().unwrap();
+
+        assert_eq!(result, Err(FACET_BUILD_STOPPED.to_string()));
+        assert!(
+            handed_over_ms < 2_000,
+            "the switch waited {handed_over_ms} ms after the stop"
+        );
+        assert_eq!(wait.released_by, Some("incremental rebuild"));
+        assert_eq!(live_facet_rows(&conn), before, "nothing was swapped in");
+        assert_eq!(
+            owner_cache(&conn),
+            reparsed,
+            "the owner cache still needs its repair"
+        );
+    }
+
+    // A stopped build still queued behind another lock holder returns without the lock.
+    #[test]
+    fn a_stopped_build_gives_up_waiting_for_the_facet_build_lock() {
+        let _serial = serialize_facet_lock_test();
+        let (held, release) = (
+            std::sync::mpsc::channel::<()>(),
+            std::sync::mpsc::channel::<()>(),
+        );
+        let (held_sender, held_receiver) = held;
+        let (release_sender, release_receiver) = release;
+        let holder = std::thread::spawn(move || {
+            let _guard = lock_facet_builds("test holder").unwrap();
+            held_sender.send(()).unwrap();
+            let _ = release_receiver.recv_timeout(std::time::Duration::from_secs(5));
+        });
+        held_receiver.recv().unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let waiter_stop = stop.clone();
+        let waiter = std::thread::spawn(move || {
+            let started = Instant::now();
+            let result = lock_facet_builds_unless_stopped("test", Some(&waiter_stop)).map(|_| ());
+            (result, started.elapsed())
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        stop.store(true, Ordering::SeqCst);
+        let (result, elapsed) = waiter.join().unwrap();
+        release_sender.send(()).unwrap();
+        holder.join().unwrap();
+
+        assert_eq!(result, Err(FACET_BUILD_STOPPED.to_string()));
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "gave up after {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn interrupted_facet_swap_leaves_previous_cache_whole() {
+        // Startup shows the previous facet cache while a full rebuild runs in the background
+        // (#430), so a rebuild that stops partway must never leave a partial cache behind.
+        let mut conn = create_valid_facet_conn();
+        let previous: Vec<(String, String, i64)> = {
+            let mut statement = conn
+                .prepare(
+                    "SELECT facet_type, resource_name, count FROM main.facet_cache
+                     ORDER BY facet_type, resource_name",
+                )
+                .unwrap();
+            statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+
+        create_facet_staging_table(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO temp.facet_cache (facet_type, resource_name, count)
+             VALUES ('tools', 'StagedFirst', 3), ('tools', 'StagedPoison', 4);
+             CREATE TEMP TRIGGER stop_facet_swap BEFORE INSERT ON main.facet_cache
+             WHEN NEW.resource_name = 'StagedPoison'
+             BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+        )
+        .unwrap();
+
+        assert!(swap_staged_facet_cache(&mut conn).is_err());
+        let after: Vec<(String, String, i64)> = {
+            let mut statement = conn
+                .prepare(
+                    "SELECT facet_type, resource_name, count FROM main.facet_cache
+                     ORDER BY facet_type, resource_name",
+                )
+                .unwrap();
+            statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        assert_eq!(after, previous);
+    }
+
     #[test]
     fn test_valid_facet_names_respect_manual_collection_join() {
         let conn = create_valid_facet_conn();
@@ -2595,6 +3885,33 @@ mod tests {
         assert_eq!(result.loras, vec!["CollectionLora"]);
         assert_eq!(result.embeddings, vec!["CollectionEmbedding"]);
         assert!(!result.loras.contains(&"OutsideLora".to_string()));
+    }
+
+    #[test]
+    fn test_valid_facet_names_give_nothing_for_a_collection_outside_the_scope() {
+        // A board an owner switch left selected must not list another owner's resources (#572).
+        let conn = create_valid_facet_conn();
+        conn.execute(
+            "UPDATE collections SET invoke_suppressed = 1 WHERE id = 'col-a'",
+            [],
+        )
+        .unwrap();
+
+        for lora in [None, Some("CollectionLora")] {
+            let result = get_valid_facet_names_for_query(
+                &conn,
+                "WHERE is_deleted = 0",
+                vec![],
+                Some("col-a"),
+                lora,
+            )
+            .unwrap();
+
+            assert!(result.checkpoints.is_empty());
+            assert!(result.loras.is_empty());
+            assert!(result.embeddings.is_empty());
+            assert!(result.tools.is_empty());
+        }
     }
 
     #[test]
@@ -2789,7 +4106,7 @@ mod tests {
 
         let migrations = init_db();
         for m in migrations {
-            conn.execute_batch(&m.sql).unwrap();
+            conn.execute_batch(m.sql).unwrap();
         }
         println!("DEBUG: Migrations applied");
 
@@ -2865,11 +4182,12 @@ mod tests {
             .unwrap();
         assert!(model_count > 0, "Models should be populated from harvest");
 
-        build_checkpoint_facets(&conn).unwrap();
-        build_resource_facets(&conn, "loras", "loras").unwrap();
-        build_resource_facets(&conn, "embeddings", "embeddings").unwrap();
-        build_resource_facets(&conn, "hypernetworks", "hypernetworks").unwrap();
-        build_tool_facets(&conn).unwrap();
+        build_checkpoint_facets(&conn, FacetSource::Scoped).unwrap();
+        build_resource_facets(&conn, "loras", "loras", FacetSource::Scoped).unwrap();
+        build_resource_facets(&conn, "embeddings", "embeddings", FacetSource::Scoped).unwrap();
+        build_resource_facets(&conn, "hypernetworks", "hypernetworks", FacetSource::Scoped)
+            .unwrap();
+        build_tool_facets(&conn, FacetSource::Scoped).unwrap();
 
         // --- Regression Check: Collections ---
         // Verify that rebuilding cache does NOT wipe collections
@@ -2902,8 +4220,8 @@ mod tests {
         // No, `rebuild_facet_cache` takes AppHandle. We can't call it here easily.
         // But we can call the internal functions again.
         conn.execute("DELETE FROM facet_cache", []).unwrap(); // Clear cache first
-        build_checkpoint_facets(&conn).unwrap();
-        build_resource_facets(&conn, "loras", "loras").unwrap();
+        build_checkpoint_facets(&conn, FacetSource::Scoped).unwrap();
+        build_resource_facets(&conn, "loras", "loras", FacetSource::Scoped).unwrap();
 
         let col_count_after: i64 = conn
             .query_row("SELECT COUNT(*) FROM collections", [], |r| r.get(0))
@@ -2947,7 +4265,7 @@ mod tests {
         // Rebuild Only Checkpoints - MUST CLEAR CACHE FIRST or handle upsert
         conn.execute("DELETE FROM facet_cache WHERE facet_type='checkpoints'", [])
             .unwrap();
-        build_checkpoint_facets(&conn).unwrap();
+        build_checkpoint_facets(&conn, FacetSource::Scoped).unwrap();
 
         let cp_thumb_manual: String = conn.query_row(
             "SELECT thumbnail_path FROM facet_cache WHERE facet_type='checkpoints' AND resource_name='SDXL Base'",
@@ -2971,7 +4289,7 @@ mod tests {
     fn default_facet_cache_excludes_invoke_assets() {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         for migration in init_db() {
-            conn.execute_batch(&migration.sql).unwrap();
+            conn.execute_batch(migration.sql).unwrap();
         }
 
         conn.execute(
@@ -3020,9 +4338,9 @@ mod tests {
 
         conn.execute("DELETE FROM facet_cache", []).unwrap();
         harvest_models(&conn).unwrap();
-        build_checkpoint_facets(&conn).unwrap();
-        build_resource_facets(&conn, "loras", "loras").unwrap();
-        build_tool_facets(&conn).unwrap();
+        build_checkpoint_facets(&conn, FacetSource::Scoped).unwrap();
+        build_resource_facets(&conn, "loras", "loras", FacetSource::Scoped).unwrap();
+        build_tool_facets(&conn, FacetSource::Scoped).unwrap();
 
         let (shared_count, shared_thumbnail): (i64, String) = conn
             .query_row(
@@ -3099,7 +4417,7 @@ mod tests {
     fn checkpoint_resource_refresh_matches_full_rebuild_when_only_asset_has_hash() {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         for migration in init_db() {
-            conn.execute_batch(&migration.sql).unwrap();
+            conn.execute_batch(migration.sql).unwrap();
         }
 
         conn.execute(
@@ -3131,7 +4449,7 @@ mod tests {
 
         conn.execute("DELETE FROM facet_cache", []).unwrap();
         harvest_models(&conn).unwrap();
-        build_checkpoint_facets(&conn).unwrap();
+        build_checkpoint_facets(&conn, FacetSource::Scoped).unwrap();
         let full: (Option<String>, i64, Option<String>) = conn
             .query_row(
                 "SELECT resource_hash, count, thumbnail_path
@@ -3161,7 +4479,7 @@ mod tests {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         let migrations = init_db();
         for m in migrations {
-            conn.execute_batch(&m.sql).unwrap();
+            conn.execute_batch(m.sql).unwrap();
         }
 
         // 1. Simulate a disk scan for a LoRA (clean name)
@@ -3186,7 +4504,7 @@ mod tests {
         .unwrap();
 
         // 3. Build LoRA facets
-        build_resource_facets(&conn, "loras", "loras").unwrap();
+        build_resource_facets(&conn, "loras", "loras", FacetSource::Scoped).unwrap();
 
         // 4. Check if the facet has the thumbnail
         let (name, thumb): (String, Option<String>) = conn
@@ -3213,7 +4531,7 @@ mod tests {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         let migrations = init_db();
         for m in migrations {
-            conn.execute_batch(&m.sql).unwrap();
+            conn.execute_batch(m.sql).unwrap();
         }
 
         conn.execute(
@@ -3236,7 +4554,7 @@ mod tests {
         .unwrap();
 
         harvest_models(&conn).unwrap();
-        build_resource_facets(&conn, "loras", "loras").unwrap();
+        build_resource_facets(&conn, "loras", "loras", FacetSource::Scoped).unwrap();
 
         let (thumb, safe_thumb, image_id, sensitive): (String, String, String, i64) = conn
             .query_row(
@@ -3259,7 +4577,7 @@ mod tests {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         let migrations = init_db();
         for m in migrations {
-            conn.execute_batch(&m.sql).unwrap();
+            conn.execute_batch(m.sql).unwrap();
         }
 
         let metadata = r#"{
@@ -3338,7 +4656,7 @@ mod tests {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         let migrations = init_db();
         for m in migrations {
-            conn.execute_batch(&m.sql).unwrap();
+            conn.execute_batch(m.sql).unwrap();
         }
 
         conn.execute(
@@ -3354,9 +4672,9 @@ mod tests {
         .unwrap();
 
         harvest_models(&conn).unwrap();
-        build_checkpoint_facets(&conn).unwrap();
-        build_resource_facets(&conn, "loras", "loras").unwrap();
-        build_tool_facets(&conn).unwrap();
+        build_checkpoint_facets(&conn, FacetSource::Scoped).unwrap();
+        build_resource_facets(&conn, "loras", "loras", FacetSource::Scoped).unwrap();
+        build_tool_facets(&conn, FacetSource::Scoped).unwrap();
 
         conn.execute(
             "UPDATE images
@@ -3448,7 +4766,7 @@ mod tests {
     fn live_resource_refresh_matches_legacy_weighted_resource_names() {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         for migration in init_db() {
-            conn.execute_batch(&migration.sql).unwrap();
+            conn.execute_batch(migration.sql).unwrap();
         }
 
         conn.execute(
@@ -3520,7 +4838,7 @@ mod tests {
     fn internal_model_harvest_suppresses_only_the_active_build() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         for migration in init_db() {
-            conn.execute_batch(&migration.sql).unwrap();
+            conn.execute_batch(migration.sql).unwrap();
         }
 
         conn.execute(
@@ -3633,7 +4951,7 @@ mod tests {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         let migrations = init_db();
         for m in migrations {
-            conn.execute_batch(&m.sql).unwrap();
+            conn.execute_batch(m.sql).unwrap();
         }
 
         conn.execute(
@@ -3679,7 +4997,7 @@ mod tests {
     fn bulk_facets_exclude_hidden_owner_metadata_but_keep_local_inventory() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         for migration in init_db() {
-            conn.execute_batch(&migration.sql).unwrap();
+            conn.execute_batch(migration.sql).unwrap();
         }
 
         conn.execute(
@@ -3705,8 +5023,8 @@ mod tests {
         .unwrap();
 
         harvest_models(&conn).unwrap();
-        build_checkpoint_facets(&conn).unwrap();
-        build_resource_facets(&conn, "loras", "loras").unwrap();
+        build_checkpoint_facets(&conn, FacetSource::Scoped).unwrap();
+        build_resource_facets(&conn, "loras", "loras", FacetSource::Scoped).unwrap();
 
         let hidden_facet_count: i64 = conn
             .query_row(
@@ -3733,7 +5051,7 @@ mod tests {
     fn bulk_resource_facets_use_preaggregated_visible_matches_and_preserve_orphans() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         for migration in init_db() {
-            conn.execute_batch(&migration.sql).unwrap();
+            conn.execute_batch(migration.sql).unwrap();
         }
 
         conn.execute(
@@ -3763,7 +5081,7 @@ mod tests {
         )
         .unwrap();
 
-        build_resource_facets(&conn, "loras", "loras").unwrap();
+        build_resource_facets(&conn, "loras", "loras", FacetSource::Scoped).unwrap();
 
         let facets: Vec<(String, i64)> = conn
             .prepare(
@@ -3792,7 +5110,7 @@ mod tests {
     fn bulk_facet_rebuild_replaces_manual_thumbnails_from_hidden_owners() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         for migration in init_db() {
-            conn.execute_batch(&migration.sql).unwrap();
+            conn.execute_batch(migration.sql).unwrap();
         }
 
         conn.execute(
@@ -3815,7 +5133,7 @@ mod tests {
         )
         .unwrap();
 
-        build_resource_facets(&conn, "loras", "loras").unwrap();
+        build_resource_facets(&conn, "loras", "loras", FacetSource::Scoped).unwrap();
         sanitize_owner_hidden_facet_thumbnails(&conn).unwrap();
 
         let (thumbnail_path, thumbnail_image_id): (Option<String>, Option<String>) = conn
@@ -3836,7 +5154,7 @@ mod tests {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         let migrations = init_db();
         for m in migrations {
-            conn.execute_batch(&m.sql).unwrap();
+            conn.execute_batch(m.sql).unwrap();
         }
 
         conn.execute(
@@ -3851,7 +5169,7 @@ mod tests {
         )
         .unwrap();
 
-        build_resource_facets(&conn, "loras", "loras").unwrap();
+        build_resource_facets(&conn, "loras", "loras", FacetSource::Scoped).unwrap();
 
         let sensitive: i64 = conn
             .query_row(
@@ -3870,7 +5188,7 @@ mod tests {
         )
         .unwrap();
         conn.execute("DELETE FROM facet_cache", []).unwrap();
-        build_resource_facets(&conn, "loras", "loras").unwrap();
+        build_resource_facets(&conn, "loras", "loras", FacetSource::Scoped).unwrap();
 
         let override_sensitive: i64 = conn
             .query_row(
@@ -3882,5 +5200,346 @@ mod tests {
             )
             .unwrap();
         assert_eq!(override_sensitive, 0);
+    }
+
+    /// Opens a file library in WAL mode, as the app does, with `images` rows that use
+    /// every facet type. A shared in-memory database cannot show WAL lock behaviour.
+    fn open_lock_test_library(
+        name: &str,
+        image_count: i64,
+    ) -> (std::path::PathBuf, rusqlite::Connection) {
+        let path = std::env::temp_dir().join(format!(
+            "ambit-464-{name}-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        crate::db::configure_connection(&conn).unwrap();
+        for migration in init_db() {
+            conn.execute_batch(migration.sql).unwrap();
+        }
+        conn.execute_batch(&format!(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < {image_count})
+             INSERT INTO images (id, path, timestamp, tool, thumbnail_path, resolved_model_name, model_hash)
+             SELECT 'img-' || x, 'img-' || x || '.png', x, 'Tool' || (x % 7), 'thumb-' || x || '.webp',
+                    'Model' || (x % 40), 'hash-' || (x % 40)
+             FROM n;
+             INSERT INTO image_loras (image_id, lora_name) SELECT id, 'Lora' || (timestamp % 90) FROM images;
+             INSERT INTO image_embeddings (image_id, embedding_name) SELECT id, 'Emb' || (timestamp % 30) FROM images;
+             INSERT INTO image_hypernetworks (image_id, hypernetwork_name) SELECT id, 'Hyper' || (timestamp % 5) FROM images;
+             INSERT INTO image_controlnets (image_id, controlnet_name) SELECT id, 'Cnet' || (timestamp % 11) FROM images;
+             INSERT INTO image_ipadapters (image_id, ipadapter_name) SELECT id, 'Ipad' || (timestamp % 13) FROM images;
+             CREATE TABLE user_write_probe (id INTEGER PRIMARY KEY, n INTEGER NOT NULL);
+             INSERT INTO user_write_probe (id, n) VALUES (1, 0);"
+        ))
+        .unwrap();
+        (path, conn)
+    }
+
+    fn remove_lock_test_library(path: &std::path::Path) {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    // #464: the post-mask refresh rebuilt six facet types inside one write transaction,
+    // so every mask, favorite or count write in the next 30-40 s on a large library
+    // waited out its busy timeout and failed. A user write must get in while it builds.
+    #[test]
+    fn incremental_facet_rebuild_leaves_user_writes_free_while_it_builds() {
+        let (path, _setup) = open_lock_test_library("incremental", 4_000);
+        let mut rebuild = rusqlite::Connection::open(&path).unwrap();
+        crate::db::configure_connection(&rebuild).unwrap();
+
+        // A user write that will not wait: it fails at once while the lock is held.
+        let user = rusqlite::Connection::open(&path).unwrap();
+        user.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let user = std::panic::AssertUnwindSafe(user);
+        let succeeded = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let refused = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let succeeded = succeeded.clone();
+            let refused = refused.clone();
+            rebuild.progress_handler(
+                2_000,
+                Some(move || {
+                    match user.execute("UPDATE user_write_probe SET n = n + 1 WHERE id = 1", []) {
+                        Ok(_) => succeeded.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                        Err(_) => refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                    };
+                    false
+                }),
+            );
+        }
+
+        let facet_types: Vec<String> = [
+            "checkpoints",
+            "loras",
+            "embeddings",
+            "hypernetworks",
+            "controlNets",
+            "ipAdapters",
+        ]
+        .iter()
+        .map(|facet_type| facet_type.to_string())
+        .collect();
+        rebuild_incremental_facet_types(&mut rebuild, &facet_types).unwrap();
+        rebuild.progress_handler(0, None::<fn() -> bool>);
+
+        let succeeded = succeeded.load(std::sync::atomic::Ordering::Relaxed);
+        let refused = refused.load(std::sync::atomic::Ordering::Relaxed);
+        let lora_rows: i64 = rebuild
+            .query_row(
+                "SELECT COUNT(*) FROM main.facet_cache WHERE facet_type = 'loras'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(rebuild);
+        remove_lock_test_library(&path);
+
+        assert!(
+            succeeded + refused >= 20,
+            "too few probes ran: {succeeded} + {refused}"
+        );
+        // Only the short swap at the end may turn a write away.
+        assert!(
+            refused * 10 <= succeeded + refused,
+            "user writes were refused while the rebuild ran: {refused} refused, {succeeded} succeeded"
+        );
+        assert_eq!(
+            lora_rows, 90,
+            "the rebuilt LoRA facets must be in the live cache"
+        );
+    }
+
+    // #464: the owner-cache repair refreshes up to 64 resources at a time; doing that in
+    // one write transaction held the lock for ~49 s on the owner's library.
+    #[test]
+    fn resource_refresh_leaves_user_writes_free_while_it_reads() {
+        let (path, _setup) = open_lock_test_library("resources", 4_000);
+        let mut refresh = rusqlite::Connection::open(&path).unwrap();
+        crate::db::configure_connection(&refresh).unwrap();
+
+        let user = rusqlite::Connection::open(&path).unwrap();
+        user.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let user = std::panic::AssertUnwindSafe(user);
+        let succeeded = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let refused = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let succeeded = succeeded.clone();
+            let refused = refused.clone();
+            refresh.progress_handler(
+                2_000,
+                Some(move || {
+                    match user.execute("UPDATE user_write_probe SET n = n + 1 WHERE id = 1", []) {
+                        Ok(_) => succeeded.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                        Err(_) => refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                    };
+                    false
+                }),
+            );
+        }
+
+        let touches = FacetResourceTouches {
+            checkpoints: vec!["Model1".to_string(), "Model2".to_string()],
+            loras: (0..30).map(|n| format!("Lora{n}")).collect(),
+            embeddings: vec!["Emb1".to_string(), "Emb2".to_string()],
+            tools: vec!["Tool1".to_string()],
+            ..Default::default()
+        };
+        let refreshed = refresh_live_facet_resources(&mut refresh, &touches).unwrap();
+        refresh.progress_handler(0, None::<fn() -> bool>);
+
+        let succeeded = succeeded.load(std::sync::atomic::Ordering::Relaxed);
+        let refused = refused.load(std::sync::atomic::Ordering::Relaxed);
+        let lora_rows: i64 = refresh
+            .query_row(
+                "SELECT COUNT(*) FROM main.facet_cache WHERE facet_type = 'loras'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let lora_models: i64 = refresh
+            .query_row(
+                "SELECT COUNT(*) FROM main.models WHERE resource_type = ?1",
+                [resource_config("loras").unwrap().resource_type],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(refresh);
+        remove_lock_test_library(&path);
+
+        assert_eq!(refreshed, 35);
+        assert!(
+            succeeded + refused >= 20,
+            "too few probes ran: {succeeded} + {refused}"
+        );
+        assert!(
+            refused * 10 <= succeeded + refused,
+            "user writes were refused while the refresh ran: {refused} refused, {succeeded} succeeded"
+        );
+        assert_eq!(
+            lora_rows, 30,
+            "the refreshed rows must be in the live cache"
+        );
+        // The refresh registers a model for each resource it finds in use.
+        assert_eq!(lora_models, 30);
+    }
+
+    fn stage_loras(conn: &mut rusqlite::Connection) -> Option<ScopeChangeMarker> {
+        harvest_models_staged(conn).unwrap();
+        create_facet_staging_table(conn).unwrap();
+        stage_incremental_facet_types(conn, &["loras".to_string()]).unwrap()
+    }
+
+    // #464 review: the staged rows come from a snapshot taken before the swap. An image the
+    // user masks in between must not come back as a visible facet thumbnail.
+    #[test]
+    fn image_masked_while_facets_stage_is_not_a_visible_thumbnail_after_the_swap() {
+        let (path, setup) = open_lock_test_library("privacy-swap", 1);
+        let mut rebuild = rusqlite::Connection::open(&path).unwrap();
+        crate::db::configure_connection(&rebuild).unwrap();
+
+        let marker = stage_loras(&mut rebuild);
+        let staged: (Option<String>, i64) = rebuild
+            .query_row(
+                "SELECT safe_thumbnail_path, thumbnail_is_sensitive FROM temp.facet_cache
+                 WHERE facet_type = 'loras' AND resource_name = 'Lora1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(staged, (Some("thumb-1.webp".to_string()), 0));
+
+        setup
+            .execute("UPDATE images SET user_masked = 1 WHERE id = 'img-1'", [])
+            .unwrap();
+        swap_staged_facet_types(&mut rebuild, &["loras".to_string()], &marker).unwrap();
+
+        let live: (Option<String>, i64) = rebuild
+            .query_row(
+                "SELECT safe_thumbnail_path, thumbnail_is_sensitive FROM facet_cache
+                 WHERE facet_type = 'loras' AND resource_name = 'Lora1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        drop(rebuild);
+        drop(setup);
+        remove_lock_test_library(&path);
+        assert_eq!(
+            live,
+            (None, 1),
+            "the masked image must not be a safe or plain thumbnail"
+        );
+    }
+
+    // #464 review: a swap of rows staged before a library change still goes ahead, and the
+    // owner scope cache is left dirty, so its repair brings the change in.
+    #[test]
+    fn swap_of_a_stale_snapshot_leaves_the_owner_cache_dirty() {
+        let (path, setup) = open_lock_test_library("stale-swap", 3);
+        let mut rebuild = rusqlite::Connection::open(&path).unwrap();
+        crate::db::configure_connection(&rebuild).unwrap();
+        // The library's models are already known, as after any earlier rebuild.
+        harvest_models_staged(&mut rebuild).unwrap();
+        setup
+            .execute_batch(
+                "INSERT INTO invoke_scope_cache_state (
+                     scope_key, db_path, images_root, scope_mode, owner_id,
+                     status, generation, built_generation, updated_at
+                 ) VALUES ('scope-a', 'db', 'root', 'all', NULL, 'ready', 4, 4, 0);
+                 UPDATE invoke_scope_cache_control SET active_scope_key = 'scope-a'
+                 WHERE state_key = 'current';",
+            )
+            .unwrap();
+
+        let marker = stage_loras(&mut rebuild);
+        assert_eq!(
+            marker,
+            Some(ScopeChangeMarker {
+                scope_key: "scope-a".to_string(),
+                generation: 4
+            })
+        );
+        setup
+            .execute("UPDATE images SET timestamp = 99 WHERE id = 'img-2'", [])
+            .unwrap();
+        swap_staged_facet_types(&mut rebuild, &["loras".to_string()], &marker).unwrap();
+
+        let (status, lora_rows): (String, i64) = rebuild
+            .query_row(
+                "SELECT (SELECT status FROM invoke_scope_cache_state WHERE scope_key = 'scope-a'),
+                        (SELECT COUNT(*) FROM facet_cache WHERE facet_type = 'loras')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let staging_left: i64 = rebuild
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_temp_master WHERE name = 'facet_cache'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(rebuild);
+        drop(setup);
+        remove_lock_test_library(&path);
+        assert_eq!(status, "dirty");
+        assert_eq!(lora_rows, 3, "the swap still replaces the cache");
+        assert_eq!(
+            staging_left, 0,
+            "the staging table must not outlive the swap"
+        );
+    }
+
+    // A failed staged rebuild must leave the live cache as it was and drop its staging
+    // table, so the connection holds no TEMP shadow or open transaction afterwards.
+    #[test]
+    fn failed_incremental_swap_keeps_the_live_cache_and_drops_the_staging_table() {
+        let (path, setup) = open_lock_test_library("failed-swap", 3);
+        setup
+            .execute(
+                "INSERT INTO facet_cache (facet_type, resource_name, count) VALUES ('loras', 'Before', 7)",
+                [],
+            )
+            .unwrap();
+        let mut rebuild = rusqlite::Connection::open(&path).unwrap();
+        crate::db::configure_connection(&rebuild).unwrap();
+        rebuild
+            .execute_batch(
+                "CREATE TEMP TRIGGER stop_incremental_swap BEFORE INSERT ON main.facet_cache
+                 BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+            )
+            .unwrap();
+
+        assert!(rebuild_incremental_facet_types(&mut rebuild, &["loras".to_string()]).is_err());
+        let (live, staging_left, autocommit): (String, i64, bool) = (
+            rebuild
+                .query_row(
+                    "SELECT group_concat(resource_name || ':' || count) FROM main.facet_cache WHERE facet_type = 'loras'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap(),
+            rebuild
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_temp_master WHERE type = 'table' AND name = 'facet_cache'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap(),
+            rebuild.is_autocommit(),
+        );
+        drop(rebuild);
+        drop(setup);
+        remove_lock_test_library(&path);
+        assert_eq!(live, "Before:7");
+        assert_eq!(staging_left, 0);
+        assert!(autocommit, "no transaction may stay open after the failure");
     }
 }

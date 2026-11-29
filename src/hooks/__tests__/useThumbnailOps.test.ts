@@ -1,8 +1,9 @@
 import { act, renderHook } from '../../test/testUtils';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AIImage, GeneratorTool } from '../../types';
 import { useLibraryStore } from '../../stores/libraryStore';
 import { useThumbnailOps } from '../useThumbnailOps';
+import { endOwnerSwitchForTest, OWNER_SWITCH_TOAST, startOwnerSwitchForTest } from '../../test/ownerSwitch';
 
 const mocks = vi.hoisted(() => ({
     browserMode: false,
@@ -66,11 +67,13 @@ describe('useThumbnailOps', () => {
     const setup = (images: AIImage[] = []) => {
         const setImages = vi.fn();
         const refreshCollectionThumbnails = vi.fn().mockResolvedValue(undefined);
-        const hook = renderHook(() => useThumbnailOps({
-            images,
-            setImages,
-            refreshCollectionThumbnails,
-        }));
+        const hook = renderHook(() =>
+            useThumbnailOps({
+                images,
+                setImages,
+                refreshCollectionThumbnails,
+            })
+        );
         return { ...hook, setImages, refreshCollectionThumbnails };
     };
 
@@ -122,10 +125,7 @@ describe('useThumbnailOps', () => {
         const candidate = image('one');
         const updated = { ...candidate, thumbnailUrl: 'C:/thumb.webp' };
         mocks.getImagesByIds.mockResolvedValue([candidate]);
-        mocks.regenerate.mockImplementation(async (
-            _images: AIImage[],
-            progress: (current: number, total: number) => void
-        ) => {
+        mocks.regenerate.mockImplementation(async (_images: AIImage[], progress: (current: number, total: number) => void) => {
             progress(1, 1);
             return [updated];
         });
@@ -148,16 +148,14 @@ describe('useThumbnailOps', () => {
 
     it('forwards callback progress and reports cancellation after partial updates', async () => {
         const candidate = image('one');
-        mocks.regenerate.mockImplementation(async (
-            _images: AIImage[],
-            progress: (current: number, total: number) => void,
-            signal: AbortSignal
-        ) => {
-            progress(1, 2);
-            useLibraryStore.getState().thumbnailAbortController?.abort();
-            expect(signal.aborted).toBe(true);
-            return [{ ...candidate, thumbnailUrl: 'C:/partial.webp' }];
-        });
+        mocks.regenerate.mockImplementation(
+            async (_images: AIImage[], progress: (current: number, total: number) => void, signal: AbortSignal) => {
+                progress(1, 2);
+                useLibraryStore.getState().thumbnailAbortController?.abort();
+                expect(signal.aborted).toBe(true);
+                return [{ ...candidate, thumbnailUrl: 'C:/partial.webp' }];
+            }
+        );
         const onProgress = vi.fn();
         const { result } = setup([candidate]);
 
@@ -192,5 +190,19 @@ describe('useThumbnailOps', () => {
         expect(mocks.rebuildThumbnailFacetCache).toHaveBeenCalledOnce();
         expect(mocks.addToast).not.toHaveBeenCalled();
         expect(useLibraryStore.getState().isRegeneratingThumbnails).toBe(false);
+    });
+    // #527: during a user owner switch the backend scope already belongs to the target owner. Regeneration writes thumbnail rows through the scoped views, which belong to the target owner.
+    describe('while an InvokeAI owner switch is pending', () => {
+        beforeEach(startOwnerSwitchForTest);
+        afterEach(endOwnerSwitchForTest);
+
+        it('refuses thumbnail regeneration', async () => {
+            const { result } = setup([image('one')]);
+
+            await act(async () => result.current.regenerateThumbnails());
+
+            expect(mocks.addToast).toHaveBeenCalledWith(OWNER_SWITCH_TOAST, 'info');
+            expect(mocks.regenerate).not.toHaveBeenCalled();
+        });
     });
 });

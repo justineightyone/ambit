@@ -1,10 +1,11 @@
 ﻿import React from 'react';
 import { act, renderHook, waitFor } from '../../../../test/testUtils';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppSettings, GeneratorTool } from '../../../../types';
 import { useLibraryStore } from '../../../../stores/libraryStore';
 import { useSettingsStore } from '../../../../stores/settingsStore';
 import { useFoldersTabLogic } from '../useFoldersTabLogic';
+import { endOwnerSwitchForTest, OWNER_SWITCH_TOAST, startOwnerSwitchForTest } from '../../../../test/ownerSwitch';
 import { commands } from '../../../../bindings';
 import { processNativePaths, type ImportResult } from '../../../../services/importService';
 
@@ -17,8 +18,6 @@ vi.mock('../../../../services/runtime', () => ({
     isBrowserMockMode: () => runtimeMocks.browserMockMode,
     isTauriRuntime: () => false,
 }));
-
-vi.mock('@tauri-apps/plugin-dialog', () => ({ open: dialogOpenMock }));
 
 vi.mock('../../../../hooks/useToast', () => ({
     useToast: () => ({
@@ -36,6 +35,10 @@ vi.mock('../../../../services/thumbnailService', () => ({
 
 vi.mock('../../../../bindings', () => ({
     commands: {
+        pickLibraryFolder: vi.fn((kind: string, title: string | null) =>
+            Promise.resolve(dialogOpenMock(kind, title)).then((data: string | null) => ({ status: 'ok', data }))
+        ),
+        requestLibraryFolderGrant: vi.fn(),
         getImageCountForPathPrefix: vi.fn(),
         scanDirectorySince: vi.fn(),
         scanDirectoryWithStats: vi.fn(),
@@ -57,14 +60,16 @@ const baseSettings: AppSettings = {
 
 const renderFoldersHook = (
     settings: AppSettings = baseSettings,
-    onScanFolder?: (folders: { path: string, variant?: string }[]) => Promise<ImportResult | void>
+    onScanFolder?: (folders: { path: string; variant?: string }[]) => Promise<ImportResult | void>
 ) => {
     const setSettings = vi.fn();
-    const rendered = renderHook(() => useFoldersTabLogic({
-        settings,
-        setSettings,
-        onScanFolder,
-    }));
+    const rendered = renderHook(() =>
+        useFoldersTabLogic({
+            settings,
+            setSettings,
+            onScanFolder,
+        })
+    );
 
     return { ...rendered, setSettings };
 };
@@ -76,7 +81,7 @@ const emptyResources = {
     hypernetworks: [],
     controlNets: [],
     ipAdapters: [],
-    tools: []
+    tools: [],
 };
 
 const emptyImportResult = (overrides: Partial<ImportResult> = {}): ImportResult => {
@@ -89,7 +94,7 @@ const emptyImportResult = (overrides: Partial<ImportResult> = {}): ImportResult 
         touchedFacetResources: emptyResources,
         wasCancelled: false,
         completedSourcePaths: [],
-        cancelledSourcePaths: []
+        cancelledSourcePaths: [],
     };
 
     return {
@@ -97,8 +102,8 @@ const emptyImportResult = (overrides: Partial<ImportResult> = {}): ImportResult 
         ...overrides,
         stats: {
             ...base.stats,
-            ...overrides.stats
-        }
+            ...overrides.stats,
+        },
     };
 };
 
@@ -110,10 +115,11 @@ describe('useFoldersTabLogic', () => {
         addToastMock.mockReset();
         runtimeMocks.browserMockMode = false;
         dialogOpenMock.mockResolvedValue(null);
+        vi.mocked(commands.requestLibraryFolderGrant).mockResolvedValue({ status: 'ok', data: true });
         getThumbnailDirMock.mockResolvedValue('C:/thumbs');
         vi.mocked(commands.getImageCountForPathPrefix).mockResolvedValue({
             status: 'ok',
-            data: 0
+            data: 0,
         });
         useSettingsStore.setState({ settings: baseSettings });
         useLibraryStore.setState({
@@ -124,7 +130,7 @@ describe('useFoldersTabLogic', () => {
             importProgress: null,
             importAbortController: null,
             importRunId: null,
-            importRunOwner: null
+            importRunOwner: null,
         });
     });
 
@@ -136,7 +142,7 @@ describe('useFoldersTabLogic', () => {
             .mockImplementation(updateLastScannedMock);
         vi.mocked(commands.scanDirectorySince).mockResolvedValueOnce({
             status: 'ok',
-            data: [{ path: 'D:/AmbitFixtures/Comfy/output/new.png', modified: 100, size: 10, mediaType: 'image' }]
+            data: [{ path: 'D:/AmbitFixtures/Comfy/output/new.png', modified: 100, size: 10, mediaType: 'image' }],
         });
         vi.mocked(processNativePaths).mockResolvedValueOnce({
             images: [],
@@ -147,7 +153,7 @@ describe('useFoldersTabLogic', () => {
             touchedFacetResources: emptyResources,
             wasCancelled: true,
             completedSourcePaths: [],
-            cancelledSourcePaths: []
+            cancelledSourcePaths: [],
         });
         const settings = {
             ...baseSettings,
@@ -158,15 +164,17 @@ describe('useFoldersTabLogic', () => {
                     isActive: true,
                     imageCount: 0,
                     variant: GeneratorTool.COMFYUI,
-                    lastScanned: 10
-                }
-            ]
+                    lastScanned: 10,
+                },
+            ],
         };
-        const { result } = renderHook(() => useFoldersTabLogic({
-            settings,
-            setSettings: vi.fn(),
-            onScanFolder: vi.fn()
-        }));
+        const { result } = renderHook(() =>
+            useFoldersTabLogic({
+                settings,
+                setSettings: vi.fn(),
+                onScanFolder: vi.fn(),
+            })
+        );
 
         await act(async () => {
             await result.current.handleRescan('folder-1', 'D:/AmbitFixtures/Comfy/output', GeneratorTool.COMFYUI, false);
@@ -193,11 +201,11 @@ describe('useFoldersTabLogic', () => {
         const activeRunId = useLibraryStore.getState().beginImportRun({
             owner: 'active-import',
             abortController: new AbortController(),
-            progress: { current: 4, total: 10, message: 'Active import' }
+            progress: { current: 4, total: 10, message: 'Active import' },
         });
         vi.mocked(commands.scanDirectorySince).mockResolvedValueOnce({
             status: 'ok',
-            data: [{ path: 'D:/AmbitFixtures/Comfy/output/new.png', modified: 100, size: 10, mediaType: 'image' }]
+            data: [{ path: 'D:/AmbitFixtures/Comfy/output/new.png', modified: 100, size: 10, mediaType: 'image' }],
         });
         const settings = {
             ...baseSettings,
@@ -208,15 +216,17 @@ describe('useFoldersTabLogic', () => {
                     isActive: true,
                     imageCount: 0,
                     variant: GeneratorTool.COMFYUI,
-                    lastScanned: 10
-                }
-            ]
+                    lastScanned: 10,
+                },
+            ],
         };
-        const { result } = renderHook(() => useFoldersTabLogic({
-            settings,
-            setSettings: vi.fn(),
-            onScanFolder: vi.fn()
-        }));
+        const { result } = renderHook(() =>
+            useFoldersTabLogic({
+                settings,
+                setSettings: vi.fn(),
+                onScanFolder: vi.fn(),
+            })
+        );
 
         await act(async () => {
             await result.current.handleRescan('folder-1', 'D:/AmbitFixtures/Comfy/output', GeneratorTool.COMFYUI, false);
@@ -239,7 +249,7 @@ describe('useFoldersTabLogic', () => {
                 result.current.setNewFolderPath('D:\\AmbitFixtures\\Cancelled');
             });
 
-            act(() => {
+            await act(async () => {
                 result.current.handleAddFolder({
                     preventDefault: vi.fn(),
                 } as unknown as React.FormEvent);
@@ -258,7 +268,7 @@ describe('useFoldersTabLogic', () => {
             expect(finalSettings.monitoredFolders[0]).toMatchObject({
                 path: 'D:/AmbitFixtures/Cancelled',
                 initialScanPending: false,
-                initialScanCancelled: true
+                initialScanCancelled: true,
             });
             expect(finalSettings.monitoredFolders[0].lastScanned).toBeUndefined();
         } finally {
@@ -269,17 +279,19 @@ describe('useFoldersTabLogic', () => {
     it('uses source-level status for batched added-folder initial imports', async () => {
         vi.useFakeTimers();
         try {
-            const onScanFolder = vi.fn().mockResolvedValue(emptyImportResult({
-                wasCancelled: true,
-                completedSourcePaths: ['D:/AmbitFixtures/Done'],
-                cancelledSourcePaths: ['D:/AmbitFixtures/Cancel']
-            }));
+            const onScanFolder = vi.fn().mockResolvedValue(
+                emptyImportResult({
+                    wasCancelled: true,
+                    completedSourcePaths: ['D:/AmbitFixtures/Done'],
+                    cancelledSourcePaths: ['D:/AmbitFixtures/Cancel'],
+                })
+            );
             const { result, setSettings } = renderFoldersHook(baseSettings, onScanFolder);
 
             act(() => {
                 result.current.setNewFolderPath('D:\\AmbitFixtures\\Done');
             });
-            act(() => {
+            await act(async () => {
                 result.current.handleAddFolder({
                     preventDefault: vi.fn(),
                 } as unknown as React.FormEvent);
@@ -287,7 +299,7 @@ describe('useFoldersTabLogic', () => {
             act(() => {
                 result.current.setNewFolderPath('D:\\AmbitFixtures\\Cancel');
             });
-            act(() => {
+            await act(async () => {
                 result.current.handleAddFolder({
                     preventDefault: vi.fn(),
                 } as unknown as React.FormEvent);
@@ -299,7 +311,7 @@ describe('useFoldersTabLogic', () => {
 
             expect(onScanFolder).toHaveBeenCalledWith([
                 { path: 'D:/AmbitFixtures/Done', variant: GeneratorTool.UNKNOWN },
-                { path: 'D:/AmbitFixtures/Cancel', variant: GeneratorTool.UNKNOWN }
+                { path: 'D:/AmbitFixtures/Cancel', variant: GeneratorTool.UNKNOWN },
             ]);
 
             const addDone = setSettings.mock.calls[0][0] as (previous: AppSettings) => AppSettings;
@@ -307,18 +319,18 @@ describe('useFoldersTabLogic', () => {
             const finalizeUpdate = setSettings.mock.calls[2][0] as (previous: AppSettings) => AppSettings;
             const finalSettings = finalizeUpdate(addCancel(addDone(baseSettings)));
 
-            expect(finalSettings.monitoredFolders.find(folder => folder.path === 'D:/AmbitFixtures/Done')).toMatchObject({
+            expect(finalSettings.monitoredFolders.find((folder) => folder.path === 'D:/AmbitFixtures/Done')).toMatchObject({
                 path: 'D:/AmbitFixtures/Done',
                 initialScanPending: false,
                 initialScanCancelled: false,
-                lastScanned: expect.any(Number)
+                lastScanned: expect.any(Number),
             });
-            expect(finalSettings.monitoredFolders.find(folder => folder.path === 'D:/AmbitFixtures/Cancel')).toMatchObject({
+            expect(finalSettings.monitoredFolders.find((folder) => folder.path === 'D:/AmbitFixtures/Cancel')).toMatchObject({
                 path: 'D:/AmbitFixtures/Cancel',
                 initialScanPending: false,
-                initialScanCancelled: true
+                initialScanCancelled: true,
             });
-            expect(finalSettings.monitoredFolders.find(folder => folder.path === 'D:/AmbitFixtures/Cancel')?.lastScanned).toBeUndefined();
+            expect(finalSettings.monitoredFolders.find((folder) => folder.path === 'D:/AmbitFixtures/Cancel')?.lastScanned).toBeUndefined();
         } finally {
             vi.useRealTimers();
         }
@@ -327,17 +339,19 @@ describe('useFoldersTabLogic', () => {
     it('keeps added-folder partial failures retryable without marking cancellation', async () => {
         vi.useFakeTimers();
         try {
-            const onScanFolder = vi.fn().mockResolvedValue(emptyImportResult({
-                stats: { processed: 1, imported: 0, skipped: 0, errors: 1 },
-                failedPaths: ['D:/AmbitFixtures/Partial/bad.png']
-            }));
+            const onScanFolder = vi.fn().mockResolvedValue(
+                emptyImportResult({
+                    stats: { processed: 1, imported: 0, skipped: 0, errors: 1 },
+                    failedPaths: ['D:/AmbitFixtures/Partial/bad.png'],
+                })
+            );
             const { result, setSettings } = renderFoldersHook(baseSettings, onScanFolder);
 
             act(() => {
                 result.current.setNewFolderPath('D:\\AmbitFixtures\\Partial');
             });
 
-            act(() => {
+            await act(async () => {
                 result.current.handleAddFolder({
                     preventDefault: vi.fn(),
                 } as unknown as React.FormEvent);
@@ -355,7 +369,7 @@ describe('useFoldersTabLogic', () => {
             expect(finalSettings.monitoredFolders[0]).toMatchObject({
                 path: 'D:/AmbitFixtures/Partial',
                 initialScanPending: false,
-                initialScanCancelled: false
+                initialScanCancelled: false,
             });
             expect(finalSettings.monitoredFolders[0].lastScanned).toBeUndefined();
             expect(addToastMock).toHaveBeenCalledWith('Folder scan completed with import errors', 'warning');
@@ -371,33 +385,37 @@ describe('useFoldersTabLogic', () => {
             isActive: true,
             imageCount: 0,
             variant: GeneratorTool.COMFYUI,
-            initialScanCancelled: true
+            initialScanCancelled: true,
         };
         const settings = {
             ...baseSettings,
-            monitoredFolders: [folder]
+            monitoredFolders: [folder],
         };
         useSettingsStore.setState({ settings });
         vi.mocked(commands.getImageCountForPathPrefix).mockResolvedValue({
             status: 'ok',
-            data: 5600
+            data: 5600,
         });
-        const onScanFolder = vi.fn().mockResolvedValue(emptyImportResult({
-            images: [],
-            stats: { processed: 5600, imported: 0, skipped: 5600, errors: 0 }
-        }));
-        const setSettings: React.Dispatch<React.SetStateAction<AppSettings>> = update => {
+        const onScanFolder = vi.fn().mockResolvedValue(
+            emptyImportResult({
+                images: [],
+                stats: { processed: 5600, imported: 0, skipped: 5600, errors: 0 },
+            })
+        );
+        const setSettings: React.Dispatch<React.SetStateAction<AppSettings>> = (update) => {
             if (typeof update === 'function') {
-                useSettingsStore.getState().setSettings(prev => update(prev));
+                useSettingsStore.getState().setSettings((prev) => update(prev));
             } else {
                 useSettingsStore.getState().setSettings(update);
             }
         };
-        const { result } = renderHook(() => useFoldersTabLogic({
-            settings,
-            setSettings,
-            onScanFolder,
-        }));
+        const { result } = renderHook(() =>
+            useFoldersTabLogic({
+                settings,
+                setSettings,
+                onScanFolder,
+            })
+        );
 
         await act(async () => {
             await result.current.handleRescan('folder-1', 'D:/AmbitFixtures/Cancelled', GeneratorTool.COMFYUI, false);
@@ -417,29 +435,33 @@ describe('useFoldersTabLogic', () => {
             isActive: true,
             imageCount: 0,
             variant: GeneratorTool.COMFYUI,
-            initialScanCancelled: true
+            initialScanCancelled: true,
         };
         const settings = {
             ...baseSettings,
-            monitoredFolders: [folder]
+            monitoredFolders: [folder],
         };
         useSettingsStore.setState({ settings });
-        const onScanFolder = vi.fn().mockResolvedValue(emptyImportResult({
-            wasCancelled: true,
-            cancelledSourcePaths: ['D:/AmbitFixtures/Cancelled']
-        }));
-        const setSettings: React.Dispatch<React.SetStateAction<AppSettings>> = update => {
+        const onScanFolder = vi.fn().mockResolvedValue(
+            emptyImportResult({
+                wasCancelled: true,
+                cancelledSourcePaths: ['D:/AmbitFixtures/Cancelled'],
+            })
+        );
+        const setSettings: React.Dispatch<React.SetStateAction<AppSettings>> = (update) => {
             if (typeof update === 'function') {
-                useSettingsStore.getState().setSettings(prev => update(prev));
+                useSettingsStore.getState().setSettings((prev) => update(prev));
             } else {
                 useSettingsStore.getState().setSettings(update);
             }
         };
-        const { result } = renderHook(() => useFoldersTabLogic({
-            settings,
-            setSettings,
-            onScanFolder,
-        }));
+        const { result } = renderHook(() =>
+            useFoldersTabLogic({
+                settings,
+                setSettings,
+                onScanFolder,
+            })
+        );
 
         await act(async () => {
             await result.current.handleRescan('folder-1', 'D:/AmbitFixtures/Cancelled', GeneratorTool.COMFYUI, false);
@@ -458,29 +480,33 @@ describe('useFoldersTabLogic', () => {
             isActive: true,
             imageCount: 0,
             variant: GeneratorTool.COMFYUI,
-            initialScanCancelled: true
+            initialScanCancelled: true,
         };
         const settings = {
             ...baseSettings,
-            monitoredFolders: [folder]
+            monitoredFolders: [folder],
         };
         useSettingsStore.setState({ settings });
-        const onScanFolder = vi.fn().mockResolvedValue(emptyImportResult({
-            stats: { processed: 1, imported: 0, skipped: 0, errors: 1 },
-            failedPaths: ['D:/AmbitFixtures/Cancelled/bad.png']
-        }));
-        const setSettings: React.Dispatch<React.SetStateAction<AppSettings>> = update => {
+        const onScanFolder = vi.fn().mockResolvedValue(
+            emptyImportResult({
+                stats: { processed: 1, imported: 0, skipped: 0, errors: 1 },
+                failedPaths: ['D:/AmbitFixtures/Cancelled/bad.png'],
+            })
+        );
+        const setSettings: React.Dispatch<React.SetStateAction<AppSettings>> = (update) => {
             if (typeof update === 'function') {
-                useSettingsStore.getState().setSettings(prev => update(prev));
+                useSettingsStore.getState().setSettings((prev) => update(prev));
             } else {
                 useSettingsStore.getState().setSettings(update);
             }
         };
-        const { result } = renderHook(() => useFoldersTabLogic({
-            settings,
-            setSettings,
-            onScanFolder,
-        }));
+        const { result } = renderHook(() =>
+            useFoldersTabLogic({
+                settings,
+                setSettings,
+                onScanFolder,
+            })
+        );
 
         await act(async () => {
             await result.current.handleRescan('folder-1', 'D:/AmbitFixtures/Cancelled', GeneratorTool.COMFYUI, false);
@@ -501,17 +527,17 @@ describe('useFoldersTabLogic', () => {
         ['C:/Forge/output', GeneratorTool.FORGE],
         ['C:/Anapnoe/output', GeneratorTool.ANAPNOE],
         ['C:/Other/output', GeneratorTool.UNKNOWN],
-    ] as const)('detects generator variants when adding %s', (path, variant) => {
+    ] as const)('detects generator variants when adding %s', async (path, variant) => {
         vi.useFakeTimers();
         const { result, setSettings } = renderFoldersHook();
         act(() => result.current.setNewFolderPath(path));
-        act(() => result.current.handleAddFolder({ preventDefault: vi.fn() } as unknown as React.FormEvent));
+        await act(async () => result.current.handleAddFolder({ preventDefault: vi.fn() } as unknown as React.FormEvent));
         const update = setSettings.mock.calls[0][0] as (previous: AppSettings) => AppSettings;
         expect(update(baseSettings).monitoredFolders[0]).toMatchObject({ path, variant, initialScanPending: true });
         vi.useRealTimers();
     });
 
-    it('ignores blank and duplicate folders and removes monitored folders', () => {
+    it('ignores blank and duplicate folders and removes monitored folders', async () => {
         const existing = { id: 'one', path: 'C:/Watch', isActive: true, imageCount: 0 };
         const settings = { ...baseSettings, monitoredFolders: [existing] };
         const { result, setSettings } = renderFoldersHook(settings);
@@ -519,7 +545,7 @@ describe('useFoldersTabLogic', () => {
         expect(setSettings).not.toHaveBeenCalled();
 
         act(() => result.current.setNewFolderPath('C:\\Watch'));
-        act(() => result.current.handleAddFolder({ preventDefault: vi.fn() } as unknown as React.FormEvent));
+        await act(async () => result.current.handleAddFolder({ preventDefault: vi.fn() } as unknown as React.FormEvent));
         expect(addToastMock).toHaveBeenCalledWith('Folder is already monitored', 'info');
 
         act(() => result.current.removeFolder('one'));
@@ -530,14 +556,17 @@ describe('useFoldersTabLogic', () => {
     it('adds a managed InvokeAI output only when no overlapping folder exists', () => {
         const managed = renderFoldersHook({ ...baseSettings, invokeAiPath: 'D:/InvokeAI/databases' });
         expect(managed.result.current.combinedFolders[0]).toMatchObject({
-            id: 'managed_invoke', path: 'D:/InvokeAI/outputs/images', variant: GeneratorTool.INVOKEAI, isManaged: true
+            id: 'managed_invoke',
+            path: 'D:/InvokeAI/outputs/images',
+            variant: GeneratorTool.INVOKEAI,
+            isManaged: true,
         });
         managed.unmount();
 
         const overlapping = renderFoldersHook({
             ...baseSettings,
             invokeAiPath: 'D:/InvokeAI/databases/',
-            monitoredFolders: [{ id: 'root', path: 'D:/InvokeAI', isActive: true, imageCount: 1 }]
+            monitoredFolders: [{ id: 'root', path: 'D:/InvokeAI', isActive: true, imageCount: 1 }],
         });
         expect(overlapping.result.current.combinedFolders).toHaveLength(1);
         expect(overlapping.result.current.combinedFolders[0].id).toBe('root');
@@ -546,7 +575,7 @@ describe('useFoldersTabLogic', () => {
     it('detects missing variants and refreshes changed image counts', async () => {
         const settings = {
             ...baseSettings,
-            monitoredFolders: [{ id: 'one', path: 'C:/ComfyUI/output', isActive: true, imageCount: 1, variant: GeneratorTool.UNKNOWN }]
+            monitoredFolders: [{ id: 'one', path: 'C:/ComfyUI/output', isActive: true, imageCount: 1, variant: GeneratorTool.UNKNOWN }],
         };
         vi.mocked(commands.getImageCountForPathPrefix).mockResolvedValueOnce({ status: 'ok', data: 5 });
         const { setSettings } = renderFoldersHook(settings);
@@ -560,7 +589,7 @@ describe('useFoldersTabLogic', () => {
         runtimeMocks.browserMockMode = true;
         const browserSettings = {
             ...baseSettings,
-            monitoredFolders: [{ id: 'one', path: 'C:/Forge/output', isActive: true, imageCount: 1 }]
+            monitoredFolders: [{ id: 'one', path: 'C:/Forge/output', isActive: true, imageCount: 1 }],
         };
         const browser = renderFoldersHook(browserSettings);
         await waitFor(() => expect(browser.setSettings).toHaveBeenCalled());
@@ -572,7 +601,7 @@ describe('useFoldersTabLogic', () => {
         vi.mocked(commands.getImageCountForPathPrefix).mockRejectedValueOnce(new Error('count failed'));
         renderFoldersHook({
             ...baseSettings,
-            monitoredFolders: [{ id: 'two', path: 'C:/Other', isActive: true, imageCount: 1, variant: GeneratorTool.COMFYUI }]
+            monitoredFolders: [{ id: 'two', path: 'C:/Other', isActive: true, imageCount: 1, variant: GeneratorTool.COMFYUI }],
         });
         await waitFor(() => expect(errorSpy).toHaveBeenCalled());
         errorSpy.mockRestore();
@@ -598,9 +627,14 @@ describe('useFoldersTabLogic', () => {
         const updateLastScanned = vi.spyOn(useSettingsStore.getState(), 'updateFolderLastScanned').mockImplementation(vi.fn());
         const settings = {
             ...baseSettings,
-            monitoredFolders: [{ id: 'one', path: 'C:/Watch', isActive: true, imageCount: 1, lastScanned: 10, variant: GeneratorTool.COMFYUI }]
+            monitoredFolders: [
+                { id: 'one', path: 'C:/Watch', isActive: true, imageCount: 1, lastScanned: 10, variant: GeneratorTool.COMFYUI },
+            ],
         };
-        vi.mocked(commands.scanDirectorySince).mockResolvedValueOnce({ status: 'ok', data: [{ path: 'C:/Watch/new.png', modified: 1, size: 1, mediaType: 'image' }] });
+        vi.mocked(commands.scanDirectorySince).mockResolvedValueOnce({
+            status: 'ok',
+            data: [{ path: 'C:/Watch/new.png', modified: 1, size: 1, mediaType: 'image' }],
+        });
         vi.mocked(processNativePaths).mockImplementationOnce(async (_paths, _thumbs, progress) => {
             progress?.(1, 1, 'done');
             return emptyImportResult({ images: [{ id: 'new' } as never], handledPaths: ['C:/Watch/new.png'] });
@@ -612,15 +646,46 @@ describe('useFoldersTabLogic', () => {
         updateLastScanned.mockRestore();
     });
 
+    // #609: the rescan's progress line turns into the database wait while a batch insert is held.
+    it('shows the database wait in the import progress while a rescan batch waits', async () => {
+        const settings = {
+            ...baseSettings,
+            monitoredFolders: [
+                { id: 'one', path: 'C:/Watch', isActive: true, imageCount: 1, lastScanned: 10, variant: GeneratorTool.COMFYUI },
+            ],
+        };
+        vi.mocked(commands.scanDirectorySince).mockResolvedValueOnce({
+            status: 'ok',
+            data: [{ path: 'C:/Watch/new.png', modified: 1, size: 1, mediaType: 'image' }],
+        });
+        let phaseWhileWaiting: string | undefined;
+        vi.mocked(processNativePaths).mockImplementationOnce(async (_paths, _thumbs, progress) => {
+            progress?.(1, 2, 'Waiting for the library database...', { waitingForDatabase: true });
+            phaseWhileWaiting = useLibraryStore.getState().importProgress?.phase;
+            progress?.(1, 2, 'Importing images...', { waitingForDatabase: false });
+            return emptyImportResult({ images: [{ id: 'new' } as never], handledPaths: ['C:/Watch/new.png'] });
+        });
+        const { result } = renderHook(() => useFoldersTabLogic({ settings, setSettings: vi.fn(), onScanFolder: vi.fn() }));
+        await act(async () => result.current.handleRescan('one', 'C:/Watch', GeneratorTool.COMFYUI));
+
+        expect(phaseWhileWaiting).toBe('waiting-database');
+    });
+
     it('repairs missed files and handles no-change rescans', async () => {
         const updateLastScanned = vi.spyOn(useSettingsStore.getState(), 'updateFolderLastScanned').mockImplementation(vi.fn());
         const settings = {
             ...baseSettings,
-            monitoredFolders: [{ id: 'one', path: 'C:/Watch', isActive: true, imageCount: 1, lastScanned: 10, variant: GeneratorTool.COMFYUI }]
+            monitoredFolders: [
+                { id: 'one', path: 'C:/Watch', isActive: true, imageCount: 1, lastScanned: 10, variant: GeneratorTool.COMFYUI },
+            ],
         };
         vi.mocked(commands.scanDirectorySince).mockResolvedValue({ status: 'ok', data: [] });
         vi.mocked(commands.scanDirectoryWithStats).mockResolvedValueOnce({
-            status: 'ok', data: [{ path: 'a', modified: 1, size: 1, mediaType: 'image' }, { path: 'b', modified: 1, size: 1, mediaType: 'image' }]
+            status: 'ok',
+            data: [
+                { path: 'a', modified: 1, size: 1, mediaType: 'image' },
+                { path: 'b', modified: 1, size: 1, mediaType: 'image' },
+            ],
         });
         vi.mocked(processNativePaths).mockResolvedValueOnce(emptyImportResult({ images: [{ id: 'new' } as never] }));
         const repair = renderHook(() => useFoldersTabLogic({ settings, setSettings: vi.fn(), onScanFolder: vi.fn() }));
@@ -628,11 +693,47 @@ describe('useFoldersTabLogic', () => {
         expect(addToastMock).toHaveBeenCalledWith('Repair scan imported 1 missing files', 'success');
         repair.unmount();
 
-        vi.mocked(commands.scanDirectoryWithStats).mockResolvedValueOnce({ status: 'ok', data: [{ path: 'a', modified: 1, size: 1, mediaType: 'image' }] });
+        vi.mocked(commands.scanDirectoryWithStats).mockResolvedValueOnce({
+            status: 'ok',
+            data: [{ path: 'a', modified: 1, size: 1, mediaType: 'image' }],
+        });
         const noChange = renderHook(() => useFoldersTabLogic({ settings, setSettings: vi.fn(), onScanFolder: vi.fn() }));
         await act(async () => noChange.result.current.handleRescan('one', 'C:/Watch', GeneratorTool.COMFYUI));
         expect(addToastMock).toHaveBeenCalledWith('No changes detected', 'info');
         updateLastScanned.mockRestore();
+    });
+
+    it('adds a typed folder only after Rust grants it', async () => {
+        vi.mocked(commands.requestLibraryFolderGrant).mockResolvedValueOnce({ status: 'ok', data: false });
+        const { result, setSettings } = renderFoldersHook();
+        act(() => result.current.setNewFolderPath('D:\\Typed'));
+        await act(async () => result.current.handleAddFolder({ preventDefault: vi.fn() } as unknown as React.FormEvent));
+        expect(commands.requestLibraryFolderGrant).toHaveBeenCalledWith('D:/Typed', 'monitoredFolder');
+        expect(setSettings).not.toHaveBeenCalled();
+        expect(result.current.newFolderPath).toBe('D:\\Typed');
+
+        vi.mocked(commands.requestLibraryFolderGrant).mockResolvedValueOnce({ status: 'error', error: 'Failed to resolve library path' });
+        await act(async () => result.current.handleAddFolder({ preventDefault: vi.fn() } as unknown as React.FormEvent));
+        expect(setSettings).not.toHaveBeenCalled();
+        expect(addToastMock).toHaveBeenCalledWith('Could not add folder: Failed to resolve library path', 'error');
+    });
+
+    it('adds a folder once when Add is pressed again while Rust is still asking', async () => {
+        let grant: (value: { status: 'ok'; data: boolean }) => void = () => undefined;
+        vi.mocked(commands.requestLibraryFolderGrant).mockReturnValueOnce(
+            new Promise((resolve) => {
+                grant = resolve;
+            })
+        );
+        const { result, setSettings } = renderFoldersHook();
+        act(() => result.current.setNewFolderPath('D:\\Typed'));
+        act(() => result.current.handleAddFolder({ preventDefault: vi.fn() } as unknown as React.FormEvent));
+        act(() => result.current.handleAddFolder({ preventDefault: vi.fn() } as unknown as React.FormEvent));
+
+        await act(async () => grant({ status: 'ok', data: true }));
+
+        expect(commands.requestLibraryFolderGrant).toHaveBeenCalledTimes(1);
+        expect(setSettings).toHaveBeenCalledTimes(1);
     });
 
     it('browses for a folder and falls back to the hidden input on dialog failure', async () => {
@@ -640,6 +741,7 @@ describe('useFoldersTabLogic', () => {
         const success = renderFoldersHook();
         await act(async () => success.result.current.handleBrowse());
         expect(success.result.current.newFolderPath).toBe('C:/Picked');
+        expect(dialogOpenMock).toHaveBeenCalledWith('monitoredFolder', null);
         success.unmount();
 
         dialogOpenMock.mockRejectedValueOnce(new Error('dialog failed'));
@@ -655,8 +757,8 @@ describe('useFoldersTabLogic', () => {
             ...baseSettings,
             monitoredFolders: [
                 { id: 'changed', path: 'C:/ComfyUI', isActive: true, imageCount: 1, variant: GeneratorTool.UNKNOWN },
-                { id: 'same', path: 'C:/Stable', isActive: true, imageCount: 2, variant: GeneratorTool.COMFYUI }
-            ]
+                { id: 'same', path: 'C:/Stable', isActive: true, imageCount: 2, variant: GeneratorTool.COMFYUI },
+            ],
         };
         vi.mocked(commands.getImageCountForPathPrefix)
             .mockResolvedValueOnce({ status: 'ok', data: 3 })
@@ -666,14 +768,17 @@ describe('useFoldersTabLogic', () => {
         const update = setSettings.mock.calls[0][0] as (previous: AppSettings) => AppSettings;
         const next = update(settings);
         expect(next.monitoredFolders[1]).toBe(settings.monitoredFolders[1]);
-        expect(update({ ...settings, monitoredFolders: settings.monitoredFolders.slice(1) })).toEqual({ ...settings, monitoredFolders: settings.monitoredFolders.slice(1) });
+        expect(update({ ...settings, monitoredFolders: settings.monitoredFolders.slice(1) })).toEqual({
+            ...settings,
+            monitoredFolders: settings.monitoredFolders.slice(1),
+        });
     });
 
     it('recognizes a monitored parent of the InvokeAI root', () => {
         const { result } = renderFoldersHook({
             ...baseSettings,
             invokeAiPath: 'D:/InvokeAI/databases',
-            monitoredFolders: [{ id: 'parent', path: 'D:/', isActive: true, imageCount: 1 }]
+            monitoredFolders: [{ id: 'parent', path: 'D:/', isActive: true, imageCount: 1 }],
         });
         expect(result.current.combinedFolders).toHaveLength(1);
     });
@@ -683,9 +788,12 @@ describe('useFoldersTabLogic', () => {
         const updateLastScanned = vi.spyOn(useSettingsStore.getState(), 'updateFolderLastScanned').mockImplementation(vi.fn());
         const settings = {
             ...baseSettings,
-            monitoredFolders: [{ id: 'one', path: 'C:/Watch', isActive: true, imageCount: 1, lastScanned: 10 }]
+            monitoredFolders: [{ id: 'one', path: 'C:/Watch', isActive: true, imageCount: 1, lastScanned: 10 }],
         };
-        vi.mocked(commands.scanDirectorySince).mockResolvedValueOnce({ status: 'ok', data: [{ path: 'bad', modified: 1, size: 1, mediaType: 'image' }] });
+        vi.mocked(commands.scanDirectorySince).mockResolvedValueOnce({
+            status: 'ok',
+            data: [{ path: 'bad', modified: 1, size: 1, mediaType: 'image' }],
+        });
         vi.mocked(processNativePaths).mockResolvedValueOnce(emptyImportResult({ failedPaths: ['bad'] }));
         const { result } = renderHook(() => useFoldersTabLogic({ settings, setSettings: vi.fn(), onScanFolder: vi.fn() }));
         await act(async () => result.current.handleRescan('one', 'C:/Watch'));
@@ -698,10 +806,13 @@ describe('useFoldersTabLogic', () => {
     it('handles repair contention, cancellation, empty success, and partial failure', async () => {
         const settings = {
             ...baseSettings,
-            monitoredFolders: [{ id: 'one', path: 'C:/Watch', isActive: true, imageCount: 0, lastScanned: 10 }]
+            monitoredFolders: [{ id: 'one', path: 'C:/Watch', isActive: true, imageCount: 0, lastScanned: 10 }],
         };
         vi.mocked(commands.scanDirectorySince).mockResolvedValue({ status: 'ok', data: [] });
-        vi.mocked(commands.scanDirectoryWithStats).mockResolvedValue({ status: 'ok', data: [{ path: 'a', modified: 1, size: 1, mediaType: 'image' }] });
+        vi.mocked(commands.scanDirectoryWithStats).mockResolvedValue({
+            status: 'ok',
+            data: [{ path: 'a', modified: 1, size: 1, mediaType: 'image' }],
+        });
 
         useLibraryStore.getState().beginImportRun({ owner: 'busy', abortController: null });
         const busy = renderHook(() => useFoldersTabLogic({ settings, setSettings: vi.fn(), onScanFolder: vi.fn() }));
@@ -748,7 +859,7 @@ describe('useFoldersTabLogic', () => {
         const successScan = vi.fn().mockResolvedValue(emptyImportResult({ completedSourcePaths: ['C:/Success'] }));
         const success = renderFoldersHook(baseSettings, successScan);
         act(() => success.result.current.setNewFolderPath('C:/Success'));
-        act(() => success.result.current.handleAddFolder({ preventDefault: vi.fn() } as unknown as React.FormEvent));
+        await act(async () => success.result.current.handleAddFolder({ preventDefault: vi.fn() } as unknown as React.FormEvent));
         await act(async () => vi.advanceTimersByTimeAsync(500));
         const added = (success.setSettings.mock.calls[0][0] as (value: AppSettings) => AppSettings)(baseSettings);
         const completed = (success.setSettings.mock.calls[1][0] as (value: AppSettings) => AppSettings)(added);
@@ -758,7 +869,7 @@ describe('useFoldersTabLogic', () => {
         const failedScan = vi.fn().mockRejectedValue(new Error('scan failed'));
         const failure = renderFoldersHook(baseSettings, failedScan);
         act(() => failure.result.current.setNewFolderPath('C:/Failure'));
-        act(() => failure.result.current.handleAddFolder({ preventDefault: vi.fn() } as unknown as React.FormEvent));
+        await act(async () => failure.result.current.handleAddFolder({ preventDefault: vi.fn() } as unknown as React.FormEvent));
         await act(async () => vi.advanceTimersByTimeAsync(500));
         expect(addToastMock).toHaveBeenCalledWith('Folder scan failed', 'error');
         const failureAdded = (failure.setSettings.mock.calls[0][0] as (value: AppSettings) => AppSettings)(baseSettings);
@@ -771,7 +882,7 @@ describe('useFoldersTabLogic', () => {
         vi.useFakeTimers();
         const noScan = renderFoldersHook();
         act(() => noScan.result.current.setNewFolderPath('C:/NoScan'));
-        act(() => noScan.result.current.handleAddFolder({ preventDefault: vi.fn() } as unknown as React.FormEvent));
+        await act(async () => noScan.result.current.handleAddFolder({ preventDefault: vi.fn() } as unknown as React.FormEvent));
         await act(async () => vi.advanceTimersByTimeAsync(500));
         expect(addToastMock).toHaveBeenCalledWith('Added folder: C:/NoScan', 'success');
         vi.useRealTimers();
@@ -785,7 +896,7 @@ describe('useFoldersTabLogic', () => {
     it('keeps an unknown detected variant while updating its count', async () => {
         const settings = {
             ...baseSettings,
-            monitoredFolders: [{ id: 'unknown', path: 'C:/Other', isActive: true, imageCount: 1, variant: GeneratorTool.UNKNOWN }]
+            monitoredFolders: [{ id: 'unknown', path: 'C:/Other', isActive: true, imageCount: 1, variant: GeneratorTool.UNKNOWN }],
         };
         vi.mocked(commands.getImageCountForPathPrefix).mockResolvedValueOnce({ status: 'ok', data: 2 });
         const { setSettings } = renderFoldersHook(settings);
@@ -812,7 +923,7 @@ describe('useFoldersTabLogic', () => {
         const updateLastScanned = vi.spyOn(useSettingsStore.getState(), 'updateFolderLastScanned').mockImplementation(vi.fn());
         const settings = {
             ...baseSettings,
-            monitoredFolders: [{ id: 'one', path: 'C:/Watch', isActive: true, imageCount: 0, lastScanned: 10 }]
+            monitoredFolders: [{ id: 'one', path: 'C:/Watch', isActive: true, imageCount: 0, lastScanned: 10 }],
         };
         vi.mocked(commands.scanDirectorySince).mockResolvedValueOnce({ status: 'ok', data: [] });
         vi.mocked(commands.scanDirectoryWithStats).mockResolvedValueOnce({ status: 'ok', data: [] });
@@ -842,6 +953,59 @@ describe('useFoldersTabLogic', () => {
         expect(partialUpdate(settings).monitoredFolders[1]).toBe(unrelated);
     });
 
+    // Pins what adding a folder does, so moving the add-and-scan steps into a helper
+    // that a dropped folder also uses (#493) cannot change the Folders tab.
+    it('adds a granted folder as an active pending folder, scans it once, then refreshes counts', async () => {
+        vi.useFakeTimers();
+        try {
+            vi.setSystemTime(new Date('2026-11-19T10:00:00Z'));
+            const addedAt = Date.now();
+            const onScanFolder = vi.fn().mockResolvedValue(emptyImportResult({ completedSourcePaths: ['D:/Gen/ComfyUI/output'] }));
+            const { result, setSettings } = renderFoldersHook(baseSettings, onScanFolder);
+            act(() => result.current.setNewFolderPath('D:\\Gen\\ComfyUI\\output'));
+
+            await act(async () => result.current.handleAddFolder({ preventDefault: vi.fn() } as unknown as React.FormEvent));
+
+            expect(setSettings).toHaveBeenCalledTimes(1);
+            const added = (setSettings.mock.calls[0][0] as (value: AppSettings) => AppSettings)(baseSettings);
+            expect(added.monitoredFolders).toEqual([
+                {
+                    id: `folder_${addedAt}`,
+                    path: 'D:/Gen/ComfyUI/output',
+                    isActive: true,
+                    imageCount: 0,
+                    variant: GeneratorTool.COMFYUI,
+                    initialScanPending: true,
+                },
+            ]);
+            expect(result.current.newFolderPath).toBe('');
+            expect(addToastMock).toHaveBeenCalledWith('Added folder: D:/Gen/ComfyUI/output', 'success');
+            expect(onScanFolder).not.toHaveBeenCalled();
+
+            vi.mocked(commands.getImageCountForPathPrefix).mockClear();
+            await act(async () => vi.advanceTimersByTimeAsync(500));
+
+            expect(onScanFolder).toHaveBeenCalledTimes(1);
+            expect(onScanFolder).toHaveBeenCalledWith([{ path: 'D:/Gen/ComfyUI/output', variant: GeneratorTool.COMFYUI }]);
+            const finalized = (setSettings.mock.calls[1][0] as (value: AppSettings) => AppSettings)(added);
+            expect(finalized.monitoredFolders).toEqual([
+                {
+                    id: `folder_${addedAt}`,
+                    path: 'D:/Gen/ComfyUI/output',
+                    isActive: true,
+                    imageCount: 0,
+                    variant: GeneratorTool.COMFYUI,
+                    initialScanPending: false,
+                    initialScanCancelled: false,
+                    lastScanned: Date.now(),
+                },
+            ]);
+            expect(addToastMock).toHaveBeenCalledTimes(1);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it('preserves unrelated folders across every automatic scan finalizer', async () => {
         vi.useFakeTimers();
         const unrelated = { id: 'other', path: 'C:/Other', isActive: true, imageCount: 0, variant: GeneratorTool.UNKNOWN };
@@ -851,7 +1015,7 @@ describe('useFoldersTabLogic', () => {
             const scan = scanResult instanceof Error ? vi.fn().mockRejectedValue(scanResult) : vi.fn().mockResolvedValue(scanResult);
             const hook = renderFoldersHook(initial, scan);
             act(() => hook.result.current.setNewFolderPath('C:/Added'));
-            act(() => hook.result.current.handleAddFolder({ preventDefault: vi.fn() } as unknown as React.FormEvent));
+            await act(async () => hook.result.current.handleAddFolder({ preventDefault: vi.fn() } as unknown as React.FormEvent));
             await act(async () => vi.advanceTimersByTimeAsync(500));
             const added = (hook.setSettings.mock.calls[0][0] as (value: AppSettings) => AppSettings)(initial);
             const finalized = (hook.setSettings.mock.calls[1][0] as (value: AppSettings) => AppSettings)(added);
@@ -865,5 +1029,128 @@ describe('useFoldersTabLogic', () => {
         await runCase(emptyImportResult({ failedPaths: ['elsewhere'], completedSourcePaths: ['C:/Added'] }));
         await runCase(new Error('failed'));
         vi.useRealTimers();
+    });
+    // #527: user-started library work waits for an owner switch; the scope already belongs to the target owner.
+    describe('while an InvokeAI owner switch is pending', () => {
+        afterEach(endOwnerSwitchForTest);
+
+        it('refuses a rescan before any scan or import starts', async () => {
+            const settings = {
+                ...baseSettings,
+                monitoredFolders: [{ id: 'one', path: 'C:/Watch', isActive: true, imageCount: 1, lastScanned: 10 }],
+            };
+            const onScanFolder = vi.fn();
+            const { result } = renderFoldersHook(settings, onScanFolder);
+            startOwnerSwitchForTest();
+
+            await act(async () => result.current.handleRescan('one', 'C:/Watch', GeneratorTool.COMFYUI));
+
+            expect(addToastMock).toHaveBeenCalledWith(OWNER_SWITCH_TOAST, 'info');
+            expect(commands.scanDirectorySince).not.toHaveBeenCalled();
+            expect(processNativePaths).not.toHaveBeenCalled();
+            expect(onScanFolder).not.toHaveBeenCalled();
+        });
+
+        // A folder saved now could not get its first scan and would be left looking scanned.
+        it('refuses to add a folder, saving nothing', async () => {
+            const { result, setSettings } = renderFoldersHook(baseSettings, vi.fn());
+            act(() => result.current.setNewFolderPath('D:/Art'));
+            startOwnerSwitchForTest();
+
+            await act(async () => result.current.handleAddFolder({ preventDefault: vi.fn() } as unknown as React.FormEvent));
+
+            expect(addToastMock).toHaveBeenCalledWith(OWNER_SWITCH_TOAST, 'info');
+            expect(commands.requestLibraryFolderGrant).not.toHaveBeenCalled();
+            expect(setSettings).not.toHaveBeenCalled();
+        });
+
+        it('saves nothing when the switch starts while Rust asks to confirm the folder', async () => {
+            let grant!: (value: { status: 'ok'; data: boolean }) => void;
+            vi.mocked(commands.requestLibraryFolderGrant).mockReturnValueOnce(new Promise((resolve) => (grant = resolve)));
+            const { result, setSettings } = renderFoldersHook(baseSettings, vi.fn());
+            act(() => result.current.setNewFolderPath('D:/Art'));
+            act(() => result.current.handleAddFolder({ preventDefault: vi.fn() } as unknown as React.FormEvent));
+            expect(commands.requestLibraryFolderGrant).toHaveBeenCalled();
+
+            startOwnerSwitchForTest();
+            await act(async () => grant({ status: 'ok', data: true }));
+
+            expect(addToastMock).toHaveBeenCalledWith(OWNER_SWITCH_TOAST, 'info');
+            expect(setSettings).not.toHaveBeenCalled();
+        });
+
+        // The live auto-scan skips a queued folder, so the first scan must resume by itself once the switch ends.
+        it('runs the first scan of an added folder once a switch that started before it ends', async () => {
+            vi.useFakeTimers();
+            try {
+                const onScanFolder = vi.fn().mockResolvedValue(emptyImportResult({ completedSourcePaths: ['D:/Art'] }));
+                const { result, setSettings } = renderFoldersHook(baseSettings, onScanFolder);
+                act(() => result.current.setNewFolderPath('D:/Art'));
+                await act(async () => result.current.handleAddFolder({ preventDefault: vi.fn() } as unknown as React.FormEvent));
+                expect(setSettings).toHaveBeenCalledOnce();
+
+                startOwnerSwitchForTest();
+                await act(async () => {
+                    await vi.advanceTimersByTimeAsync(500);
+                });
+
+                // Waiting: nothing scanned and nothing recorded, so the folder stays queued with no cursor.
+                expect(onScanFolder).not.toHaveBeenCalled();
+                expect(addToastMock).toHaveBeenCalledWith('The new folder is scanned after the switch to Oscar.', 'info');
+                expect(setSettings).toHaveBeenCalledOnce();
+                const added = (setSettings.mock.calls[0][0] as (previous: AppSettings) => AppSettings)(baseSettings);
+                expect(added.monitoredFolders[0]).toMatchObject({ path: 'D:/Art', initialScanPending: true });
+                expect(added.monitoredFolders[0].lastScanned).toBeUndefined();
+
+                // The real setter saves to the settings store, which the deferred scan re-reads.
+                useSettingsStore.setState({ settings: added });
+                await act(async () => {
+                    endOwnerSwitchForTest();
+                    await vi.advanceTimersByTimeAsync(0);
+                });
+
+                expect(onScanFolder).toHaveBeenCalledWith([{ path: 'D:/Art', variant: GeneratorTool.UNKNOWN }]);
+                const finalized = (setSettings.mock.calls[1][0] as (previous: AppSettings) => AppSettings)(added);
+                expect(finalized.monitoredFolders[0]).toMatchObject({ initialScanPending: false, lastScanned: expect.any(Number) });
+            } finally {
+                vi.useRealTimers();
+            }
+        });
+
+        // R5: a folder removed (or deactivated) while its first scan waited must not be scanned afterwards.
+        it.each([
+            ['removed', (added: AppSettings): AppSettings => ({ ...added, monitoredFolders: [] })],
+            [
+                'deactivated',
+                (added: AppSettings): AppSettings => ({
+                    ...added,
+                    monitoredFolders: added.monitoredFolders.map((folder) => ({ ...folder, isActive: false })),
+                }),
+            ],
+        ])('skips the deferred first scan of a folder %s while it waited for the switch', async (_, change) => {
+            vi.useFakeTimers();
+            try {
+                const onScanFolder = vi.fn().mockResolvedValue(emptyImportResult({ completedSourcePaths: ['D:/Art'] }));
+                const { result, setSettings } = renderFoldersHook(baseSettings, onScanFolder);
+                act(() => result.current.setNewFolderPath('D:/Art'));
+                await act(async () => result.current.handleAddFolder({ preventDefault: vi.fn() } as unknown as React.FormEvent));
+                const added = (setSettings.mock.calls[0][0] as (previous: AppSettings) => AppSettings)(baseSettings);
+
+                startOwnerSwitchForTest();
+                await act(async () => {
+                    await vi.advanceTimersByTimeAsync(500);
+                });
+                useSettingsStore.setState({ settings: change(added) });
+                await act(async () => {
+                    endOwnerSwitchForTest();
+                    await vi.advanceTimersByTimeAsync(0);
+                });
+
+                expect(onScanFolder).not.toHaveBeenCalled();
+                expect(setSettings).toHaveBeenCalledOnce();
+            } finally {
+                vi.useRealTimers();
+            }
+        });
     });
 });

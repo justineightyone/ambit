@@ -1,11 +1,11 @@
-
 import { renderHook, act } from '../../test/testUtils';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest';
 import { useCollectionOperations } from '../useCollectionOperations';
 import { AIImage, Collection, FilterState, SmartCollection } from '../../types';
 import { createDefaultFilters } from '../../utils/filterState';
 import { QueryClient } from '@tanstack/react-query';
 import { useSettingsStore } from '../../stores/settingsStore';
+import { endOwnerSwitchForTest, OWNER_SWITCH_TOAST, startOwnerSwitchForTest } from '../../test/ownerSwitch';
 
 // --- Mocks ---
 
@@ -14,7 +14,7 @@ const mockRefreshCollectionThumbnails = vi.fn();
 const mockRefreshSmartCounts = vi.fn();
 const collectionStoreState = {
     refreshCollectionThumbnails: mockRefreshCollectionThumbnails,
-    refreshSmartCounts: mockRefreshSmartCounts
+    refreshSmartCounts: mockRefreshSmartCounts,
 };
 vi.mock('../useToast', () => ({
     useToast: () => ({
@@ -23,18 +23,24 @@ vi.mock('../useToast', () => ({
 }));
 
 vi.mock('../../stores/collectionStore', () => {
-    const useCollectionStore = Object.assign((selector: (state: {
-        refreshCollectionThumbnails: typeof mockRefreshCollectionThumbnails;
-        refreshSmartCounts: typeof mockRefreshSmartCounts;
-    }) => unknown) => selector(collectionStoreState), {
-        getState: () => collectionStoreState
-    });
+    const useCollectionStore = Object.assign(
+        (
+            selector: (state: {
+                refreshCollectionThumbnails: typeof mockRefreshCollectionThumbnails;
+                refreshSmartCounts: typeof mockRefreshSmartCounts;
+            }) => unknown
+        ) => selector(collectionStoreState),
+        {
+            getState: () => collectionStoreState,
+        }
+    );
 
     return { useCollectionStore };
 });
 
 vi.mock('../../services/db/collectionRepo', () => ({
     upsertCollection: vi.fn(),
+    renameCollectionInDb: vi.fn(),
     deleteCollectionFromDb: vi.fn(),
     addImagesToCollection: vi.fn(),
     removeImagesFromCollection: vi.fn(),
@@ -52,6 +58,8 @@ const deferred = <T,>() => {
     });
     return { promise, resolve, reject };
 };
+
+type Ops = ReturnType<typeof useCollectionOperations>;
 
 describe('useCollectionOperations', () => {
     const mockSetAllCollections = vi.fn();
@@ -84,9 +92,9 @@ describe('useCollectionOperations', () => {
             cfg: 0,
             sampler: '',
             positivePrompt: '',
-            negativePrompt: ''
+            negativePrompt: '',
         },
-        ...overrides
+        ...overrides,
     });
 
     const props = {
@@ -101,7 +109,7 @@ describe('useCollectionOperations', () => {
 
     beforeEach(async () => {
         vi.clearAllMocks();
-        useSettingsStore.setState(state => ({
+        useSettingsStore.setState((state) => ({
             settings: {
                 ...state.settings,
                 promptMaskingEnabled: true,
@@ -134,7 +142,7 @@ describe('useCollectionOperations', () => {
     });
 
     describe('createCollection', () => {
-        it.each(['all', 'video'] as const)('does not persist dormant image-kind memory when saving %s rules', async mediaType => {
+        it.each(['all', 'video'] as const)('does not persist dormant image-kind memory when saving %s rules', async (mediaType) => {
             const { upsertCollection } = await import('../../services/db/collectionRepo');
             const { result } = renderHook(() => useCollectionOperations(props));
             const remembered = createDefaultFilters({ mediaType, sourceKind: 'photograph', searchQuery: 'portrait' });
@@ -199,15 +207,9 @@ describe('useCollectionOperations', () => {
                 consistency: 'authoritative',
             });
             expect(mockAddToast).toHaveBeenCalledWith('Collection "Committed Folder" created', 'success');
-            expect(mockAddToast).toHaveBeenCalledWith(
-                'Collection created, but the collection list may need a refresh.',
-                'warning'
-            );
+            expect(mockAddToast).toHaveBeenCalledWith('Collection created, but the collection list may need a refresh.', 'warning');
             expect(mockAddToast).not.toHaveBeenCalledWith('Failed to create collection', 'error');
-            expect(errorSpy).toHaveBeenCalledWith(
-                '[Collections] Failed to refresh after creating collection',
-                expect.any(Error)
-            );
+            expect(errorSpy).toHaveBeenCalledWith('[Collections] Failed to refresh after creating collection', expect.any(Error));
             errorSpy.mockRestore();
         });
     });
@@ -254,15 +256,9 @@ describe('useCollectionOperations', () => {
             expect(deleted).toBe(true);
             expect(mockSetAllCollections).toHaveBeenCalledOnce();
             expect(mockAddToast).toHaveBeenCalledWith('Collection deleted', 'success');
-            expect(mockAddToast).toHaveBeenCalledWith(
-                'Collection deleted, but the collection list may need a refresh.',
-                'warning'
-            );
+            expect(mockAddToast).toHaveBeenCalledWith('Collection deleted, but the collection list may need a refresh.', 'warning');
             expect(mockAddToast).not.toHaveBeenCalledWith('Failed to delete collection', 'error');
-            expect(errorSpy).toHaveBeenCalledWith(
-                '[Collections] Failed to refresh after deleting collection',
-                expect.any(Error)
-            );
+            expect(errorSpy).toHaveBeenCalledWith('[Collections] Failed to refresh after deleting collection', expect.any(Error));
             errorSpy.mockRestore();
         });
     });
@@ -279,10 +275,12 @@ describe('useCollectionOperations', () => {
                 invokeSourcePresent: true,
             };
             const { resetInvokeCollection } = await import('../../services/db/collectionRepo');
-            const { result } = renderHook(() => useCollectionOperations({
-                ...props,
-                collections: [invokeCollection],
-            }));
+            const { result } = renderHook(() =>
+                useCollectionOperations({
+                    ...props,
+                    collections: [invokeCollection],
+                })
+            );
 
             let reset = false;
             await act(async () => {
@@ -296,6 +294,35 @@ describe('useCollectionOperations', () => {
         });
     });
 
+    it('records local rename intent even when the chosen name matches InvokeAI', async () => {
+        const { renameCollectionInDb, upsertCollection } = await import('../../services/db/collectionRepo');
+        const board: Collection = {
+            ...mockCollections[0],
+            source: 'invoke',
+            invokeSourceName: 'Collection 1',
+            invokeNameOverridden: false,
+        };
+        dispatchedCollections = [board];
+        const { result } = renderHook(() => useCollectionOperations({ ...props, collections: [board] }));
+        await act(async () => result.current.renameCollection('col1', 'Collection 1'));
+        expect(renameCollectionInDb).toHaveBeenCalledWith('col1', 'Collection 1');
+        expect(upsertCollection).not.toHaveBeenCalled();
+        expect(dispatchedCollections[0]).toMatchObject({ name: 'Collection 1', invokeNameOverridden: true });
+    });
+
+    it('does not reset an InvokeAI collection whose source is unavailable', async () => {
+        const { resetInvokeCollection } = await import('../../services/db/collectionRepo');
+        const board: Collection = { ...mockCollections[0], source: 'invoke', invokeSourcePresent: false };
+        const { result } = renderHook(() => useCollectionOperations({ ...props, collections: [board] }));
+        let succeeded = true;
+        await act(async () => {
+            succeeded = await result.current.resetInvokeCollection('col1');
+        });
+        expect(succeeded).toBe(false);
+        expect(resetInvokeCollection).not.toHaveBeenCalled();
+        expect(mockRefreshCollections).not.toHaveBeenCalled();
+    });
+
     describe('collection metadata edits', () => {
         it('sanitizes self-referential smart filters and refreshes smart counts after saving', async () => {
             const { upsertCollection } = await import('../../services/db/collectionRepo');
@@ -306,13 +333,15 @@ describe('useCollectionOperations', () => {
                 source: 'ambit',
                 count: 1,
                 imageIds: [],
-                filters: smartFilters
+                filters: smartFilters,
             };
-            const { result } = renderHook(() => useCollectionOperations({
-                ...props,
-                collections: [],
-                smartCollections: [smartCollection]
-            }));
+            const { result } = renderHook(() =>
+                useCollectionOperations({
+                    ...props,
+                    collections: [],
+                    smartCollections: [smartCollection],
+                })
+            );
 
             await act(async () => {
                 await result.current.updateCollectionFilters('smart1', createDefaultFilters({ collectionId: 'smart1' }));
@@ -324,15 +353,15 @@ describe('useCollectionOperations', () => {
             expect(mockRefreshSmartCounts).toHaveBeenCalledWith({
                 collectionIds: ['smart1'],
                 includeArchived: true,
-                includePromptSearch: true
+                includePromptSearch: true,
             });
         });
 
         it('rolls back filter, rename, color, archive, and pin edits when persistence fails', async () => {
-            const { upsertCollection } = await import('../../services/db/collectionRepo');
+            const { upsertCollection, renameCollectionInDb } = await import('../../services/db/collectionRepo');
+            vi.mocked(renameCollectionInDb).mockRejectedValueOnce(new Error('rename failed'));
             vi.mocked(upsertCollection)
                 .mockRejectedValueOnce(new Error('filters failed'))
-                .mockRejectedValueOnce(new Error('rename failed'))
                 .mockRejectedValueOnce(new Error('color failed'))
                 .mockRejectedValueOnce(new Error('archive failed'))
                 .mockRejectedValueOnce(new Error('pin failed'));
@@ -365,11 +394,10 @@ describe('useCollectionOperations', () => {
                 await result.current.togglePinCollection('col1');
             });
 
-            expect(vi.mocked(upsertCollection).mock.calls.map(call => call[0])).toEqual([
-                expect.objectContaining({ name: 'Renamed' }),
+            expect(vi.mocked(upsertCollection).mock.calls.map((call) => call[0])).toEqual([
                 expect.objectContaining({ color: '#123456' }),
                 expect.objectContaining({ isArchived: true }),
-                expect.objectContaining({ isPinned: true })
+                expect.objectContaining({ isPinned: true }),
             ]);
             expect(mockAddToast).toHaveBeenCalledWith('Collection renamed', 'success');
             expect(mockAddToast).toHaveBeenCalledWith('Collection archived', 'info');
@@ -418,13 +446,15 @@ describe('useCollectionOperations', () => {
                 source: 'ambit',
                 count: 1,
                 imageIds: [],
-                filters: smartFilters
+                filters: smartFilters,
             };
-            const { result } = renderHook(() => useCollectionOperations({
-                ...props,
-                collections: [],
-                smartCollections: [smartCollection]
-            }));
+            const { result } = renderHook(() =>
+                useCollectionOperations({
+                    ...props,
+                    collections: [],
+                    smartCollections: [smartCollection],
+                })
+            );
 
             await act(async () => {
                 await result.current.addImagesToCollection(['img2'], 'smart1');
@@ -437,10 +467,9 @@ describe('useCollectionOperations', () => {
                 collectionIds: ['smart1'],
                 includeArchived: true,
                 includePromptSearch: true,
-                markPending: true
+                markPending: true,
             });
         });
-
     });
 
     describe('removeImagesFromCollection', () => {
@@ -454,14 +483,16 @@ describe('useCollectionOperations', () => {
                 count: 3,
                 imageIds: [],
                 filters: smartFilters,
-                manualExclusions: ['img0']
+                manualExclusions: ['img0'],
             };
-            const { result } = renderHook(() => useCollectionOperations({
-                ...props,
-                collections: [],
-                smartCollections: [smartCollection],
-                activeCollectionId: 'smart1'
-            }));
+            const { result } = renderHook(() =>
+                useCollectionOperations({
+                    ...props,
+                    collections: [],
+                    smartCollections: [smartCollection],
+                    activeCollectionId: 'smart1',
+                })
+            );
             let didPersist = false;
 
             await act(async () => {
@@ -470,19 +501,43 @@ describe('useCollectionOperations', () => {
 
             expect(didPersist).toBe(true);
             const imageUpdater = mockSetImages.mock.calls[0][0] as (images: AIImage[]) => AIImage[];
-            expect(imageUpdater([makeImage({ id: 'img1' }), makeImage({ id: 'img2' })]).map(image => image.id)).toEqual(['img2']);
+            expect(imageUpdater([makeImage({ id: 'img1' }), makeImage({ id: 'img2' })]).map((image) => image.id)).toEqual(['img2']);
             expect(upsertCollection).not.toHaveBeenCalled();
             expect(removeImagesFromCollection).toHaveBeenCalledWith('smart1', ['img1']);
+        });
+
+        // The grid must follow the collection that is open now, not the one open when the hook mounted.
+        it('prunes the grid only for the collection that is active after re-renders', async () => {
+            const { result, rerender } = renderHook(
+                (activeCollectionId: string | null) => useCollectionOperations({ ...props, activeCollectionId }),
+                {
+                    initialProps: null as string | null,
+                }
+            );
+
+            rerender('col1');
+            await act(async () => {
+                await result.current.removeImagesFromCollection(['img1'], 'col1');
+            });
+            expect(mockSetImages).toHaveBeenCalledTimes(1);
+
+            rerender(null);
+            await act(async () => {
+                await result.current.removeImagesFromCollection(['img1'], 'col1');
+            });
+            expect(mockSetImages).toHaveBeenCalledTimes(1);
         });
 
         it('keeps active collection images visible when the DB update fails', async () => {
             const { removeImagesFromCollection } = await import('../../services/db/collectionRepo');
             vi.mocked(removeImagesFromCollection).mockRejectedValueOnce(new Error('remove failed'));
             const invalidateSpy = vi.spyOn(QueryClient.prototype, 'invalidateQueries');
-            const { result } = renderHook(() => useCollectionOperations({
-                ...props,
-                activeCollectionId: 'col1'
-            }));
+            const { result } = renderHook(() =>
+                useCollectionOperations({
+                    ...props,
+                    activeCollectionId: 'col1',
+                })
+            );
             let didPersist = true;
 
             await act(async () => {
@@ -492,7 +547,7 @@ describe('useCollectionOperations', () => {
             expect(didPersist).toBe(false);
             expect(mockSetAllCollections).not.toHaveBeenCalled();
             expect(mockSetImages).not.toHaveBeenCalled();
-            expect(dispatchedImages.map(image => image.id)).toEqual(['img1', 'img2']);
+            expect(dispatchedImages.map((image) => image.id)).toEqual(['img1', 'img2']);
             expect(mockAddToast).toHaveBeenCalledWith('Failed to remove from collection', 'error');
             expect(invalidateSpy).not.toHaveBeenCalledWith({ queryKey: ['libraryStats'] });
             invalidateSpy.mockRestore();
@@ -515,22 +570,26 @@ describe('useCollectionOperations', () => {
             const pendingRefresh = deferred<void>();
             mockRefreshCollections.mockReturnValueOnce(pendingRefresh.promise);
             const onPersisted = vi.fn();
-            const { result } = renderHook(() => useCollectionOperations({
-                ...props,
-                activeCollectionId: 'col1'
-            }));
+            const { result } = renderHook(() =>
+                useCollectionOperations({
+                    ...props,
+                    activeCollectionId: 'col1',
+                })
+            );
             let removal!: Promise<boolean>;
             let settled = false;
 
             await act(async () => {
                 removal = result.current.removeImagesFromCollection(['img1'], 'col1', onPersisted);
-                void removal.then(() => { settled = true; });
+                void removal.then(() => {
+                    settled = true;
+                });
                 await Promise.resolve();
                 await Promise.resolve();
             });
 
             expect(onPersisted).toHaveBeenCalledTimes(1);
-            expect(dispatchedImages.map(image => image.id)).toEqual(['img2']);
+            expect(dispatchedImages.map((image) => image.id)).toEqual(['img2']);
             expect(settled).toBe(false);
 
             await act(async () => {
@@ -547,13 +606,15 @@ describe('useCollectionOperations', () => {
                 source: 'ambit',
                 count: 3,
                 imageIds: [],
-                filters: smartFilters
+                filters: smartFilters,
             };
-            const { result } = renderHook(() => useCollectionOperations({
-                ...props,
-                collections: [],
-                smartCollections: [smartCollection]
-            }));
+            const { result } = renderHook(() =>
+                useCollectionOperations({
+                    ...props,
+                    collections: [],
+                    smartCollections: [smartCollection],
+                })
+            );
 
             await act(async () => {
                 await result.current.removeImagesFromCollection(['img1'], 'smart1');
@@ -565,7 +626,7 @@ describe('useCollectionOperations', () => {
                 collectionIds: ['smart1'],
                 includeArchived: true,
                 includePromptSearch: true,
-                markPending: true
+                markPending: true,
             });
         });
     });
@@ -608,8 +669,8 @@ describe('useCollectionOperations', () => {
                 ...props,
                 collections: [
                     ...mockCollections,
-                    { id: 'col2', name: 'Target', createdAt: 200, source: 'ambit' as const, count: 0, imageIds: [] as string[] }
-                ]
+                    { id: 'col2', name: 'Target', createdAt: 200, source: 'ambit' as const, count: 0, imageIds: [] as string[] },
+                ],
             };
             const { result } = renderHook(() => useCollectionOperations(multiProps));
 
@@ -629,8 +690,8 @@ describe('useCollectionOperations', () => {
                 ...props,
                 collections: [
                     ...mockCollections,
-                    { id: 'col2', name: 'Target', createdAt: 200, source: 'ambit' as const, count: 0, imageIds: [] as string[] }
-                ]
+                    { id: 'col2', name: 'Target', createdAt: 200, source: 'ambit' as const, count: 0, imageIds: [] as string[] },
+                ],
             };
             const { result } = renderHook(() => useCollectionOperations(multiProps));
 
@@ -651,12 +712,14 @@ describe('useCollectionOperations', () => {
                 source: 'ambit',
                 count: 0,
                 imageIds: [],
-                filters: smartFilters
+                filters: smartFilters,
             };
-            const { result } = renderHook(() => useCollectionOperations({
-                ...props,
-                smartCollections: [smartCollection]
-            }));
+            const { result } = renderHook(() =>
+                useCollectionOperations({
+                    ...props,
+                    smartCollections: [smartCollection],
+                })
+            );
 
             await act(async () => {
                 await result.current.moveImagesBetweenCollections(['img1'], 'col1', 'smart1');
@@ -669,7 +732,7 @@ describe('useCollectionOperations', () => {
                 collectionIds: ['smart1'],
                 includeArchived: true,
                 includePromptSearch: true,
-                markPending: true
+                markPending: true,
             });
         });
 
@@ -681,7 +744,7 @@ describe('useCollectionOperations', () => {
                 source: 'ambit',
                 count: 3,
                 imageIds: [],
-                filters: smartFilters
+                filters: smartFilters,
             };
             const targetSmart: SmartCollection = {
                 id: 'smart-target',
@@ -690,13 +753,15 @@ describe('useCollectionOperations', () => {
                 source: 'ambit',
                 count: 0,
                 imageIds: [],
-                filters: createDefaultFilters({ dateRange: 'today' })
+                filters: createDefaultFilters({ dateRange: 'today' }),
             };
-            const { result } = renderHook(() => useCollectionOperations({
-                ...props,
-                collections: [],
-                smartCollections: [sourceSmart, targetSmart]
-            }));
+            const { result } = renderHook(() =>
+                useCollectionOperations({
+                    ...props,
+                    collections: [],
+                    smartCollections: [sourceSmart, targetSmart],
+                })
+            );
 
             await act(async () => {
                 await result.current.moveImagesBetweenCollections(['img1'], 'smart-source', 'smart-target');
@@ -708,7 +773,7 @@ describe('useCollectionOperations', () => {
                 collectionIds: ['smart-source', 'smart-target'],
                 includeArchived: true,
                 includePromptSearch: true,
-                markPending: true
+                markPending: true,
             });
         });
 
@@ -724,15 +789,17 @@ describe('useCollectionOperations', () => {
                 count: 3,
                 imageIds: [],
                 filters: smartFilters,
-                manualExclusions: []
+                manualExclusions: [],
             };
             const target = { id: 'col2', name: 'Target', createdAt: 200, source: 'ambit' as const, count: 0, imageIds: [] as string[] };
-            const { result } = renderHook(() => useCollectionOperations({
-                ...props,
-                collections: [target],
-                smartCollections: [sourceSmart],
-                activeCollectionId: 'smart-source'
-            }));
+            const { result } = renderHook(() =>
+                useCollectionOperations({
+                    ...props,
+                    collections: [target],
+                    smartCollections: [sourceSmart],
+                    activeCollectionId: 'smart-source',
+                })
+            );
 
             await act(async () => {
                 await result.current.moveImagesBetweenCollections(['img1'], 'smart-source', 'col2');
@@ -778,10 +845,12 @@ describe('useCollectionOperations', () => {
             const { setCollectionCustomThumbnail } = await import('../../services/db/collectionRepo');
             vi.mocked(setCollectionCustomThumbnail).mockRejectedValueOnce(new Error('reset failed'));
             const collectionsWithThumbnail = [{ ...mockCollections[0], customThumbnail: 'img2' }];
-            const { result } = renderHook(() => useCollectionOperations({
-                ...props,
-                collections: collectionsWithThumbnail
-            }));
+            const { result } = renderHook(() =>
+                useCollectionOperations({
+                    ...props,
+                    collections: collectionsWithThumbnail,
+                })
+            );
 
             await act(async () => {
                 await result.current.resetCollectionThumbnail('col1');
@@ -811,7 +880,7 @@ describe('useCollectionOperations', () => {
         });
 
         it('keeps prompt-matched thumbnails inactive while preserving manual masks', async () => {
-            useSettingsStore.setState(state => ({
+            useSettingsStore.setState((state) => ({
                 settings: {
                     ...state.settings,
                     promptMaskingEnabled: false,
@@ -821,12 +890,15 @@ describe('useCollectionOperations', () => {
             const { result } = renderHook(() => useCollectionOperations(props));
 
             await act(async () => {
-                await result.current.setCollectionThumbnail('col1', makeImage({
-                    metadata: {
-                        ...makeImage().metadata,
-                        positivePrompt: 'private portrait',
-                    },
-                }));
+                await result.current.setCollectionThumbnail(
+                    'col1',
+                    makeImage({
+                        metadata: {
+                            ...makeImage().metadata,
+                            positivePrompt: 'private portrait',
+                        },
+                    })
+                );
             });
             let updater = mockSetAllCollections.mock.calls[0][0];
             expect(updater(mockCollections)[0].thumbnailIsSensitive).toBe(false);
@@ -841,7 +913,7 @@ describe('useCollectionOperations', () => {
 
         it('does not wait for collection refresh before completing thumbnail update', async () => {
             const { result } = renderHook(() => useCollectionOperations(props));
-            mockRefreshCollections.mockImplementation(() => new Promise(() => { }));
+            mockRefreshCollections.mockImplementation(() => new Promise(() => {}));
 
             await act(async () => {
                 await result.current.setCollectionThumbnail('col1', makeImage());
@@ -854,10 +926,12 @@ describe('useCollectionOperations', () => {
         it('resets a custom thumbnail through the narrow thumbnail update path', async () => {
             const { setCollectionCustomThumbnail } = await import('../../services/db/collectionRepo');
             const collectionsWithThumbnail = [{ ...mockCollections[0], customThumbnail: 'img2' }];
-            const { result } = renderHook(() => useCollectionOperations({
-                ...props,
-                collections: collectionsWithThumbnail
-            }));
+            const { result } = renderHook(() =>
+                useCollectionOperations({
+                    ...props,
+                    collections: collectionsWithThumbnail,
+                })
+            );
 
             await act(async () => {
                 await result.current.resetCollectionThumbnail('col1');
@@ -899,7 +973,9 @@ describe('useCollectionOperations', () => {
         const { upsertCollection } = await import('../../services/db/collectionRepo');
         const { result } = renderHook(() => useCollectionOperations(props));
         await act(async () => result.current.updateCollectionFilters('col1', { ...smartFilters, collectionId: 'col1' }));
-        expect(upsertCollection).toHaveBeenCalledWith(expect.objectContaining({ filters: expect.objectContaining({ collectionId: null }) }));
+        expect(upsertCollection).toHaveBeenCalledWith(
+            expect.objectContaining({ filters: expect.objectContaining({ collectionId: null }) })
+        );
         expect(mockRefreshSmartCounts).toHaveBeenCalledWith(expect.objectContaining({ collectionIds: ['col1'] }));
 
         await act(async () => result.current.updateCollectionFilters('col1', undefined));
@@ -917,7 +993,7 @@ describe('useCollectionOperations', () => {
         await act(async () => result.current.togglePinCollection('col1'));
         vi.mocked(upsertCollection).mockRejectedValueOnce(new Error('archive failed'));
         await act(async () => result.current.toggleArchiveCollection('col1'));
-        expect(dispatchedCollections.find(collection => collection.id === 'extra')).toBeTruthy();
+        expect(dispatchedCollections.find((collection) => collection.id === 'extra')).toBeTruthy();
         expect(mockAddToast).toHaveBeenCalledWith('Failed to update archive status', 'error');
     });
 
@@ -944,12 +1020,17 @@ describe('useCollectionOperations', () => {
 
     it('does not optimistically use a posterless video source as a collection thumbnail', async () => {
         const { result } = renderHook(() => useCollectionOperations(props));
-        await act(async () => result.current.setCollectionThumbnail('col1', makeImage({
-            mediaType: 'video',
-            url: 'asset://C:/videos/clip.mp4',
-            thumbnailUrl: 'asset://C:/videos/clip.mp4',
-            thumbnailSource: undefined,
-        })));
+        await act(async () =>
+            result.current.setCollectionThumbnail(
+                'col1',
+                makeImage({
+                    mediaType: 'video',
+                    url: 'asset://C:/videos/clip.mp4',
+                    thumbnailUrl: 'asset://C:/videos/clip.mp4',
+                    thumbnailSource: undefined,
+                })
+            )
+        );
 
         const thumbnailUpdater = mockSetAllCollections.mock.calls.at(-1)?.[0] as (collections: Collection[]) => Collection[];
         expect(thumbnailUpdater(mockCollections)[0]).toMatchObject({
@@ -1022,11 +1103,13 @@ describe('useCollectionOperations', () => {
         const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
         const target = { id: 'target', name: 'Target', createdAt: 2, source: 'ambit' as const, count: 0, imageIds: [] };
         mockRefreshCollections.mockRejectedValueOnce(new Error('move refresh failed'));
-        const { result } = renderHook(() => useCollectionOperations({
-            ...props,
-            collections: [mockCollections[0], target],
-            activeCollectionId: 'col1'
-        }));
+        const { result } = renderHook(() =>
+            useCollectionOperations({
+                ...props,
+                collections: [mockCollections[0], target],
+                activeCollectionId: 'col1',
+            })
+        );
         let moved = false;
 
         await act(async () => {
@@ -1038,10 +1121,7 @@ describe('useCollectionOperations', () => {
         expect(mockAddToast).toHaveBeenCalledWith('Moved images to Target', 'success');
         expect(mockAddToast).toHaveBeenCalledWith('Images moved, but collection views may need a refresh.', 'warning');
         expect(mockAddToast).not.toHaveBeenCalledWith('Failed to move images', 'error');
-        expect(errorSpy).toHaveBeenCalledWith(
-            '[Collections] Failed to refresh after moving images',
-            expect.any(Error)
-        );
+        expect(errorSpy).toHaveBeenCalledWith('[Collections] Failed to refresh after moving images', expect.any(Error));
         errorSpy.mockRestore();
     });
 
@@ -1051,20 +1131,30 @@ describe('useCollectionOperations', () => {
         dispatchedCollections = [...mockCollections, extra];
         const { result } = renderHook(() => useCollectionOperations({ ...props, collections: [...mockCollections, extra] }));
         await act(async () => result.current.updateCollectionFilters('col1', { ...smartFilters, collectionId: 'extra' }));
-        expect(upsertCollection).toHaveBeenCalledWith(expect.objectContaining({ filters: expect.objectContaining({ collectionId: 'extra' }) }));
+        expect(upsertCollection).toHaveBeenCalledWith(
+            expect.objectContaining({ filters: expect.objectContaining({ collectionId: 'extra' }) })
+        );
 
         vi.mocked(upsertCollection).mockRejectedValueOnce(new Error('filters failed'));
         await act(async () => result.current.updateCollectionFilters('col1', smartFilters));
-        expect(dispatchedCollections.find(collection => collection.id === 'extra')).toBeTruthy();
+        expect(dispatchedCollections.find((collection) => collection.id === 'extra')).toBeTruthy();
         expect(mockAddToast).toHaveBeenCalledWith('Failed to update filters', 'error');
     });
 
     it('delegates smart exclusions to the native removal transaction', async () => {
         const smart: SmartCollection = {
-            id: 'smart', name: 'Smart', createdAt: 1, source: 'ambit', count: 0, imageIds: [], filters: smartFilters
+            id: 'smart',
+            name: 'Smart',
+            createdAt: 1,
+            source: 'ambit',
+            count: 0,
+            imageIds: [],
+            filters: smartFilters,
         };
         dispatchedCollections = [smart];
-        const { result } = renderHook(() => useCollectionOperations({ ...props, collections: [], smartCollections: [smart], activeCollectionId: null }));
+        const { result } = renderHook(() =>
+            useCollectionOperations({ ...props, collections: [], smartCollections: [smart], activeCollectionId: null })
+        );
         await act(async () => result.current.removeImagesFromCollection(['img'], 'smart'));
         const { upsertCollection, removeImagesFromCollection } = await import('../../services/db/collectionRepo');
         expect(removeImagesFromCollection).toHaveBeenCalledWith('smart', ['img']);
@@ -1079,7 +1169,9 @@ describe('useCollectionOperations', () => {
         const target = { id: 'target', name: 'Target', createdAt: 2, source: 'ambit' as const, count: 0, imageIds: [] };
         const extra = { id: 'extra', name: 'Extra', createdAt: 3, source: 'ambit' as const, count: 1, imageIds: [] };
         dispatchedCollections = [source, target, extra];
-        const { result } = renderHook(() => useCollectionOperations({ ...props, collections: [source, target, extra], activeCollectionId: null }));
+        const { result } = renderHook(() =>
+            useCollectionOperations({ ...props, collections: [source, target, extra], activeCollectionId: null })
+        );
         await act(async () => result.current.moveImagesBetweenCollections(['img'], 'col1', 'target'));
         expect(dispatchedCollections).toEqual([source, target, extra]);
         expect(mockAddToast).toHaveBeenCalledWith('Failed to move images', 'error');
@@ -1091,20 +1183,22 @@ describe('useCollectionOperations', () => {
         dispatchedCollections = [target, extra];
         const { result } = renderHook(() => useCollectionOperations({ ...props, collections: [target, extra] }));
         await act(async () => result.current.setCollectionThumbnail('col1', makeImage()));
-        expect(dispatchedCollections.find(collection => collection.id === 'extra')).toBeTruthy();
+        expect(dispatchedCollections.find((collection) => collection.id === 'extra')).toBeTruthy();
         await act(async () => result.current.resetCollectionThumbnail('col1'));
-        expect(dispatchedCollections.find(collection => collection.id === 'extra')).toBeTruthy();
+        expect(dispatchedCollections.find((collection) => collection.id === 'extra')).toBeTruthy();
     });
 
     it('preserves unrelated collections across every remaining rollback path', async () => {
         const repo = await import('../../services/db/collectionRepo');
         const target = { ...mockCollections[0], customThumbnail: 'old' };
         const extra = { id: 'extra', name: 'Extra', createdAt: 2, source: 'ambit' as const, count: 0, imageIds: [] };
-        const resetState = () => { dispatchedCollections = [target, extra]; };
+        const resetState = () => {
+            dispatchedCollections = [target, extra];
+        };
         const { result } = renderHook(() => useCollectionOperations({ ...props, collections: [target, extra] }));
 
         resetState();
-        vi.mocked(repo.upsertCollection).mockRejectedValueOnce(new Error('rename'));
+        vi.mocked(repo.renameCollectionInDb).mockRejectedValueOnce(new Error('rename'));
         await act(async () => result.current.renameCollection('col1', 'Renamed'));
         expect(dispatchedCollections[1]).toBe(extra);
 
@@ -1125,12 +1219,44 @@ describe('useCollectionOperations', () => {
 
         resetState();
         vi.mocked(repo.setCollectionCustomThumbnail).mockRejectedValueOnce(new Error('thumbnail'));
-        await act(async () => result.current.setCollectionThumbnail('col1', makeImage()))
+        await act(async () => result.current.setCollectionThumbnail('col1', makeImage()));
         expect(dispatchedCollections[1]).toBe(extra);
 
         resetState();
         vi.mocked(repo.setCollectionCustomThumbnail).mockRejectedValueOnce(new Error('reset'));
         await act(async () => result.current.resetCollectionThumbnail('col1'));
         expect(dispatchedCollections[1]).toBe(extra);
+    });
+
+    // #527: during a user owner switch the backend scope already belongs to the target owner, so a
+    // collection created or changed now would land in the wrong owner's view.
+    describe('while an InvokeAI owner switch is pending', () => {
+        beforeEach(startOwnerSwitchForTest);
+        afterEach(endOwnerSwitchForTest);
+
+        it.each([
+            ['createCollection', (ops: Ops) => ops.createCollection('New Folder')],
+            ['saveSmartCollection', (ops: Ops) => ops.saveSmartCollection('Saved', smartFilters)],
+            ['renameCollection', (ops: Ops) => ops.renameCollection('col1', 'Renamed')],
+            ['setCollectionColor', (ops: Ops) => ops.setCollectionColor('col1', 'red')],
+            ['toggleArchiveCollection', (ops: Ops) => ops.toggleArchiveCollection('col1')],
+            ['togglePinCollection', (ops: Ops) => ops.togglePinCollection('col1')],
+            ['deleteCollection', (ops: Ops) => ops.deleteCollection('col1')],
+            ['addImagesToCollection', (ops: Ops) => ops.addImagesToCollection(['img2'], 'col1')],
+            ['removeImagesFromCollection', (ops: Ops) => ops.removeImagesFromCollection(['img1'], 'col1')],
+            ['setCollectionThumbnail', (ops: Ops) => ops.setCollectionThumbnail('col1', makeImage())],
+            ['resetCollectionThumbnail', (ops: Ops) => ops.resetCollectionThumbnail('col1')],
+        ])('refuses %s without writing or changing the shown collections', async (_name, run) => {
+            const repo = await import('../../services/db/collectionRepo');
+            const { result } = renderHook(() => useCollectionOperations(props));
+            await act(async () => {
+                await run(result.current);
+            });
+            for (const write of Object.values(repo)) {
+                if (vi.isMockFunction(write)) expect(write).not.toHaveBeenCalled();
+            }
+            expect(mockSetAllCollections).not.toHaveBeenCalled();
+            expect(mockAddToast).toHaveBeenCalledWith(OWNER_SWITCH_TOAST, 'info');
+        });
     });
 });

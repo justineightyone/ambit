@@ -52,6 +52,8 @@ pub mod m81_photography;
 pub mod m82_photo_refresh;
 pub mod m83_photo_scope_invalidation;
 pub mod m84_thumbnail_repair_version;
+pub mod m85_invoke_name_override;
+pub mod m86_scope_count_indexes;
 
 pub fn init_db() -> Vec<Migration> {
     get_migrations()
@@ -112,6 +114,8 @@ pub fn get_migrations() -> Vec<Migration> {
     migrations.push(m82_photo_refresh::migration82());
     migrations.push(m83_photo_scope_invalidation::migration83());
     migrations.push(m84_thumbnail_repair_version::migration84());
+    migrations.push(m85_invoke_name_override::migration85());
+    migrations.push(m86_scope_count_indexes::migration86());
 
     migrations.sort_by_key(|m| m.version);
 
@@ -150,7 +154,7 @@ mod tests {
     }
 
     #[test]
-    fn migrations_include_mainline_and_photography_through_thumbnail_repair_fix_84() {
+    fn migrations_include_mainline_and_photography_through_scope_count_indexes_86() {
         let versions: Vec<i64> = get_migrations()
             .iter()
             .map(|migration| migration.version)
@@ -192,6 +196,8 @@ mod tests {
         assert!(versions.contains(&82));
         assert!(versions.contains(&83));
         assert!(versions.contains(&84));
+        assert!(versions.contains(&85));
+        assert!(versions.contains(&86));
     }
 
     #[test]
@@ -224,7 +230,7 @@ mod tests {
     }
 
     #[test]
-    fn database_at_mainline_49_has_migrations_through_thumbnail_repair_fix_84_pending() {
+    fn database_at_mainline_49_has_migrations_through_scope_count_indexes_86_pending() {
         let migrations = get_migrations();
         let has_49 = migrations.iter().any(|migration| migration.version == 49);
         let pending_after_49: Vec<i64> = migrations
@@ -238,7 +244,7 @@ mod tests {
             pending_after_49,
             vec![
                 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70,
-                71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84
+                71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86
             ]
         );
     }
@@ -247,7 +253,7 @@ mod tests {
     fn removed_invoke_identity_lookup_uses_image_name_index() {
         let conn = Connection::open_in_memory().expect("in-memory db");
         for migration in get_migrations() {
-            conn.execute_batch(&migration.sql)
+            conn.execute_batch(migration.sql)
                 .unwrap_or_else(|error| panic!("apply migration {}: {error}", migration.version));
         }
 
@@ -291,7 +297,7 @@ mod tests {
     fn migrated_collection_stats_query_scopes_collections_before_memberships() {
         let conn = Connection::open_in_memory().expect("in-memory db");
         for migration in get_migrations() {
-            conn.execute_batch(&migration.sql)
+            conn.execute_batch(migration.sql)
                 .unwrap_or_else(|error| panic!("apply migration {}: {error}", migration.version));
         }
         conn.execute_batch(
@@ -381,7 +387,7 @@ mod tests {
     fn collection_stats_preserve_no_scope_all_users_and_selected_owner_counts() {
         let conn = Connection::open_in_memory().expect("in-memory db");
         for migration in get_migrations() {
-            conn.execute_batch(&migration.sql)
+            conn.execute_batch(migration.sql)
                 .unwrap_or_else(|error| panic!("apply migration {}: {error}", migration.version));
         }
         conn.execute_batch(
@@ -546,7 +552,7 @@ mod tests {
             .into_iter()
             .filter(|migration| migration.version < 80)
         {
-            conn.execute_batch(&migration.sql)
+            conn.execute_batch(migration.sql)
                 .unwrap_or_else(|error| panic!("apply migration {}: {error}", migration.version));
         }
         conn.execute(
@@ -982,7 +988,7 @@ mod tests {
             .collect();
         values.sort_by(f64::total_cmp);
         let middle = values.len() / 2;
-        if values.len() % 2 == 0 {
+        if values.len().is_multiple_of(2) {
             (values[middle - 1] + values[middle]) / 2.0
         } else {
             values[middle]

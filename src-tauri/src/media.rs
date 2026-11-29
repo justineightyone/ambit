@@ -1,4 +1,5 @@
 use crate::db::commands::run_blocking;
+use crate::library_grants::LibraryAccess;
 use base64::Engine;
 use rusqlite::{params, OptionalExtension};
 use serde_json::Value;
@@ -33,6 +34,50 @@ const MINIMAL_STDOUT_LIMIT: usize = 256 * 1024;
 const STDERR_LIMIT: usize = 32 * 1024;
 const POSTER_LIMIT: usize = 2 * 1024 * 1024;
 const POSTER_SOURCE: &str = "ambit-video-v1";
+const VIDEO_POSTER_UPDATE_SQL: &str = "UPDATE images
+     SET thumbnail_path = ?1,
+         thumbnail_source = ?2,
+         thumbnail_version = 1,
+         thumbnail_failure_count = 0,
+         thumbnail_last_error = NULL
+     WHERE id = ?3 AND media_type = 'video' AND is_deleted = 0
+       AND EXISTS (SELECT 1 FROM scoped_images AS scoped WHERE scoped.id = images.id)";
+const VIDEO_METADATA_UPDATE_SQL: &str = "UPDATE images SET
+        metadata_json = ?1,
+        original_parsed_json = ?2,
+        original_metadata_json = ?3,
+        parser_version = ?4,
+        model_name = ?5,
+        tool = ?6,
+        resolved_model_name = ?5,
+        steps = ?7,
+        seed = ?8,
+        cfg = ?9,
+        sampler = ?10,
+        generation_type = ?11,
+        positive_prompt = ?12,
+        negative_prompt = ?13,
+        detected_source_kind = ?14,
+        source_kind_override = CASE
+            WHEN source_kind_override = 'photograph' THEN NULL
+            ELSE source_kind_override
+        END,
+        source_kind = COALESCE(
+            CASE
+                WHEN source_kind_override = 'photograph' THEN NULL
+                ELSE source_kind_override
+            END,
+            ?14
+        ),
+        display_timestamp = timestamp
+     WHERE id = ?15 AND media_type = 'video'
+       AND EXISTS (SELECT 1 FROM scoped_images AS scoped WHERE scoped.id = images.id)";
+const VIDEO_PROBE_INVALID_SQL: &str = "UPDATE images
+     SET probe_status = 'invalid',
+         playback_status = 'external_required',
+         is_corrupt = 1
+     WHERE media_type = 'video' AND (id = ?1 OR path = ?1)
+       AND EXISTS (SELECT 1 FROM scoped_images AS scoped WHERE scoped.id = images.id)";
 const UPSERT_VIDEO_ASSET_SQL: &str = r#"
     INSERT INTO images (
         id, path, width, height, file_size, timestamp, metadata_json,
@@ -263,7 +308,7 @@ pub async fn import_video_asset(
         return Err("Operation ID cannot be empty".to_string());
     }
 
-    let canonical = validate_scoped_video_file(&app, &path)?;
+    let canonical = validate_scoped_video_file(&LibraryAccess::snapshot(&app), &path)?;
     let cancel = Arc::new(AtomicBool::new(false));
     {
         let mut cancellations = state
@@ -334,14 +379,21 @@ pub async fn refresh_video_metadata(
         errors: 0,
         was_cancelled: false,
     };
+    let access = LibraryAccess::snapshot(&app);
     for (path, parser_version, original_evidence_json) in paths {
+        // Paused while an InvokeAI owner cache is prepared (#552).
+        crate::db::reparse::wait_while_paused_async(
+            &reparse_state.is_paused,
+            &reparse_state.is_cancelled,
+        )
+        .await;
         if reparse_state.is_cancelled.load(Ordering::SeqCst) {
             result.was_cancelled = true;
             break;
         }
         result.processed += 1;
         if force_reparse {
-            let canonical = match validate_scoped_video_file(&app, &path) {
+            let canonical = match validate_scoped_video_file(&access, &path) {
                 Ok(path) => path,
                 Err(_) => {
                     result.errors += 1;
@@ -393,7 +445,7 @@ pub async fn refresh_video_metadata(
                 continue;
             }
         }
-        let canonical = match validate_scoped_video_file(&app, &path) {
+        let canonical = match validate_scoped_video_file(&access, &path) {
             Ok(path) => path,
             Err(_) => {
                 result.errors += 1;
@@ -581,13 +633,7 @@ pub async fn store_video_poster(
         let normalized_thumbnail = normalized_thumbnail.clone();
         move |conn| {
             conn.execute(
-                "UPDATE images
-                 SET thumbnail_path = ?1,
-                     thumbnail_source = ?2,
-                     thumbnail_version = 1,
-                     thumbnail_failure_count = 0,
-                     thumbnail_last_error = NULL
-                 WHERE id = ?3 AND media_type = 'video' AND is_deleted = 0 AND id IN (SELECT id FROM scoped_images)",
+                VIDEO_POSTER_UPDATE_SQL,
                 params![normalized_thumbnail, POSTER_SOURCE, asset_id],
             )
             .map_err(|error| error.to_string())?;
@@ -618,10 +664,8 @@ pub async fn prepare_video_playback(
             .ok_or_else(|| "Video asset is not present in the library or Removed".to_string())
     })
     .await?;
-    let canonical = resolve_existing_regular_file(&path, "video")?;
-    app.fs_scope()
-        .allow_file(&canonical)
-        .map_err(|error| format!("Failed to scope video file: {error}"))?;
+    let canonical = granted_video_file(&path, &LibraryAccess::snapshot(&app))?;
+    // The asset-protocol scope only, never the fs plugin's (#415).
     app.asset_protocol_scope()
         .allow_file(&canonical)
         .map_err(|error| format!("Failed to scope video asset URL: {error}"))?;
@@ -701,7 +745,17 @@ fn cancelled_outcome() -> VideoImportOutcome {
     }
 }
 
-fn validate_scoped_video_file(app: &tauri::AppHandle<Wry>, path: &str) -> Result<PathBuf, String> {
+/// The video a library row names, when the user granted it or a folder around it.
+/// The library database is webview-writable, so a row alone grants nothing (#415).
+fn granted_video_file(path: &str, access: &LibraryAccess) -> Result<PathBuf, String> {
+    let canonical = resolve_existing_regular_file(path, "video")?;
+    if !access.allows(&canonical) {
+        return Err("Video file is outside the folders and files granted to Ambit".to_string());
+    }
+    Ok(canonical)
+}
+
+fn validate_scoped_video_file(access: &LibraryAccess, path: &str) -> Result<PathBuf, String> {
     let canonical = resolve_existing_regular_file(path, "video")?;
     let extension = canonical
         .extension()
@@ -711,9 +765,8 @@ fn validate_scoped_video_file(app: &tauri::AppHandle<Wry>, path: &str) -> Result
     if !VIDEO_EXTENSIONS.contains(&extension.as_str()) {
         return Err(format!("Unsupported video extension: {extension}"));
     }
-    if !app.fs_scope().is_allowed(&canonical) || !app.asset_protocol_scope().is_allowed(&canonical)
-    {
-        return Err("Video file is outside the picker-approved filesystem scope".to_string());
+    if !access.allows(&canonical) {
+        return Err("Video file is outside the folders and files granted to Ambit".to_string());
     }
     Ok(canonical)
 }
@@ -1039,35 +1092,7 @@ fn update_video_metadata_record(
     let original_parsed_json =
         serde_json::to_string(parsed_metadata).map_err(|error| error.to_string())?;
     tx.execute(
-        "UPDATE images SET
-            metadata_json = ?1,
-            original_parsed_json = ?2,
-            original_metadata_json = ?3,
-            parser_version = ?4,
-            model_name = ?5,
-            tool = ?6,
-            resolved_model_name = ?5,
-            steps = ?7,
-            seed = ?8,
-            cfg = ?9,
-            sampler = ?10,
-            generation_type = ?11,
-            positive_prompt = ?12,
-            negative_prompt = ?13,
-            detected_source_kind = ?14,
-            source_kind_override = CASE
-                WHEN source_kind_override = 'photograph' THEN NULL
-                ELSE source_kind_override
-            END,
-            source_kind = COALESCE(
-                CASE
-                    WHEN source_kind_override = 'photograph' THEN NULL
-                    ELSE source_kind_override
-                END,
-                ?14
-            ),
-            display_timestamp = timestamp
-         WHERE id = ?15 AND media_type = 'video' AND id IN (SELECT id FROM scoped_images)",
+        VIDEO_METADATA_UPDATE_SQL,
         params![
             metadata_json,
             original_parsed_json,
@@ -1097,15 +1122,8 @@ async fn mark_known_video_probe_invalid(
     normalized_path: String,
 ) -> Result<(), String> {
     run_blocking(app, move |conn| {
-        conn.execute(
-            "UPDATE images
-             SET probe_status = 'invalid',
-                 playback_status = 'external_required',
-                 is_corrupt = 1
-             WHERE media_type = 'video' AND (id = ?1 OR path = ?1) AND id IN (SELECT id FROM scoped_images)",
-            [&normalized_path],
-        )
-        .map_err(|error| error.to_string())?;
+        conn.execute(VIDEO_PROBE_INVALID_SQL, [&normalized_path])
+            .map_err(|error| error.to_string())?;
         Ok(())
     })
     .await
@@ -1461,16 +1479,98 @@ fn copy_without_overwrite(source: &Path, destination: &Path) -> Result<(PathBuf,
 #[cfg(test)]
 mod tests {
     use super::{
-        collision_safe_output_path, copy_without_overwrite, has_hidden_removed_video_collision,
-        load_video_playback_path, normalize_rotation, parse_mediainfo_json,
-        preserve_video_user_overrides, update_video_metadata_record, upsert_video_asset,
-        VideoAssetRecord,
+        collision_safe_output_path, copy_without_overwrite, granted_video_file,
+        has_hidden_removed_video_collision, load_video_playback_path, normalize_rotation,
+        parse_mediainfo_json, preserve_video_user_overrides, update_video_metadata_record,
+        upsert_video_asset, VideoAssetRecord,
     };
     use crate::metadata::video::{
         MetadataEvidenceSource, VideoGenerationMetadata, VideoGenerationMode,
     };
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    // #466: video poster, metadata and probe writes touch one row. A scope check that reads
+    // the whole library holds the write lock for that read, and user writes fail behind it.
+    #[test]
+    fn video_writes_check_scope_by_row() {
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+        for migration in crate::db::migrations::init_db() {
+            conn.execute_batch(migration.sql).expect("apply migration");
+        }
+        let mut scans = Vec::new();
+        for sql in [
+            super::VIDEO_POSTER_UPDATE_SQL,
+            super::VIDEO_METADATA_UPDATE_SQL,
+            super::VIDEO_PROBE_INVALID_SQL,
+        ] {
+            scans.push(crate::db::subquery_scans(&conn, sql));
+        }
+        assert!(
+            scans.iter().all(Vec::is_empty),
+            "scope checks must not scan: {scans:?}"
+        );
+    }
+
+    // #415: `prepare_video_playback` grants the file a library row names. The
+    // webview can write library rows, so a row naming a file outside every grant
+    // must be refused, while a video in a granted folder or picked on its own plays.
+    #[test]
+    fn playback_grants_only_videos_the_user_granted() {
+        use crate::library_grants::LibraryAccess;
+
+        let root =
+            std::env::temp_dir().join(format!("ambit-playback-grants-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let watched = root.join("watched");
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir_all(&watched).unwrap();
+        fs::create_dir_all(&elsewhere).unwrap();
+        let in_folder = watched.join("clip.mp4");
+        let picked = elsewhere.join("picked.mp4");
+        let beside = elsewhere.join("secret.mp4");
+        for file in [&in_folder, &picked, &beside] {
+            fs::write(file, b"video").unwrap();
+        }
+        // Recorded as `pick_library_files` records a file: resolved.
+        let access = LibraryAccess::new(
+            &[&watched],
+            &[fs::canonicalize(&picked)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()],
+        );
+        let spelled = |path: &std::path::Path| path.to_string_lossy().into_owned();
+
+        assert!(granted_video_file(&spelled(&in_folder), &access).is_ok());
+        assert!(granted_video_file(&spelled(&picked), &access).is_ok());
+        assert!(granted_video_file(&spelled(&beside), &access).is_err());
+        assert!(granted_video_file(
+            &spelled(&watched.join("..").join("elsewhere").join("secret.mp4")),
+            &access
+        )
+        .is_err());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // #415: the command must keep using that check, and grant display only.
+    #[test]
+    fn playback_checks_the_grants_and_never_grants_the_fs_scope() {
+        let source = include_str!("media.rs");
+        let start = source.find("pub async fn prepare_video_playback(").unwrap();
+        let body = &source[start
+            ..start
+                + source[start..]
+                    .find(
+                        "
+}
+",
+                    )
+                    .unwrap()];
+        assert!(body.contains("granted_video_file(&path, &LibraryAccess::snapshot(&app))?"));
+        assert!(!body.contains("fs_scope()"));
+    }
 
     #[test]
     fn parses_sane_mediainfo_video_tracks() {
@@ -1832,6 +1932,10 @@ mod tests {
                 asset.timestamp
             )
         );
+        #[allow(
+            clippy::type_complexity,
+            reason = "the tuple mirrors the SELECT row it reads"
+        )]
         let changed: (
             String,
             Option<String>,

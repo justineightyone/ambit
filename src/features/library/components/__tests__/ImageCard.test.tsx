@@ -8,8 +8,15 @@ const smartImageMocks = vi.hoisted(() => ({ props: [] as Array<Record<string, un
 vi.mock('../SmartImage', () => ({
     SmartImage: (props: Record<string, unknown>) => {
         smartImageMocks.props.push(props);
-        return <img src={String(props.src)} alt={String(props.alt)} className={String(props.className)} onError={() => (props.onImageError as (() => void) | undefined)?.()} />;
-    }
+        return (
+            <img
+                src={String(props.src)}
+                alt={String(props.alt)}
+                className={String(props.className)}
+                onError={() => (props.onImageError as (() => void) | undefined)?.()}
+            />
+        );
+    },
 }));
 
 const image = (overrides: Partial<AIImage> = {}): AIImage => ({
@@ -31,9 +38,9 @@ const image = (overrides: Partial<AIImage> = {}): AIImage => ({
         cfg: 7,
         sampler: 'Euler',
         positivePrompt: '',
-        negativePrompt: ''
+        negativePrompt: '',
     },
-    ...overrides
+    ...overrides,
 });
 
 const setup = (overrides: Partial<React.ComponentProps<typeof ImageCard>> = {}) => {
@@ -50,7 +57,7 @@ const setup = (overrides: Partial<React.ComponentProps<typeof ImageCard>> = {}) 
         onDragEnd: vi.fn(),
         onMouseDown: vi.fn(),
         onImageError: vi.fn(),
-        ...overrides
+        ...overrides,
     };
     const result = render(<ImageCard {...props} />);
     return { ...result, props };
@@ -65,7 +72,7 @@ const video = (overrides: Partial<VideoAsset> = {}): VideoAsset => ({
     rotationDegrees: 0,
     probeStatus: 'ready',
     playbackStatus: 'unknown',
-    ...overrides
+    ...overrides,
 });
 
 describe('ImageCard', () => {
@@ -83,7 +90,12 @@ describe('ImageCard', () => {
         expect(root.dataset.dragSource).toBe('true');
         expect(screen.getByText('flux_dev')).toBeTruthy();
         expect(screen.getByText('1024x768')).toBeTruthy();
-        expect(smartImageMocks.props[0]).toMatchObject({ src: 'thumb.png', fallbackSrc: 'source.png', microSrc: 'micro', loading: 'lazy' });
+        expect(smartImageMocks.props[0]).toMatchObject({
+            src: 'thumb.png',
+            fallbackSrc: 'source.png',
+            microSrc: 'micro',
+            loading: 'eager',
+        });
 
         fireEvent.mouseDown(root);
         fireEvent.click(screen.getByRole('button', { name: /Open image\.png/ }));
@@ -107,6 +119,21 @@ describe('ImageCard', () => {
         expect(props.onToggleFavorite).toHaveBeenCalledTimes(1);
         expect(props.onTogglePin).toHaveBeenCalledTimes(1);
         expect(props.onClick).toHaveBeenCalledTimes(1);
+    });
+
+    // #590: VirtualGrid mounts a tile only when it is on screen or inside its scroll buffer, so the
+    // mount is the visibility check. A lazy image lets the browser hold the request until its own
+    // visibility check reruns, which a composited transform animation can skip; the tile then stays
+    // grey until a hover changes its style. jsdom cannot model that timing, so this pins the
+    // loading mode. #621: a tile without its own thumbnail shows its original and stalled the same
+    // way while it stayed lazy, so no tile kind may depend on the browser's lazy trigger.
+    it('loads every tile eagerly, because VirtualGrid already limits mounted tiles', () => {
+        const { unmount } = setup({ image: image({ url: 'source.png', thumbnailUrl: 'source.png' }) });
+        expect(smartImageMocks.props.at(-1)?.loading).toBe('eager');
+        unmount();
+
+        setup({ image: image({ url: 'source.png', thumbnailUrl: 'thumb.png' }) });
+        expect(smartImageMocks.props.at(-1)?.loading).toBe('eager');
     });
 
     it('opens missing originals for cached inspection and forwards modifier selection', () => {
@@ -176,8 +203,8 @@ describe('ImageCard', () => {
         setup({
             image: video({
                 thumbnailUrl: 'poster.webp',
-                thumbnailSource: 'ambit-video-v1'
-            })
+                thumbnailSource: 'ambit-video-v1',
+            }),
         });
 
         expect(smartImageMocks.props[0]).toMatchObject({ src: 'poster.webp', fallbackSrc: undefined });
@@ -191,7 +218,7 @@ describe('ImageCard', () => {
             isThumbnail: true,
             onTogglePin: undefined,
             onDragStart: undefined,
-            onToggleFavorite: favorite
+            onToggleFavorite: favorite,
         });
         const root = container.firstElementChild as HTMLElement;
         expect(root.draggable).toBe(false);
@@ -205,7 +232,17 @@ describe('ImageCard', () => {
         expect(screen.queryByRole('button', { name: 'Pin to Top' })).toBeNull();
         fireEvent.dragStart(root);
 
-        rerender(<ImageCard image={image({ isDeleted: true, isPinned: true, isFavorite: true })} isSelected={false} isThumbnail onClick={vi.fn()} onToggleSelection={vi.fn()} onToggleFavorite={favorite} onTogglePin={vi.fn()} />);
+        rerender(
+            <ImageCard
+                image={image({ isDeleted: true, isPinned: true, isFavorite: true })}
+                isSelected={false}
+                isThumbnail
+                onClick={vi.fn()}
+                onToggleSelection={vi.fn()}
+                onToggleFavorite={favorite}
+                onTogglePin={vi.fn()}
+            />
+        );
         expect(screen.getByText('Trash')).toBeTruthy();
         expect(screen.getByTitle('Pinned')).toBeTruthy();
         expect(screen.getByRole('img', { name: 'Favorite' })).toBeTruthy();
@@ -218,27 +255,65 @@ describe('ImageCard', () => {
 
     it('uses override, object, hash, and generic model labels in priority order', () => {
         const callbacks = { onClick: vi.fn(), onToggleSelection: vi.fn(), onToggleFavorite: vi.fn() };
-        const { rerender } = render(<ImageCard image={image({ metadata: { ...image().metadata, overrideModel: 'override_model' } })} isSelected={false} {...callbacks} />);
+        const { rerender } = render(
+            <ImageCard
+                image={image({ metadata: { ...image().metadata, overrideModel: 'override_model' } })}
+                isSelected={false}
+                {...callbacks}
+            />
+        );
         expect(screen.getByText('override_model')).toBeTruthy();
 
-        rerender(<ImageCard image={image({ metadata: { ...image().metadata, model: { name: 'object-model' } as unknown as string } })} isSelected={false} {...callbacks} />);
+        rerender(
+            <ImageCard
+                image={image({ metadata: { ...image().metadata, model: { name: 'object-model' } as unknown as string } })}
+                isSelected={false}
+                {...callbacks}
+            />
+        );
         expect(screen.getByText('object-model')).toBeTruthy();
 
-        rerender(<ImageCard image={image({ metadata: { ...image().metadata, model: 'Unknown', modelHash: '1234567890abcdef' } })} isSelected={false} {...callbacks} />);
+        rerender(
+            <ImageCard
+                image={image({ metadata: { ...image().metadata, model: 'Unknown', modelHash: '1234567890abcdef' } })}
+                isSelected={false}
+                {...callbacks}
+            />
+        );
         expect(screen.getByText('Hash: 12345678')).toBeTruthy();
 
-        rerender(<ImageCard image={image({ metadata: { ...image().metadata, model: { name: '' } as unknown as string } })} isSelected={false} {...callbacks} />);
+        rerender(
+            <ImageCard
+                image={image({ metadata: { ...image().metadata, model: { name: '' } as unknown as string } })}
+                isSelected={false}
+                {...callbacks}
+            />
+        );
         expect(screen.getByText('Model')).toBeTruthy();
 
-        rerender(<ImageCard image={image({ metadata: { ...image().metadata, model: null as unknown as string } })} isSelected={false} {...callbacks} />);
+        rerender(
+            <ImageCard
+                image={image({ metadata: { ...image().metadata, model: { name: { key: 'abc' } } as unknown as string } })}
+                isSelected={false}
+                {...callbacks}
+            />
+        );
+        expect(screen.getByText('Model')).toBeTruthy();
+        expect(screen.queryByText(/object Object/)).toBeNull();
+
+        rerender(
+            <ImageCard
+                image={image({ metadata: { ...image().metadata, model: null as unknown as string } })}
+                isSelected={false}
+                {...callbacks}
+            />
+        );
         expect(screen.getByText('Model')).toBeTruthy();
     });
 
     it('labels only known InvokeAI image asset categories', () => {
         const callbacks = { onClick: vi.fn(), onToggleSelection: vi.fn(), onToggleFavorite: vi.fn() };
-        const { rerender } = render(
-            <ImageCard image={image({ invokeImageCategory: ' CONTROL ' })} isSelected={false} {...callbacks} />
-        );
+        const { rerender } = render(<ImageCard image={image({ invokeImageCategory: ' CONTROL ' })} isSelected={false} {...callbacks} />);
 
         const marker = screen.getByText('Asset · Control');
         expect(marker.getAttribute('title')).toBe('InvokeAI image asset category: Control');

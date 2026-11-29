@@ -1301,7 +1301,7 @@ fn update_invoke_collection_ownership_inner(
             }
 
             tx.execute(
-                "UPDATE collections SET name = ?2 WHERE id = ?1",
+                "UPDATE collections SET name = ?2, invoke_name_overridden = 0 WHERE id = ?1",
                 params![collection_id, source_name],
             )
             .map_err(|error| error.to_string())?;
@@ -1513,6 +1513,10 @@ fn migrate_legacy_collections_inner(
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'ambit', ?10)
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
+                invoke_name_overridden = CASE
+                    WHEN collections.source = 'invoke' THEN 1
+                    ELSE collections.invoke_name_overridden
+                END,
                 color = excluded.color,
                 is_archived = excluded.is_archived,
                 is_pinned = excluded.is_pinned,
@@ -1901,6 +1905,61 @@ pub fn get_main_database_url(app: AppHandle) -> Result<String, String> {
     resolve_main_database_url(&app)
 }
 
+/// How many registered schema migrations the SQL plugin will apply when the
+/// frontend next loads the library database. Startup uses it only to choose
+/// honest copy; it never decides whether migrations run.
+#[tauri::command(rename_all = "camelCase")]
+#[specta::specta]
+pub async fn get_pending_migration_count(app: AppHandle) -> Result<u32, String> {
+    let db_path = resolve_db_path(&app)?;
+    let registered: Vec<i64> = crate::db::migrations::init_db()
+        .iter()
+        .filter(|migration| matches!(migration.kind, tauri_plugin_sql::MigrationKind::Up))
+        .map(|migration| migration.version)
+        .collect();
+    tauri::async_runtime::spawn_blocking(move || pending_migration_count(&db_path, &registered))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+/// Counts registered versions without a successful `_sqlx_migrations` row.
+/// A missing database or history table means every migration is pending.
+/// Reads through its own read-only connection.
+fn pending_migration_count(db_path: &Path, registered: &[i64]) -> Result<u32, String> {
+    let all_pending = u32::try_from(registered.len()).map_err(|error| error.to_string())?;
+    if !db_path.exists() {
+        return Ok(all_pending);
+    }
+    let conn = Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|error| error.to_string())?;
+    let has_history: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if !has_history {
+        return Ok(all_pending);
+    }
+    let mut statement = conn
+        .prepare("SELECT version FROM _sqlx_migrations WHERE success = 1")
+        .map_err(|error| error.to_string())?;
+    let applied = statement
+        .query_map([], |row| row.get::<_, i64>(0))
+        .map_err(|error| error.to_string())?
+        .collect::<Result<HashSet<i64>, _>>()
+        .map_err(|error| error.to_string())?;
+    let pending = registered
+        .iter()
+        .filter(|version| !applied.contains(version))
+        .count();
+    u32::try_from(pending).map_err(|error| error.to_string())
+}
+
 #[tauri::command(rename_all = "camelCase")]
 #[specta::specta]
 pub async fn get_db_diagnostics(app: AppHandle) -> Result<DbDiagnostics, String> {
@@ -2225,22 +2284,115 @@ mod tests {
 
     fn apply_all_migrations(conn: &Connection) {
         for migration in init_db() {
-            conn.execute_batch(&migration.sql)
-                .expect("apply migrations");
+            conn.execute_batch(migration.sql).expect("apply migrations");
         }
     }
 
-    fn seed_image(
-        conn: &Connection,
-        id: &str,
-        hash: &str,
+    fn migration_history_db(name: &str, rows: &[(i64, i64)]) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "ambit_pending_migrations_{name}_{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let conn = Connection::open(&path).expect("open history db");
+        conn.execute_batch(
+            "CREATE TABLE _sqlx_migrations (version BIGINT PRIMARY KEY, success BOOLEAN NOT NULL)",
+        )
+        .expect("history table");
+        for (version, success) in rows {
+            conn.execute(
+                "INSERT INTO _sqlx_migrations (version, success) VALUES (?1, ?2)",
+                params![version, success],
+            )
+            .expect("history row");
+        }
+        path
+    }
+
+    // The startup gate only promises "may take longer" when the plugin will
+    // really apply a migration, so every registered version must be compared.
+    #[test]
+    fn pending_migration_count_reports_only_unapplied_versions() {
+        let registered = [1, 2, 3];
+        let applied = migration_history_db("applied", &[(1, 1), (2, 1), (3, 1)]);
+        assert_eq!(super::pending_migration_count(&applied, &registered), Ok(0));
+
+        let missing = migration_history_db("missing", &[(1, 1), (3, 1)]);
+        assert_eq!(super::pending_migration_count(&missing, &registered), Ok(1));
+
+        // A failed row is re-run by the migrator, so it is still pending.
+        let failed = migration_history_db("failed", &[(1, 1), (2, 0), (3, 1)]);
+        assert_eq!(super::pending_migration_count(&failed, &registered), Ok(1));
+    }
+
+    #[test]
+    fn pending_migration_count_treats_new_or_unmigrated_databases_as_pending() {
+        let registered = [1, 2];
+        let absent = std::env::temp_dir().join(format!(
+            "ambit_pending_migrations_absent_{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&absent);
+        assert_eq!(super::pending_migration_count(&absent, &registered), Ok(2));
+        assert!(!absent.exists(), "the check must never create the database");
+
+        let no_history = std::env::temp_dir().join(format!(
+            "ambit_pending_migrations_no_history_{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&no_history);
+        Connection::open(&no_history)
+            .expect("open")
+            .execute_batch("CREATE TABLE images (id TEXT)")
+            .expect("table");
+        assert_eq!(
+            super::pending_migration_count(&no_history, &registered),
+            Ok(2)
+        );
+    }
+
+    #[test]
+    fn pending_migration_count_reports_unreadable_databases_as_errors() {
+        let path = std::env::temp_dir().join(format!(
+            "ambit_pending_migrations_corrupt_{}.db",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"not a sqlite database at all, just bytes").expect("write");
+        assert!(super::pending_migration_count(&path, &[1]).is_err());
+    }
+
+    /// Per-image state `seed_image` writes beyond the id and hash.
+    struct SeedImageState<'a> {
         favorite: bool,
         pinned: bool,
         user_masked: Option<bool>,
-        metadata_json: &str,
-        board_id: Option<&str>,
-        notes: Option<&str>,
-    ) {
+        metadata_json: &'a str,
+        board_id: Option<&'a str>,
+        notes: Option<&'a str>,
+    }
+
+    impl Default for SeedImageState<'_> {
+        fn default() -> Self {
+            Self {
+                favorite: false,
+                pinned: false,
+                user_masked: None,
+                metadata_json: "{}",
+                board_id: None,
+                notes: None,
+            }
+        }
+    }
+
+    fn seed_image(conn: &Connection, id: &str, hash: &str, state: SeedImageState) {
+        let SeedImageState {
+            favorite,
+            pinned,
+            user_masked,
+            metadata_json,
+            board_id,
+            notes,
+        } = state;
         conn.execute(
             "INSERT INTO images (
                 id, path, width, height, file_size, file_hash, timestamp, metadata_json,
@@ -2314,9 +2466,9 @@ mod tests {
     fn file_hash_candidates_include_images_and_videos_with_matching_sizes() {
         let conn = Connection::open_in_memory().expect("in-memory db");
         apply_all_migrations(&conn);
-        seed_image(&conn, "image", "", false, false, None, "{}", None, None);
-        seed_image(&conn, "video", "", false, false, None, "{}", None, None);
-        seed_image(&conn, "unique", "", false, false, None, "{}", None, None);
+        seed_image(&conn, "image", "", SeedImageState::default());
+        seed_image(&conn, "video", "", SeedImageState::default());
+        seed_image(&conn, "unique", "", SeedImageState::default());
         conn.execute(
             "UPDATE images
              SET media_type = 'video', duration_ms = 1000, video_codec = 'h264',
@@ -2376,12 +2528,14 @@ mod tests {
             &conn,
             "C:/library/image.png",
             "hash",
-            true,
-            true,
-            Some(false),
-            metadata,
-            Some("board-a"),
-            Some("notes"),
+            SeedImageState {
+                favorite: true,
+                pinned: true,
+                user_masked: Some(false),
+                metadata_json: metadata,
+                board_id: Some("board-a"),
+                notes: Some("notes"),
+            },
         );
         conn.execute(
             "UPDATE images SET parser_version = 17 WHERE id = 'C:/library/image.png'",
@@ -2442,6 +2596,10 @@ mod tests {
         ] {
             assert_eq!(table_count(&conn, table), 1, "restored {table}");
         }
+        #[allow(
+            clippy::type_complexity,
+            reason = "the tuple mirrors the SELECT row it reads"
+        )]
         let restored_state: (
             i64,
             i64,
@@ -2511,12 +2669,13 @@ mod tests {
                 &conn,
                 id,
                 "video-hash",
-                true,
-                true,
-                Some(true),
-                "{}",
-                None,
-                Some("video notes"),
+                SeedImageState {
+                    favorite: true,
+                    pinned: true,
+                    user_masked: Some(true),
+                    notes: Some("video notes"),
+                    ..SeedImageState::default()
+                },
             );
             conn.execute(
                 "UPDATE images
@@ -2626,7 +2785,7 @@ mod tests {
     fn legacy_removed_rows_restore_as_needing_reparse() {
         let conn = Connection::open_in_memory().expect("in-memory db");
         apply_all_migrations(&conn);
-        seed_image(&conn, "image", "hash", false, false, None, "{}", None, None);
+        seed_image(&conn, "image", "hash", SeedImageState::default());
         remove_images_from_library_inner(&conn, &["image".to_string()]).unwrap();
         conn.execute(
             "UPDATE removed_images SET file_hash = NULL, parser_version = NULL WHERE id = 'image'",
@@ -2650,7 +2809,7 @@ mod tests {
     fn removed_lifecycle_rolls_back_tombstone_when_active_delete_fails() {
         let conn = Connection::open_in_memory().expect("in-memory db");
         apply_all_migrations(&conn);
-        seed_image(&conn, "image", "hash", false, false, None, "{}", None, None);
+        seed_image(&conn, "image", "hash", SeedImageState::default());
         conn.execute_batch(
             "CREATE TRIGGER block_image_delete BEFORE DELETE ON images
              BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
@@ -2669,7 +2828,7 @@ mod tests {
     fn restore_keeps_image_when_legacy_membership_json_is_malformed() {
         let conn = Connection::open_in_memory().expect("in-memory db");
         apply_all_migrations(&conn);
-        seed_image(&conn, "image", "hash", false, false, None, "{}", None, None);
+        seed_image(&conn, "image", "hash", SeedImageState::default());
         remove_images_from_library_inner(&conn, &["image".to_string()]).unwrap();
         conn.execute(
             "UPDATE removed_images SET collection_ids_json = '{' WHERE id = 'image'",
@@ -2695,23 +2854,13 @@ mod tests {
             &conn,
             "source-image",
             "source-hash",
-            false,
-            false,
-            None,
-            "{}",
-            None,
-            None,
+            SeedImageState::default(),
         );
         seed_image(
             &conn,
             "added-image",
             "added-hash",
-            false,
-            false,
-            None,
-            "{}",
-            None,
-            None,
+            SeedImageState::default(),
         );
         conn.execute_batch(
             "UPDATE images
@@ -2767,7 +2916,7 @@ mod tests {
     fn collection_move_is_atomic_and_preserves_hybrid_exclusion_semantics() {
         let conn = Connection::open_in_memory().expect("in-memory db");
         apply_all_migrations(&conn);
-        seed_image(&conn, "image", "hash", false, false, None, "{}", None, None);
+        seed_image(&conn, "image", "hash", SeedImageState::default());
         conn.execute(
             r#"INSERT INTO collections (
                 id, name, created_at, filter_state, manual_exclusions,
@@ -2838,7 +2987,7 @@ mod tests {
         let conn = Connection::open_in_memory().expect("in-memory db");
         apply_all_migrations(&conn);
         activate_test_owner_scope(&conn, "owner", Some("owner-a"));
-        seed_image(&conn, "image", "hash", false, false, None, "{}", None, None);
+        seed_image(&conn, "image", "hash", SeedImageState::default());
         conn.execute_batch(
             "UPDATE images
              SET invoke_source_id = 'invoke.db', invoke_owner_id = 'owner-a',
@@ -2891,28 +3040,8 @@ mod tests {
         let conn = Connection::open_in_memory().expect("in-memory db");
         apply_all_migrations(&conn);
         activate_test_owner_scope(&conn, "owner", Some("owner-a"));
-        seed_image(
-            &conn,
-            "source-image",
-            "source",
-            false,
-            false,
-            None,
-            "{}",
-            None,
-            None,
-        );
-        seed_image(
-            &conn,
-            "local-image",
-            "local",
-            false,
-            false,
-            None,
-            "{}",
-            None,
-            None,
-        );
+        seed_image(&conn, "source-image", "source", SeedImageState::default());
+        seed_image(&conn, "local-image", "local", SeedImageState::default());
         conn.execute_batch(
             "UPDATE images
              SET invoke_source_id = 'invoke.db', invoke_owner_id = 'owner-a',
@@ -2936,12 +3065,22 @@ mod tests {
         )
         .expect("seed local overrides");
 
+        conn.execute("UPDATE collections SET invoke_name_overridden=1,color='red',is_pinned=1,is_archived=1,invoke_suppressed=1,custom_thumbnail='keep.png' WHERE id='board'", []).unwrap();
+
         update_invoke_collection_ownership_inner(
             &conn,
             "board",
             InvokeCollectionOwnershipAction::Reset,
         )
         .expect("reset local overrides");
+        let presentation: (i64,String,i64,i64,i64,String) = conn.query_row(
+            "SELECT invoke_name_overridden,color,is_pinned,is_archived,invoke_suppressed,custom_thumbnail FROM collections WHERE id='board'",
+            [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?))).unwrap();
+        assert_eq!(
+            presentation,
+            (0, "red".into(), 1, 1, 1, "keep.png".into()),
+            "reset clears rename intent while preserving local presentation and suppression"
+        );
         let reset_state: (String, i64, i64, String) = conn
             .query_row(
                 "SELECT collections.name,
@@ -2997,21 +3136,42 @@ mod tests {
     }
 
     #[test]
+    fn invoke_collection_reset_rolls_back_name_intent_when_overlay_clear_fails() {
+        let conn = Connection::open_in_memory().unwrap();
+        apply_all_migrations(&conn);
+        activate_test_owner_scope(&conn, "all", None);
+        conn.execute_batch("INSERT INTO collections (id,name,created_at,source,invoke_source_id,invoke_source_name,invoke_name_overridden)
+            VALUES ('board','Local',1,'invoke','invoke.db','Source',1);
+            INSERT INTO invoke_board_membership_exclusions VALUES ('board','image.png');
+            CREATE TRIGGER reject_overlay_clear BEFORE DELETE ON invoke_board_membership_exclusions
+            BEGIN SELECT RAISE(ABORT,'blocked overlay clear'); END;").unwrap();
+        let error = update_invoke_collection_ownership_inner(
+            &conn,
+            "board",
+            InvokeCollectionOwnershipAction::Reset,
+        )
+        .unwrap_err();
+        assert!(error.contains("blocked overlay clear"));
+        let state: (String, i64) = conn
+            .query_row(
+                "SELECT name,invoke_name_overridden FROM collections WHERE id='board'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            state,
+            ("Local".into(), 1),
+            "name restoration and rename intent clear must commit with overlays"
+        );
+    }
+
+    #[test]
     fn invoke_collection_reset_restores_owned_images_in_unowned_boards_for_all_users() {
         let conn = Connection::open_in_memory().expect("in-memory db");
         apply_all_migrations(&conn);
         activate_test_owner_scope(&conn, "all", None);
-        seed_image(
-            &conn,
-            "owned-image",
-            "source",
-            false,
-            false,
-            None,
-            "{}",
-            None,
-            None,
-        );
+        seed_image(&conn, "owned-image", "source", SeedImageState::default());
         conn.execute_batch(
             "UPDATE images
              SET invoke_source_id = 'invoke.db', invoke_owner_id = 'owner-a',
@@ -3054,7 +3214,7 @@ mod tests {
     fn collection_move_rolls_back_source_changes_when_target_insert_fails() {
         let conn = Connection::open_in_memory().expect("in-memory db");
         apply_all_migrations(&conn);
-        seed_image(&conn, "image", "hash", false, false, None, "{}", None, None);
+        seed_image(&conn, "image", "hash", SeedImageState::default());
         conn.execute(
             r#"INSERT INTO collections (id, name, created_at, filter_state, manual_exclusions)
              VALUES ('source', 'Source', 1, NULL, NULL),
@@ -3121,23 +3281,25 @@ mod tests {
             &conn,
             "keeper",
             "same-hash",
-            false,
-            false,
-            None,
-            r#"{"positivePrompt":"keeper metadata"}"#,
-            Some("keeper-board"),
-            Some("keeper notes"),
+            SeedImageState {
+                metadata_json: r#"{"positivePrompt":"keeper metadata"}"#,
+                board_id: Some("keeper-board"),
+                notes: Some("keeper notes"),
+                ..SeedImageState::default()
+            },
         );
         seed_image(
             &conn,
             "favorite-copy",
             "same-hash",
-            true,
-            false,
-            Some(true),
-            r#"{"positivePrompt":"removed metadata"}"#,
-            Some("removed-board"),
-            Some("removed notes"),
+            SeedImageState {
+                favorite: true,
+                user_masked: Some(true),
+                metadata_json: r#"{"positivePrompt":"removed metadata"}"#,
+                board_id: Some("removed-board"),
+                notes: Some("removed notes"),
+                ..SeedImageState::default()
+            },
         );
         conn.execute(
             "UPDATE images
@@ -3157,12 +3319,11 @@ mod tests {
             &conn,
             "pinned-copy",
             "same-hash",
-            false,
-            true,
-            Some(true),
-            "{}",
-            None,
-            None,
+            SeedImageState {
+                pinned: true,
+                user_masked: Some(true),
+                ..SeedImageState::default()
+            },
         );
         conn.execute(
             "INSERT INTO collections (id, name, created_at, custom_thumbnail)
@@ -3255,6 +3416,10 @@ mod tests {
             .unwrap();
         assert_eq!(custom_thumbnail, "keeper");
 
+        #[allow(
+            clippy::type_complexity,
+            reason = "the tuple mirrors the SELECT row it reads"
+        )]
         let removed: (
             String,
             Option<String>,
@@ -3323,7 +3488,7 @@ mod tests {
     fn native_remove_restore_preserves_photo_classification_and_orientation_state() {
         let conn = Connection::open_in_memory().expect("in-memory db");
         apply_all_migrations(&conn);
-        seed_image(&conn, "photo", "hash", false, false, None, "{}", None, None);
+        seed_image(&conn, "photo", "hash", SeedImageState::default());
         conn.execute_batch(
             "UPDATE images SET detected_source_kind = 'photograph',
                 source_kind_override = 'other', source_kind = 'other',
@@ -3358,28 +3523,8 @@ mod tests {
     fn exact_duplicate_resolution_preserves_invoke_source_facts_in_removed_state() {
         let conn = Connection::open_in_memory().expect("in-memory db");
         apply_all_migrations(&conn);
-        seed_image(
-            &conn,
-            "keeper",
-            "same-hash",
-            false,
-            false,
-            None,
-            "{}",
-            None,
-            None,
-        );
-        seed_image(
-            &conn,
-            "invoke-copy",
-            "same-hash",
-            false,
-            false,
-            None,
-            "{}",
-            None,
-            None,
-        );
+        seed_image(&conn, "keeper", "same-hash", SeedImageState::default());
+        seed_image(&conn, "invoke-copy", "same-hash", SeedImageState::default());
         conn.execute(
             "UPDATE images
              SET invoke_image_name = 'control.png',
@@ -3433,28 +3578,8 @@ mod tests {
     fn exact_duplicate_resolution_rejects_owner_hidden_rows() {
         let conn = Connection::open_in_memory().expect("in-memory db");
         apply_all_migrations(&conn);
-        seed_image(
-            &conn,
-            "keeper",
-            "same-hash",
-            false,
-            false,
-            None,
-            "{}",
-            None,
-            None,
-        );
-        seed_image(
-            &conn,
-            "hidden-copy",
-            "same-hash",
-            false,
-            false,
-            None,
-            "{}",
-            None,
-            None,
-        );
+        seed_image(&conn, "keeper", "same-hash", SeedImageState::default());
+        seed_image(&conn, "hidden-copy", "same-hash", SeedImageState::default());
         conn.execute(
             "UPDATE images SET invoke_scope_hidden = 1 WHERE id = 'hidden-copy'",
             [],
@@ -3485,30 +3610,24 @@ mod tests {
     fn exact_duplicate_resolution_keeps_automatic_mask_when_removed_overrides_conflict() {
         let conn = Connection::open_in_memory().expect("in-memory db");
         apply_all_migrations(&conn);
-        seed_image(
-            &conn, "keeper", "hash", false, false, None, "{}", None, None,
-        );
+        seed_image(&conn, "keeper", "hash", SeedImageState::default());
         seed_image(
             &conn,
             "masked",
             "hash",
-            false,
-            false,
-            Some(true),
-            "{}",
-            None,
-            None,
+            SeedImageState {
+                user_masked: Some(true),
+                ..SeedImageState::default()
+            },
         );
         seed_image(
             &conn,
             "unmasked",
             "hash",
-            false,
-            false,
-            Some(false),
-            "{}",
-            None,
-            None,
+            SeedImageState {
+                user_masked: Some(false),
+                ..SeedImageState::default()
+            },
         );
 
         let result = resolve_exact_duplicate_groups_inner(
@@ -3527,26 +3646,10 @@ mod tests {
     fn exact_duplicate_resolution_rolls_back_the_batch_when_any_group_is_stale() {
         let conn = Connection::open_in_memory().expect("in-memory db");
         apply_all_migrations(&conn);
-        seed_image(
-            &conn, "keep-a", "hash-a", false, false, None, "{}", None, None,
-        );
-        seed_image(
-            &conn, "remove-a", "hash-a", false, false, None, "{}", None, None,
-        );
-        seed_image(
-            &conn, "keep-b", "hash-b", false, false, None, "{}", None, None,
-        );
-        seed_image(
-            &conn,
-            "remove-b",
-            "changed-hash",
-            false,
-            false,
-            None,
-            "{}",
-            None,
-            None,
-        );
+        seed_image(&conn, "keep-a", "hash-a", SeedImageState::default());
+        seed_image(&conn, "remove-a", "hash-a", SeedImageState::default());
+        seed_image(&conn, "keep-b", "hash-b", SeedImageState::default());
+        seed_image(&conn, "remove-b", "changed-hash", SeedImageState::default());
 
         let error = resolve_exact_duplicate_groups_inner(
             &conn,
@@ -3579,28 +3682,8 @@ mod tests {
         let conn = Connection::open_in_memory().expect("in-memory db");
         apply_all_migrations(&conn);
         activate_test_owner_scope(&conn, "all", None);
-        seed_image(
-            &conn,
-            "owner-a-image",
-            "a",
-            false,
-            false,
-            None,
-            "{}",
-            None,
-            None,
-        );
-        seed_image(
-            &conn,
-            "owner-b-image",
-            "b",
-            false,
-            false,
-            None,
-            "{}",
-            None,
-            None,
-        );
+        seed_image(&conn, "owner-a-image", "a", SeedImageState::default());
+        seed_image(&conn, "owner-b-image", "b", SeedImageState::default());
         conn.execute_batch(
             "UPDATE images SET invoke_source_id = 'invoke.db', invoke_owner_id = 'owner-a'
              WHERE id = 'owner-a-image';
@@ -3631,28 +3714,8 @@ mod tests {
         let conn = Connection::open_in_memory().expect("in-memory db");
         apply_all_migrations(&conn);
         activate_test_owner_scope(&conn, "all", None);
-        seed_image(
-            &conn,
-            "owner-a-image",
-            "a",
-            false,
-            false,
-            None,
-            "{}",
-            None,
-            None,
-        );
-        seed_image(
-            &conn,
-            "owner-b-image",
-            "b",
-            false,
-            false,
-            None,
-            "{}",
-            None,
-            None,
-        );
+        seed_image(&conn, "owner-a-image", "a", SeedImageState::default());
+        seed_image(&conn, "owner-b-image", "b", SeedImageState::default());
         conn.execute_batch(
             "UPDATE images SET invoke_source_id = 'invoke.db', invoke_owner_id = 'owner-a'
              WHERE id = 'owner-a-image';
@@ -3747,12 +3810,7 @@ mod tests {
             &conn,
             "thumbnail-image",
             "thumbnail-hash",
-            false,
-            false,
-            None,
-            "{}",
-            None,
-            None,
+            SeedImageState::default(),
         );
         conn.execute_batch(
             "UPDATE images
@@ -3793,24 +3851,9 @@ mod tests {
             &conn,
             "existing-member",
             "existing",
-            false,
-            false,
-            None,
-            "{}",
-            None,
-            None,
+            SeedImageState::default(),
         );
-        seed_image(
-            &conn,
-            "hidden-member",
-            "hidden",
-            false,
-            false,
-            None,
-            "{}",
-            None,
-            None,
-        );
+        seed_image(&conn, "hidden-member", "hidden", SeedImageState::default());
         conn.execute_batch(
             "UPDATE images
              SET invoke_source_id = 'invoke.db', invoke_owner_id = 'owner-b'
@@ -3891,6 +3934,17 @@ mod tests {
             )
             .expect("membership count");
         assert_eq!(membership_count, 1);
+        let overridden: i64 = conn
+            .query_row(
+                "SELECT invoke_name_overridden FROM collections WHERE id='hidden-collection'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            overridden, 1,
+            "legacy imports into Invoke boards retain rename intent through receipts and retries"
+        );
     }
 
     #[test]

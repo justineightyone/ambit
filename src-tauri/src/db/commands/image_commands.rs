@@ -3,7 +3,7 @@ use crate::db::facets::FacetResourceTouches;
 use crate::db::ImageRecord;
 use crate::metadata::photo::SourceKind;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tauri::AppHandle;
@@ -29,6 +29,8 @@ END";
 struct ScopedBusyTimeout<'connection> {
     conn: &'connection Connection,
     previous_timeout: std::time::Duration,
+    // Ends with the guard, which the caller keeps for as long as its transaction (#464).
+    _hold: Option<crate::db::write_hold::WriteHold>,
 }
 
 impl Drop for ScopedBusyTimeout<'_> {
@@ -54,9 +56,10 @@ fn begin_owner_preparation_transaction_with_timeout<'connection>(
         .map_err(|error| error.to_string())?;
     conn.busy_timeout(timeout)
         .map_err(|error| error.to_string())?;
-    let scoped_timeout = ScopedBusyTimeout {
+    let mut scoped_timeout = ScopedBusyTimeout {
         conn,
         previous_timeout: std::time::Duration::from_millis(previous_timeout_ms),
+        _hold: None,
     };
     let transaction_entry_started = Instant::now();
     let transaction = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(|error| {
@@ -77,6 +80,7 @@ fn begin_owner_preparation_transaction_with_timeout<'connection>(
         "[DB] owner preparation transaction entry succeeded operation={operation} database_role=ambit_local sqlite_extended_code=0 wait_ms={}",
         transaction_entry_started.elapsed().as_millis()
     );
+    scoped_timeout._hold = Some(crate::db::write_hold::WriteHold::begin(operation));
 
     Ok((scoped_timeout, transaction))
 }
@@ -203,6 +207,8 @@ pub struct InvokeBoardSnapshotInput {
     pub memberships: Vec<InvokeBoardSnapshotMembership>,
     pub reconcile_memberships: bool,
     pub delete_missing_collections: bool,
+    #[serde(default)]
+    pub ownership_only: bool,
 }
 
 #[derive(serde::Serialize, specta::Type, Debug, Clone, Default, PartialEq, Eq)]
@@ -317,6 +323,10 @@ pub struct FacetScopeCacheStatus {
 
 #[derive(serde::Deserialize, serde::Serialize, specta::Type, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+#[allow(
+    clippy::enum_variant_names,
+    reason = "variant names are the serde and Specta wire names"
+)]
 pub enum InvokeImageReferenceRole {
     InitImage,
     ControlnetImage,
@@ -410,6 +420,7 @@ pub fn refresh_privacy_mask_index_for_conn(
     }
 
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let _hold = crate::db::write_hold::WriteHold::begin("privacy.refresh_mask_index");
     tx.execute("DELETE FROM privacy_mask_keywords", [])
         .map_err(|e| e.to_string())?;
 
@@ -448,21 +459,30 @@ pub fn refresh_privacy_mask_index_for_conn(
     })
 }
 
-fn valid_active_replacement_ids(
+const ACTIVE_REPLACEMENT_CHUNK: usize = 500;
+
+fn active_replacement_paths_sql(id_count: usize) -> String {
+    let placeholders = vec!["?"; id_count].join(", ");
+    // `+` keeps the planner off idx_images_thumbnail_source: nearly every row is 'ambit', so that
+    // index scans the whole library for each chunk, and this read runs under the write lock (#602).
+    format!(
+        "SELECT id, thumbnail_path
+         FROM images
+         WHERE +thumbnail_source = 'ambit'
+           AND LOWER(thumbnail_path) LIKE '%.replacement.webp'
+           AND id IN ({placeholders})"
+    )
+}
+
+/// The batch's rows whose active thumbnail is an Ambit replacement, as id → thumbnail path.
+fn active_replacement_paths(
     conn: &Connection,
     images: &[ImageRecord],
-) -> Result<BTreeSet<String>, String> {
-    let mut valid_ids = BTreeSet::new();
+) -> Result<BTreeMap<String, String>, String> {
+    let mut paths = BTreeMap::new();
 
-    for chunk in images.chunks(500) {
-        let placeholders = vec!["?"; chunk.len()].join(", ");
-        let query = format!(
-            "SELECT id, thumbnail_path
-             FROM images
-             WHERE thumbnail_source = 'ambit'
-               AND LOWER(thumbnail_path) LIKE '%.replacement.webp'
-               AND id IN ({placeholders})"
-        );
+    for chunk in images.chunks(ACTIVE_REPLACEMENT_CHUNK) {
+        let query = active_replacement_paths_sql(chunk.len());
         let ids = chunk
             .iter()
             .map(|image| image.id.as_str())
@@ -476,45 +496,95 @@ fn valid_active_replacement_ids(
 
         for row in rows {
             let (id, path) = row.map_err(|error| error.to_string())?;
-            let Ok(file) = std::fs::File::open(path) else {
-                continue;
-            };
-            // Only preserve decodable generated thumbnails, not merely readable files.
-            // Bound validation to the 512px repair output and a small encoded file.
-            const MAX_THUMBNAIL_BYTES: u64 = 4 * 1024 * 1024;
-            if !file.metadata().is_ok_and(|metadata| {
-                metadata.is_file() && (1..=MAX_THUMBNAIL_BYTES).contains(&metadata.len())
-            }) {
-                continue;
-            }
-            let mut reader = image::ImageReader::with_format(
-                std::io::BufReader::new(file),
-                image::ImageFormat::WebP,
-            );
-            let mut limits = image::Limits::default();
-            limits.max_image_width = Some(512);
-            limits.max_image_height = Some(512);
-            limits.max_alloc = Some(MAX_THUMBNAIL_BYTES);
-            reader.limits(limits);
-            if reader.decode().is_ok() {
-                valid_ids.insert(id);
-            }
+            paths.insert(id, path);
         }
     }
 
-    Ok(valid_ids)
+    Ok(paths)
+}
+
+fn is_decodable_replacement_thumbnail(path: &str) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    // Only preserve decodable generated thumbnails, not merely readable files.
+    // Bound validation to the 512px repair output and a small encoded file.
+    const MAX_THUMBNAIL_BYTES: u64 = 4 * 1024 * 1024;
+    if !file.metadata().is_ok_and(|metadata| {
+        metadata.is_file() && (1..=MAX_THUMBNAIL_BYTES).contains(&metadata.len())
+    }) {
+        return false;
+    }
+    let mut reader =
+        image::ImageReader::with_format(std::io::BufReader::new(file), image::ImageFormat::WebP);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(512);
+    limits.max_image_height = Some(512);
+    limits.max_alloc = Some(MAX_THUMBNAIL_BYTES);
+    reader.limits(limits);
+    reader.decode().is_ok()
+}
+
+/// Decodes the batch's replacement thumbnails before the write transaction opens, so the decode
+/// does not hold SQLite's write lock (#602). Returns id → path for each decodable one.
+fn decodable_replacement_paths(
+    conn: &Connection,
+    images: &[ImageRecord],
+) -> Result<BTreeMap<String, String>, String> {
+    let mut paths = active_replacement_paths(conn, images)?;
+    paths.retain(|_, path| is_decodable_replacement_thumbnail(path));
+    Ok(paths)
+}
+
+/// Runs inside the write transaction. A replacement path that still matches the one decoded before
+/// the transaction is trusted; any other (changed, or added since that read) is decoded here.
+fn valid_active_replacement_ids(
+    tx: &Connection,
+    images: &[ImageRecord],
+    decoded_before_transaction: &BTreeMap<String, String>,
+) -> Result<BTreeSet<String>, String> {
+    Ok(active_replacement_paths(tx, images)?
+        .into_iter()
+        .filter(|(id, path)| {
+            decoded_before_transaction.get(id) == Some(path)
+                || is_decodable_replacement_thumbnail(path)
+        })
+        .map(|(id, _)| id)
+        .collect())
 }
 
 fn save_images_batch_inner(
     conn: &rusqlite::Connection,
     images: &[ImageRecord],
 ) -> Result<usize, String> {
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let decoded_replacements = decodable_replacement_paths(conn, images)?;
+    save_images_batch_with_decoded_replacements(conn, images, &decoded_replacements)
+}
+
+fn save_images_batch_with_decoded_replacements(
+    conn: &rusqlite::Connection,
+    images: &[ImageRecord],
+    decoded_replacements: &BTreeMap<String, String>,
+) -> Result<usize, String> {
+    // Immediate: a deferred transaction that reads first cannot wait on the busy timeout when it
+    // upgrades to a write, so it failed at once while another connection held the lock (#602).
+    let entry_started = Instant::now();
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(|error| {
+        log::warn!(
+            "[DB] image batch transaction entry failed sqlite_extended_code={} wait_ms={} records={}",
+            sqlite_extended_code(&error),
+            entry_started.elapsed().as_millis(),
+            images.len()
+        );
+        error.to_string()
+    })?;
+    let _hold = crate::db::write_hold::WriteHold::begin("images.save_batch");
 
     {
         use crate::{db::reparse::CURRENT_PHOTO_REFRESH_VERSION, metadata::CURRENT_PARSER_VERSION};
 
-        let valid_replacement_ids = valid_active_replacement_ids(&tx, images)?;
+        let valid_replacement_ids =
+            valid_active_replacement_ids(&tx, images, decoded_replacements)?;
         let invoke_source_path_matches_scope =
             literal_invoke_images_prefix_sql("?2", "scope.images_root");
         let preserve_active_replacement_sql = "images.thumbnail_source = 'ambit'
@@ -906,6 +976,7 @@ fn reconcile_invoke_image_sources_inner(
     updates: &[InvokeImageSourceUpdate],
 ) -> Result<InvokeImageSourceReconcileResult, String> {
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let _hold = crate::db::write_hold::WriteHold::begin("invoke.reconcile_image_sources");
     let mut result = InvokeImageSourceReconcileResult::default();
 
     {
@@ -951,6 +1022,58 @@ fn reconcile_invoke_image_sources_inner(
     Ok(result)
 }
 
+/// How the owner inventory finds a source's rows. Windows compares the spelled path folded.
+fn invoke_source_match_sql() -> &'static str {
+    if cfg!(windows) {
+        "LOWER(RTRIM(REPLACE(invoke_source_id, '\\', '/'), '/')) = LOWER(?1)"
+    } else {
+        "invoke_source_id = ?1"
+    }
+}
+
+/// The reads and the write of one table's owner inventory (#568). Each read is answered from an
+/// index, so no row's wide columns are read; the write names the rows that change by rowid.
+///
+/// - `current`: every row of the source with its stored owner, from
+///   `idx_images_invoke_source_owner` (`idx_removed_images_invoke_source_owner` for removed rows).
+/// - `target`: the inventory's owner for each row it names, found through the unique `id` index.
+/// - `update`: rewrites only the rows whose stored owner differs from the target. A row of the
+///   source that the inventory does not name gets `NULL`, as before.
+struct OwnerInventorySql {
+    current: String,
+    target: String,
+    update: String,
+}
+
+fn owner_inventory_sql(table: &str) -> OwnerInventorySql {
+    OwnerInventorySql {
+        current: format!(
+            "INSERT INTO temp_invoke_owner_current (rid, owner_id)
+             SELECT rowid, invoke_owner_id FROM {table} WHERE {}",
+            invoke_source_match_sql()
+        ),
+        target: format!(
+            "INSERT INTO temp_invoke_owner_target (rid, owner_id)
+             SELECT image.rowid, inventory.owner_id
+             FROM temp_invoke_owner_inventory inventory
+             JOIN {table} image ON image.id = inventory.id"
+        ),
+        update: format!(
+            "UPDATE {table}
+             SET invoke_owner_id = (
+                 SELECT target.owner_id FROM temp_invoke_owner_target target
+                 WHERE target.rid = {table}.rowid
+             )
+             WHERE rowid IN (
+                 SELECT current.rid
+                 FROM temp_invoke_owner_current current
+                 LEFT JOIN temp_invoke_owner_target target ON target.rid = current.rid
+                 WHERE current.owner_id IS NOT target.owner_id
+             )"
+        ),
+    }
+}
+
 fn reconcile_invoke_owner_inventory_inner(
     conn: &rusqlite::Connection,
     input: &InvokeImageOwnerInventoryInput,
@@ -960,76 +1083,85 @@ fn reconcile_invoke_owner_inventory_inner(
         return Err("InvokeAI database path is required".to_string());
     }
 
-    let tx = conn
-        .unchecked_transaction()
+    // The inventory goes into a temp table first. That touches no table of the library, so it
+    // takes no write lock and holds none while the 150k-row insert runs.
+    {
+        let fill = conn
+            .unchecked_transaction()
+            .map_err(|error| error.to_string())?;
+        fill.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS temp_invoke_owner_inventory (
+                 id TEXT PRIMARY KEY,
+                 owner_id TEXT
+             );
+             DELETE FROM temp_invoke_owner_inventory;",
+        )
         .map_err(|error| error.to_string())?;
+        {
+            let mut insert = fill
+                .prepare_cached(
+                    "INSERT INTO temp_invoke_owner_inventory (id, owner_id)
+                     VALUES (?1, ?2)
+                     ON CONFLICT(id) DO UPDATE SET
+                         owner_id = CASE
+                             WHEN temp_invoke_owner_inventory.owner_id IS excluded.owner_id
+                             THEN excluded.owner_id
+                             ELSE NULL
+                         END",
+                )
+                .map_err(|error| error.to_string())?;
+            for item in &input.images {
+                let id = item.id.trim();
+                if id.is_empty() {
+                    return Err("InvokeAI owner inventory paths cannot be empty".to_string());
+                }
+                insert
+                    .execute(params![
+                        id,
+                        item.invoke_owner_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                    ])
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        fill.commit().map_err(|error| error.to_string())?;
+    }
+
+    // IMMEDIATE: the reads below come before the writes, so a deferred transaction could fail at
+    // its first write when another connection committed in between, without waiting for the lock.
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+        .map_err(|error| error.to_string())?;
+    let _hold = crate::db::write_hold::WriteHold::begin("invoke.reconcile_owner_inventory");
     tx.execute_batch(
-        "CREATE TEMP TABLE IF NOT EXISTS temp_invoke_owner_inventory (
-             id TEXT PRIMARY KEY,
+        "CREATE TEMP TABLE IF NOT EXISTS temp_invoke_owner_current (
+             rid INTEGER PRIMARY KEY,
              owner_id TEXT
          );
-         DELETE FROM temp_invoke_owner_inventory;",
+         CREATE TEMP TABLE IF NOT EXISTS temp_invoke_owner_target (
+             rid INTEGER PRIMARY KEY,
+             owner_id TEXT
+         );",
     )
     .map_err(|error| error.to_string())?;
 
-    {
-        let mut insert = tx
-            .prepare_cached(
-                "INSERT INTO temp_invoke_owner_inventory (id, owner_id)
-                 VALUES (?1, ?2)
-                 ON CONFLICT(id) DO UPDATE SET
-                     owner_id = CASE
-                         WHEN temp_invoke_owner_inventory.owner_id IS excluded.owner_id
-                         THEN excluded.owner_id
-                         ELSE NULL
-                     END",
-            )
-            .map_err(|error| error.to_string())?;
-        for item in &input.images {
-            let id = item.id.trim();
-            if id.is_empty() {
-                return Err("InvokeAI owner inventory paths cannot be empty".to_string());
-            }
-            insert
-                .execute(params![
-                    id,
-                    item.invoke_owner_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty())
-                ])
-                .map_err(|error| error.to_string())?;
-        }
-    }
-
-    let source_match = if cfg!(windows) {
-        "LOWER(RTRIM(REPLACE(invoke_source_id, '\\', '/'), '/')) = LOWER(?1)"
-    } else {
-        "invoke_source_id = ?1"
-    };
     let mut result = InvokeImageSourceReconcileResult::default();
     for (table, count) in [
         ("images", &mut result.active_updated),
         ("removed_images", &mut result.removed_updated),
     ] {
+        let sql = owner_inventory_sql(table);
+        tx.execute_batch(
+            "DELETE FROM temp_invoke_owner_current; DELETE FROM temp_invoke_owner_target;",
+        )
+        .map_err(|error| error.to_string())?;
+        tx.execute(&sql.current, [&db_path])
+            .map_err(|error| error.to_string())?;
+        tx.execute(&sql.target, [])
+            .map_err(|error| error.to_string())?;
         *count = tx
-            .execute(
-                &format!(
-                    "UPDATE {table}
-                     SET invoke_owner_id = (
-                         SELECT inventory.owner_id
-                         FROM temp_invoke_owner_inventory inventory
-                         WHERE inventory.id = {table}.id
-                     )
-                     WHERE {source_match}
-                       AND invoke_owner_id IS NOT (
-                           SELECT inventory.owner_id
-                           FROM temp_invoke_owner_inventory inventory
-                           WHERE inventory.id = {table}.id
-                       )"
-                ),
-                [&db_path],
-            )
+            .execute(&sql.update, [])
             .map_err(|error| error.to_string())?;
     }
 
@@ -1335,10 +1467,25 @@ fn read_scope_cache_status(
     Ok(state.unwrap_or_default())
 }
 
+/// `stale_claims_for` is this page's claim session. A `building` claim left by another
+/// session (a reload, a crash or a quit mid-repair) then plans like `dirty`: commit is
+/// the only thing that clears dirty items, so they still list everything changed since
+/// the last built snapshot. Every caller that gets a selective plan must start from that
+/// snapshot: the owner-scope gate restores it, and the claim plans with the same session,
+/// so the two always agree.
+/// A full rebuild of a user's view costs minutes, so the log says why one was planned (#530).
+/// The scope key holds local paths and owner ids, so it stays out of the log; the startup
+/// journal's timing shows which switch it was.
+fn full_scope_cache_repair(reason: &str) -> Result<InvokeScopeCacheRepairPlan, String> {
+    log::info!("[OwnerCache] the view needs a full rebuild: {reason}");
+    Ok(InvokeScopeCacheRepairPlan::default())
+}
+
 fn read_scope_cache_repair_plan(
     conn: &Connection,
     scope_key: &str,
     status: &FacetScopeCacheStatus,
+    stale_claims_for: Option<&str>,
 ) -> Result<InvokeScopeCacheRepairPlan, String> {
     if status.state == FacetScopeCacheState::Ready
         && status.built_generation == Some(status.generation)
@@ -1348,8 +1495,34 @@ fn read_scope_cache_repair_plan(
             ..Default::default()
         });
     }
-    if status.state != FacetScopeCacheState::Dirty || status.built_generation.is_none() {
-        return Ok(InvokeScopeCacheRepairPlan::default());
+    let plans_like_dirty = match (status.state, stale_claims_for) {
+        (FacetScopeCacheState::Dirty, _) => true,
+        // Without a snapshot there is nothing to repair selectively.
+        (FacetScopeCacheState::Building, Some(session_id)) if status.facet_count > 0 => {
+            let claim_session: Option<String> = conn
+                .query_row(
+                    "SELECT build_session_id FROM invoke_scope_cache_state WHERE scope_key = ?1",
+                    [scope_key],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?
+                .flatten();
+            claim_session.as_deref() != Some(session_id)
+        }
+        _ => false,
+    };
+    if status.built_generation.is_none() {
+        return full_scope_cache_repair("it was never built");
+    }
+    if !plans_like_dirty {
+        return full_scope_cache_repair(match status.state {
+            FacetScopeCacheState::Building if status.facet_count == 0 => {
+                "a repair claimed it before it had a snapshot"
+            }
+            FacetScopeCacheState::Building => "this session's own repair still claims it",
+            _ => "it has no usable snapshot",
+        });
     }
 
     let mut statement = conn
@@ -1368,8 +1541,11 @@ fn read_scope_cache_repair_plan(
         .collect::<Result<_, _>>()
         .map_err(|error| error.to_string())?;
 
-    if rows.is_empty() || rows.iter().any(|(domain, _, _)| domain == "full") {
-        return Ok(InvokeScopeCacheRepairPlan::default());
+    if rows.is_empty() {
+        return full_scope_cache_repair("it is dirty with no recorded changes");
+    }
+    if rows.iter().any(|(domain, _, _)| domain == "full") {
+        return full_scope_cache_repair("a recorded change needs a full rebuild");
     }
 
     let mut resources = FacetResourceTouches::default();
@@ -1389,9 +1565,9 @@ fn read_scope_cache_repair_plan(
                 "control_nets" => resources.control_nets.push(resource_name),
                 "ip_adapters" => resources.ip_adapters.push(resource_name),
                 "tools" => resources.tools.push(resource_name),
-                _ => return Ok(InvokeScopeCacheRepairPlan::default()),
+                _ => return full_scope_cache_repair("a change names an unknown filter"),
             },
-            _ => return Ok(InvokeScopeCacheRepairPlan::default()),
+            _ => return full_scope_cache_repair("a change has no filter or name"),
         }
     }
 
@@ -1515,24 +1691,123 @@ fn restore_scope_cache(conn: &Connection, scope_key: &str) -> Result<(), String>
         [scope_key],
     )
     .map_err(|error| error.to_string())?;
+    mask_restored_scope_thumbnails(conn)
+}
+
+/// SQL that is true when `path_column` names a thumbnail of an image the privacy mask hides.
+/// Two lookups rather than one OR so each uses its own index; an OR across the columns
+/// scans all images for every row. The literal guards match the partial index
+/// idx_images_thumbnail_path_lookup_v1.
+fn hidden_image_at(path_column: &str) -> String {
+    format!(
+        "(EXISTS (
+             SELECT 1 FROM images i
+             WHERE i.thumbnail_path IS NOT NULL AND i.thumbnail_path != ''
+               AND i.thumbnail_path = {path_column}
+               AND COALESCE(i.privacy_hidden, 0) != 0
+         )
+         OR EXISTS (
+             SELECT 1 FROM images i
+             WHERE i.path = {path_column}
+               AND COALESCE(i.privacy_hidden, 0) != 0
+         ))"
+    )
+}
+
+/// The statements that bring a restored scope snapshot up to the current privacy mask,
+/// in order: drop safe thumbnails that are now hidden themselves, then raise sensitivity.
+fn restored_scope_mask_statements() -> [String; 4] {
+    [
+        format!(
+            "UPDATE facet_cache
+             SET safe_thumbnail_path = NULL
+             WHERE safe_thumbnail_path IS NOT NULL AND safe_thumbnail_path != ''
+               AND {}",
+            hidden_image_at("facet_cache.safe_thumbnail_path")
+        ),
+        format!(
+            "UPDATE facet_cache
+             SET thumbnail_is_sensitive = 1
+             WHERE COALESCE(thumbnail_is_sensitive, 0) = 0
+               AND thumbnail_sensitivity_override IS NOT 0
+               AND (
+                   EXISTS (
+                       SELECT 1 FROM privacy_mask_keywords k
+                       WHERE LOWER(facet_cache.resource_name) LIKE '%' || k.keyword || '%'
+                   )
+                   OR EXISTS (
+                       SELECT 1 FROM images i
+                       WHERE i.id = facet_cache.thumbnail_image_id
+                         AND COALESCE(i.privacy_hidden, 0) != 0
+                   )
+                   OR (
+                       facet_cache.thumbnail_path IS NOT NULL
+                       AND facet_cache.thumbnail_path != ''
+                       AND {}
+                   )
+               )",
+            hidden_image_at("facet_cache.thumbnail_path")
+        ),
+        format!(
+            "UPDATE collections
+             SET dynamic_safe_thumbnail_path = NULL
+             WHERE dynamic_safe_thumbnail_path IS NOT NULL AND dynamic_safe_thumbnail_path != ''
+               AND {}",
+            hidden_image_at("collections.dynamic_safe_thumbnail_path")
+        ),
+        format!(
+            "UPDATE collections
+             SET dynamic_thumbnail_is_sensitive = 1
+             WHERE COALESCE(dynamic_thumbnail_is_sensitive, 0) = 0
+               AND dynamic_thumbnail_path IS NOT NULL AND dynamic_thumbnail_path != ''
+               AND {}",
+            hidden_image_at("collections.dynamic_thumbnail_path")
+        ),
+    ]
+}
+
+/// A scope snapshot keeps the thumbnails and sensitivity it was saved with, so a privacy
+/// mask widened since then would show through it until the cache repair finishes. Bring
+/// the restored rows up to the current mask; relaxing them is left to the repair.
+fn mask_restored_scope_thumbnails(conn: &Connection) -> Result<(), String> {
+    for sql in restored_scope_mask_statements() {
+        conn.execute(&sql, []).map_err(|error| error.to_string())?;
+    }
     Ok(())
 }
 
-fn invoke_scope_cache_build_session_id() -> &'static str {
-    static SESSION_ID: OnceLock<String> = OnceLock::new();
-    SESSION_ID.get_or_init(|| {
+/// Brings the live facet cache up to the current privacy mask, as for a restored snapshot.
+/// A staged facet rebuild reads an older snapshot, so an image masked while it built would
+/// otherwise come back as a visible facet thumbnail when the rows are swapped in (#464).
+pub(crate) fn mask_facet_cache_thumbnails(conn: &Connection) -> Result<(), String> {
+    for sql in restored_scope_mask_statements()
+        .iter()
+        .filter(|sql| sql.trim_start().starts_with("UPDATE facet_cache"))
+    {
+        conn.execute(sql, []).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn invoke_scope_cache_build_session_id() -> String {
+    static PROCESS_ID: OnceLock<String> = OnceLock::new();
+    let process = PROCESS_ID.get_or_init(|| {
         let started_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
         format!("{}-{started_at}", std::process::id())
-    })
+    });
+    // Each page load is its own session: after F5 the old page can no longer
+    // commit or abort, so the new page must be able to take its claim over (#432).
+    format!("{process}-{}", crate::db::background_work::current_page())
 }
 
+#[cfg(test)]
 fn begin_active_scope_cache_build_inner(
     conn: &Connection,
 ) -> Result<InvokeScopeCacheBuildClaim, String> {
-    begin_active_scope_cache_build_for_session_inner(conn, invoke_scope_cache_build_session_id())
+    begin_active_scope_cache_build_for_session_inner(conn, &invoke_scope_cache_build_session_id())
 }
 
 fn begin_active_scope_cache_build_for_session_inner(
@@ -1547,7 +1822,8 @@ fn begin_active_scope_cache_build_for_session_inner(
         )
         .map_err(|error| error.to_string())?;
     let initial_status = read_scope_cache_status(conn, &scope_key)?;
-    let cache_repair = read_scope_cache_repair_plan(conn, &scope_key, &initial_status)?;
+    let cache_repair =
+        read_scope_cache_repair_plan(conn, &scope_key, &initial_status, Some(session_id))?;
     let cache_status = if cache_repair.action == InvokeScopeCacheAction::Restored {
         initial_status
     } else {
@@ -1582,11 +1858,16 @@ fn begin_active_scope_cache_build_for_session_inner(
     })
 }
 
+#[cfg(test)]
 fn commit_active_scope_cache_inner(
     conn: &Connection,
     ticket: &InvokeScopeCacheBuildTicket,
 ) -> Result<FacetScopeCacheStatus, String> {
-    commit_active_scope_cache_for_session_inner(conn, ticket, invoke_scope_cache_build_session_id())
+    commit_active_scope_cache_for_session_inner(
+        conn,
+        ticket,
+        &invoke_scope_cache_build_session_id(),
+    )
 }
 
 fn commit_active_scope_cache_for_session_inner(
@@ -1645,6 +1926,7 @@ fn commit_active_scope_cache_for_session_inner(
     read_scope_cache_status(conn, &ticket.scope_key)
 }
 
+#[cfg(test)]
 fn abort_active_scope_cache_build_inner(
     conn: &Connection,
     ticket: &InvokeScopeCacheBuildTicket,
@@ -1652,7 +1934,7 @@ fn abort_active_scope_cache_build_inner(
     abort_active_scope_cache_build_for_session_inner(
         conn,
         ticket,
-        invoke_scope_cache_build_session_id(),
+        &invoke_scope_cache_build_session_id(),
     )
 }
 
@@ -1697,9 +1979,22 @@ fn measure_owner_preparation_stage<T>(
     result
 }
 
+#[cfg(test)]
 fn refresh_invoke_owner_scope_inner(
     conn: &rusqlite::Connection,
     input: &InvokeOwnerScopeInput,
+) -> Result<InvokeOwnerScopeRefreshResult, String> {
+    refresh_invoke_owner_scope_for_session_inner(
+        conn,
+        input,
+        &invoke_scope_cache_build_session_id(),
+    )
+}
+
+fn refresh_invoke_owner_scope_for_session_inner(
+    conn: &rusqlite::Connection,
+    input: &InvokeOwnerScopeInput,
+    session_id: &str,
 ) -> Result<InvokeOwnerScopeRefreshResult, String> {
     let db_path = normalize_invoke_root(&input.db_path);
     let images_root = normalize_invoke_root(&input.images_root);
@@ -1770,7 +2065,8 @@ fn refresh_invoke_owner_scope_inner(
     .map_err(|error| error.to_string())?;
     if !input.force_refresh && previous.as_ref() == Some(&next) {
         let status = read_scope_cache_status(&tx, &scope_key)?;
-        let cache_repair = read_scope_cache_repair_plan(&tx, &scope_key, &status)?;
+        let cache_repair =
+            read_scope_cache_repair_plan(&tx, &scope_key, &status, Some(session_id))?;
         if cache_repair.action != InvokeScopeCacheAction::Full {
             measure_owner_preparation_stage("cache-restore", || {
                 restore_scope_cache(&tx, &scope_key)
@@ -1813,14 +2109,6 @@ fn refresh_invoke_owner_scope_inner(
                 )
                 .map_err(|error| error.to_string())?;
         }
-        source_assignments += tx
-            .execute(
-                "UPDATE collections
-             SET invoke_source_id = ?1
-             WHERE source = 'invoke' AND invoke_source_id IS NULL",
-                [&db_path],
-            )
-            .map_err(|error| error.to_string())?;
         if source_assignments > 0 {
             // Reclassifying rows changes which logical sources can see them. Any
             // previously prepared projection may therefore be stale, including a
@@ -1873,7 +2161,10 @@ fn refresh_invoke_owner_scope_inner(
     .map_err(|e| e.to_string())?;
 
     let cache_status = read_scope_cache_status(&tx, &scope_key)?;
-    let cache_repair = read_scope_cache_repair_plan(&tx, &scope_key, &cache_status)?;
+    // The claim plans with this session too, so a stale claim repaired selectively
+    // always starts from the snapshot restored here, never from another scope's live rows.
+    let cache_repair =
+        read_scope_cache_repair_plan(&tx, &scope_key, &cache_status, Some(session_id))?;
     if cache_repair.action != InvokeScopeCacheAction::Full {
         measure_owner_preparation_stage("cache-restore", || restore_scope_cache(&tx, &scope_key))?;
     }
@@ -1901,6 +2192,7 @@ fn replace_invoke_image_references_inner(
     reference_sets: &[InvokeImageReferenceSet],
 ) -> Result<InvokeImageReferenceReplaceResult, String> {
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let _hold = crate::db::write_hold::WriteHold::begin("invoke.replace_image_references");
     let mut result = InvokeImageReferenceReplaceResult::default();
 
     {
@@ -2013,6 +2305,7 @@ fn move_image_path_identities_inner(
     moves: &[ImagePathIdentityMove],
 ) -> Result<ImagePathIdentityMoveResult, String> {
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let _hold = crate::db::write_hold::WriteHold::begin("images.move_path_identities");
     tx.execute_batch("PRAGMA defer_foreign_keys = ON;")
         .map_err(|e| e.to_string())?;
 
@@ -2248,6 +2541,7 @@ fn mark_image_path_identities_missing_inner(
     ids: &[String],
 ) -> Result<usize, String> {
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let _hold = crate::db::write_hold::WriteHold::begin("images.mark_path_identities_missing");
     let mut marked = 0;
     let mut seen = BTreeSet::new();
 
@@ -2301,11 +2595,36 @@ pub async fn refresh_invoke_owner_scope(
     app: AppHandle,
     input: InvokeOwnerScopeInput,
 ) -> Result<InvokeOwnerScopeRefreshResult, String> {
+    // Read at entry, like the stop epoch: a call that waited on the lock across a reload
+    // still belongs to the page that made it.
+    let session_id = invoke_scope_cache_build_session_id();
+    let entered = Instant::now();
     run_blocking(app, move |conn| {
-        let _coordinator = crate::db::facets::lock_facet_builds()?;
-        refresh_invoke_owner_scope_inner(conn, &input)
+        let connection_ms = entered.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let _coordinator = wait_for_facet_builds_before_visibility(connection_ms)?;
+        refresh_invoke_owner_scope_for_session_inner(conn, &input, &session_id)
     })
     .await
+}
+
+/// Takes the facet build lock for the visibility refresh, and records the two waits that come
+/// before its transaction: reaching a database connection, and the facet build lock with the
+/// caller holding it. The journal had no record of either (#578).
+fn wait_for_facet_builds_before_visibility(
+    connection_ms: u64,
+) -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    crate::startup_log::owner_stage("visibility-connection", true, connection_ms);
+    let (guard, wait) = crate::db::facets::lock_facet_builds_observed("owner visibility");
+    crate::startup_log::owner_facet_wait(guard.is_ok(), wait);
+    log::info!(
+        "[DB] owner visibility wait operation={} status={} connection_ms={} facet_wait_ms={} {}",
+        OWNER_SCOPE_REFRESH_OPERATION,
+        if guard.is_ok() { "completed" } else { "failed" },
+        connection_ms,
+        wait.waited_ms,
+        crate::db::facets::facet_lock_wait_log_fields(&wait)
+    );
+    guard
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -2353,12 +2672,15 @@ pub async fn set_invoke_board_verification(
 pub async fn begin_active_invoke_scope_cache_build(
     app: AppHandle,
 ) -> Result<InvokeScopeCacheBuildClaim, String> {
+    // Read at entry: an old page's call that waited on the lock must not claim as the new page.
+    let session_id = invoke_scope_cache_build_session_id();
     run_blocking(app, move |conn| {
-        let _coordinator = crate::db::facets::lock_facet_builds()?;
+        let _coordinator = crate::db::facets::lock_facet_builds("owner cache claim")?;
         let tx = conn
             .unchecked_transaction()
             .map_err(|error| error.to_string())?;
-        let claim = begin_active_scope_cache_build_inner(&tx)?;
+        let _hold = crate::db::write_hold::WriteHold::begin("owner_cache.begin_build");
+        let claim = begin_active_scope_cache_build_for_session_inner(&tx, &session_id)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(claim)
     })
@@ -2371,12 +2693,15 @@ pub async fn abort_active_invoke_scope_cache_build(
     app: AppHandle,
     ticket: InvokeScopeCacheBuildTicket,
 ) -> Result<FacetScopeCacheStatus, String> {
+    // Read at entry: an old page's late abort must not release the new page's claim.
+    let session_id = invoke_scope_cache_build_session_id();
     run_blocking(app, move |conn| {
-        let _coordinator = crate::db::facets::lock_facet_builds()?;
+        let _coordinator = crate::db::facets::lock_facet_builds("owner cache abort")?;
         let tx = conn
             .unchecked_transaction()
             .map_err(|error| error.to_string())?;
-        let status = abort_active_scope_cache_build_inner(&tx, &ticket)?;
+        let _hold = crate::db::write_hold::WriteHold::begin("owner_cache.abort_build");
+        let status = abort_active_scope_cache_build_for_session_inner(&tx, &ticket, &session_id)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(status)
     })
@@ -2389,12 +2714,15 @@ pub async fn commit_active_invoke_scope_cache(
     app: AppHandle,
     ticket: InvokeScopeCacheBuildTicket,
 ) -> Result<FacetScopeCacheStatus, String> {
+    // Read at entry: an old page's commit that waited on the lock must not commit as the new page.
+    let session_id = invoke_scope_cache_build_session_id();
     run_blocking(app, move |conn| {
-        let _coordinator = crate::db::facets::lock_facet_builds()?;
+        let _coordinator = crate::db::facets::lock_facet_builds("owner cache commit")?;
         let tx = conn
             .unchecked_transaction()
             .map_err(|error| error.to_string())?;
-        let status = commit_active_scope_cache_inner(&tx, &ticket)?;
+        let _hold = crate::db::write_hold::WriteHold::begin("owner_cache.commit");
+        let status = commit_active_scope_cache_for_session_inner(&tx, &ticket, &session_id)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(status)
     })
@@ -2404,27 +2732,8 @@ pub async fn commit_active_invoke_scope_cache(
 #[tauri::command(rename_all = "camelCase")]
 #[specta::specta]
 pub async fn save_images_batch(app: AppHandle, images: Vec<ImageRecord>) -> Result<usize, String> {
-    run_blocking(app, move |conn| {
-        // Retry loop for database lock issues
-        let max_retries = 5;
-        let mut retry_delay_ms = 100;
-
-        for attempt in 0..max_retries {
-            let result = save_images_batch_inner(conn, &images);
-
-            match result {
-                Ok(count) => return Ok(count),
-                Err(e) if e.contains("database is locked") && attempt < max_retries - 1 => {
-                    std::thread::sleep(std::time::Duration::from_millis(retry_delay_ms));
-                    retry_delay_ms *= 2;
-                    continue;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Err("Failed to save images after max retries".to_string())
-    })
-    .await
+    // No retry: the immediate transaction already waits out a write hold on the busy timeout.
+    run_blocking(app, move |conn| save_images_batch_inner(conn, &images)).await
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -2434,10 +2743,20 @@ pub async fn reconcile_invoke_owner_inventory(
     input: InvokeImageOwnerInventoryInput,
 ) -> Result<InvokeImageSourceReconcileResult, String> {
     run_blocking(app, move |conn| {
-        let _coordinator = crate::db::facets::lock_facet_builds()?;
-        reconcile_invoke_owner_inventory_inner(conn, &input)
+        reconcile_invoke_owner_inventory_after_facet_builds(conn, &input)
     })
     .await
+}
+
+/// Waits for a running facet build, then reconciles. Logs a long wait: an owner switch's source
+/// repair can queue here behind a facet build (#533).
+fn reconcile_invoke_owner_inventory_after_facet_builds(
+    conn: &rusqlite::Connection,
+    input: &InvokeImageOwnerInventoryInput,
+) -> Result<InvokeImageSourceReconcileResult, String> {
+    let _coordinator =
+        crate::db::facets::lock_facet_builds_unless_stopped("owner inventory", None)?;
+    reconcile_invoke_owner_inventory_inner(conn, input)
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -2594,6 +2913,23 @@ fn reconcile_invoke_board_snapshot_inner(
         return Err("Boards cannot be reconciled before an owner scope is selected".to_string());
     }
 
+    if input.ownership_only {
+        if input.reconcile_memberships
+            || input.delete_missing_collections
+            || !input.memberships.is_empty()
+        {
+            return Err("Ownership-only board reconciliation cannot change memberships or delete collections".to_string());
+        }
+        if !matches!(
+            input.mode,
+            InvokeOwnerScopeMode::All | InvokeOwnerScopeMode::Legacy
+        ) {
+            return Err(
+                "Ownership-only board reconciliation requires an all-owner catalog".to_string(),
+            );
+        }
+    }
+
     let (_busy_timeout, tx) =
         begin_owner_preparation_transaction(conn, BOARD_SNAPSHOT_RECONCILIATION_OPERATION)?;
     tx.execute_batch(
@@ -2658,6 +2994,53 @@ fn reconcile_invoke_board_snapshot_inner(
         }
     }
 
+    let source_match = invoke_source_match_sql();
+    if input.ownership_only {
+        // Refresh only imported boards already bound to this source. IDs alone
+        // cannot authorize adopting local collections or retargeting another DB.
+        let collections_updated = tx
+            .execute(
+                &format!(
+                    "UPDATE collections
+                 SET invoke_owner_id = (
+                         SELECT owner_id FROM temp_invoke_board_snapshot snapshot
+                         WHERE snapshot.board_id = collections.id
+                     ),
+                     invoke_board_verified = 1,
+                     invoke_source_present = 1
+                 WHERE source = 'invoke' AND {source_match}
+                   AND EXISTS (
+                       SELECT 1 FROM temp_invoke_board_snapshot snapshot
+                       WHERE snapshot.board_id = collections.id
+                         AND (collections.invoke_owner_id IS NOT snapshot.owner_id
+                              OR collections.invoke_board_verified IS NOT 1
+                              OR collections.invoke_source_present IS NOT 1)
+                   )"
+                ),
+                [&db_path],
+            )
+            .map_err(|error| error.to_string())?;
+        let missing_updated = tx
+            .execute(
+                &format!(
+                    "UPDATE collections SET invoke_source_present = 0
+                 WHERE source = 'invoke' AND {source_match}
+                   AND invoke_source_present IS NOT 0
+                   AND NOT EXISTS (
+                       SELECT 1 FROM temp_invoke_board_snapshot snapshot
+                       WHERE snapshot.board_id = collections.id
+                   )"
+                ),
+                [&db_path],
+            )
+            .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        return Ok(InvokeBoardSnapshotResult {
+            collections_updated: collections_updated + missing_updated,
+            ..Default::default()
+        });
+    }
+
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|error| error.to_string())?
@@ -2685,10 +3068,21 @@ fn reconcile_invoke_board_snapshot_inner(
          WHERE 1 = 1
          ON CONFLICT(id) DO UPDATE SET
              name = CASE
-                 WHEN collections.invoke_source_name IS NOT NULL
+                 WHEN collections.invoke_name_overridden = 0
+                  AND collections.source = 'invoke'
+                  AND collections.invoke_source_id IS NOT NULL
+                  AND collections.invoke_source_name IS NOT NULL
                   AND collections.name = collections.invoke_source_name
                  THEN excluded.name
                  ELSE collections.name
+             END,
+             invoke_name_overridden = CASE
+                 WHEN collections.invoke_name_overridden = 1
+                   OR collections.source IS NOT 'invoke'
+                   OR collections.invoke_source_id IS NULL
+                   OR collections.invoke_source_name IS NULL
+                   OR collections.name IS NOT collections.invoke_source_name
+                 THEN 1 ELSE 0
              END,
              source = 'invoke',
              invoke_owner_id = excluded.invoke_owner_id,
@@ -2711,6 +3105,11 @@ fn reconcile_invoke_board_snapshot_inner(
                 AND collections.name = collections.invoke_source_name
                 AND collections.name IS NOT excluded.name
              )
+            OR (collections.invoke_name_overridden = 0 AND (
+                collections.invoke_source_id IS NULL
+                OR collections.invoke_source_name IS NULL
+                OR collections.name IS NOT collections.invoke_source_name
+            ))
             OR collections.source IS NOT 'invoke'
             OR collections.invoke_owner_id IS NOT excluded.invoke_owner_id
             OR collections.invoke_source_id IS NOT excluded.invoke_source_id
@@ -2729,10 +3128,21 @@ fn reconcile_invoke_board_snapshot_inner(
          WHERE 1 = 1
          ON CONFLICT(id) DO UPDATE SET
              name = CASE
-                 WHEN collections.invoke_source_name IS NOT NULL
+                 WHEN collections.invoke_name_overridden = 0
+                  AND collections.source = 'invoke'
+                  AND collections.invoke_source_id IS NOT NULL
+                  AND collections.invoke_source_name IS NOT NULL
                   AND collections.name = collections.invoke_source_name
                  THEN excluded.name
                  ELSE collections.name
+             END,
+             invoke_name_overridden = CASE
+                 WHEN collections.invoke_name_overridden = 1
+                   OR collections.source IS NOT 'invoke'
+                   OR collections.invoke_source_id IS NULL
+                   OR collections.invoke_source_name IS NULL
+                   OR collections.name IS NOT collections.invoke_source_name
+                 THEN 1 ELSE 0
              END,
              source = 'invoke',
              invoke_owner_id = excluded.invoke_owner_id,
@@ -2745,6 +3155,11 @@ fn reconcile_invoke_board_snapshot_inner(
                 AND collections.name = collections.invoke_source_name
                 AND collections.name IS NOT excluded.name
              )
+            OR (collections.invoke_name_overridden = 0 AND (
+                collections.invoke_source_id IS NULL
+                OR collections.invoke_source_name IS NULL
+                OR collections.name IS NOT collections.invoke_source_name
+            ))
             OR collections.source IS NOT 'invoke'
             OR collections.invoke_owner_id IS NOT excluded.invoke_owner_id
             OR collections.invoke_source_id IS NOT excluded.invoke_source_id
@@ -2759,11 +3174,6 @@ fn reconcile_invoke_board_snapshot_inner(
     }
     .map_err(|error| error.to_string())?;
 
-    let source_match = if cfg!(windows) {
-        "LOWER(RTRIM(REPLACE(invoke_source_id, '\\', '/'), '/')) = LOWER(?1)"
-    } else {
-        "invoke_source_id = ?1"
-    };
     // Keep one parameter shape for every mode. All-user and legacy snapshots
     // bind NULL so the predicate includes every owner; owner snapshots bind
     // the selected ID. This avoids dynamically producing one-parameter SQL
@@ -3018,6 +3428,7 @@ pub async fn refresh_boards_native(
         }
 
         let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let _hold = crate::db::write_hold::WriteHold::begin("invoke.refresh_boards_native");
         let mut updated_count = 0;
         {
             let mut update_stmt = tx
@@ -3026,8 +3437,8 @@ pub async fn refresh_boards_native(
             for (id, path) in images_to_check {
                 let filename = path
                     .split('/')
-                    .last()
-                    .or_else(|| path.split('\\').last())
+                    .next_back()
+                    .or_else(|| path.split('\\').next_back())
                     .unwrap_or(&path);
                 if let Some(board_name) = board_mapping.get(filename) {
                     update_stmt
@@ -3048,6 +3459,7 @@ pub async fn refresh_boards_native(
 pub async fn mark_images_corrupt(app: AppHandle, ids: Vec<String>) -> Result<usize, String> {
     run_blocking(app, move |conn| {
         let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let _hold = crate::db::write_hold::WriteHold::begin("images.mark_corrupt");
         let mut updated_count = 0;
         {
             let mut stmt = tx.prepare_cached("UPDATE images SET is_corrupt = 1, thumbnail_path = '', micro_thumbnail = NULL WHERE id = ?1").map_err(|e| e.to_string())?;
@@ -3059,6 +3471,17 @@ pub async fn mark_images_corrupt(app: AppHandle, ids: Vec<String>) -> Result<usi
         Ok(updated_count)
     }).await
 }
+
+const SET_IMAGE_SOURCE_KIND_SQL: &str = "UPDATE images
+     SET source_kind_override = ?1,
+         source_kind = COALESCE(?1, detected_source_kind),
+         display_timestamp = CASE
+             WHEN COALESCE(?1, detected_source_kind) = 'photograph'
+             THEN COALESCE(capture_wall_time_ms, timestamp)
+             ELSE timestamp
+         END
+     WHERE id = ?2
+       AND EXISTS (SELECT 1 FROM scoped_images AS scoped WHERE scoped.id = images.id AND scoped.media_type = 'image')";
 
 pub fn set_image_source_kind_for_conn(
     conn: &Connection,
@@ -3073,17 +3496,7 @@ pub fn set_image_source_kind_for_conn(
     let mut updated = 0;
     {
         let mut stmt = tx
-            .prepare_cached(
-                "UPDATE images
-                 SET source_kind_override = ?1,
-                     source_kind = COALESCE(?1, detected_source_kind),
-                     display_timestamp = CASE
-                         WHEN COALESCE(?1, detected_source_kind) = 'photograph'
-                         THEN COALESCE(capture_wall_time_ms, timestamp)
-                         ELSE timestamp
-                     END
-                 WHERE id = ?2 AND id IN (SELECT id FROM scoped_images WHERE media_type = 'image')",
-            )
+            .prepare_cached(SET_IMAGE_SOURCE_KIND_SQL)
             .map_err(|e| e.to_string())?;
         let override_value = source_kind_override.map(SourceKind::as_str);
         for id in image_ids {
@@ -3167,6 +3580,7 @@ pub async fn verify_library_integrity(app: AppHandle) -> Result<IntegrityResult,
         }
 
         let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let _hold = crate::db::write_hold::WriteHold::begin("maintenance.verify_library_integrity");
         let mut missing_count = 0;
         let mut thumb_count = 0;
         {
@@ -3210,6 +3624,7 @@ mod tests {
     use crate::db::{migrations::init_db, ImageRecord};
     use rusqlite::{params, Connection, Transaction, TransactionBehavior};
     use std::{
+        collections::BTreeMap,
         fs,
         path::{Path, PathBuf},
         sync::{
@@ -3266,8 +3681,7 @@ mod tests {
 
     fn apply_all_migrations(conn: &Connection) {
         for migration in init_db() {
-            conn.execute_batch(&migration.sql)
-                .expect("apply migrations");
+            conn.execute_batch(migration.sql).expect("apply migrations");
         }
     }
 
@@ -3499,6 +3913,7 @@ mod tests {
                 memberships: Vec::new(),
                 reconcile_memberships: true,
                 delete_missing_collections: false,
+                ownership_only: false,
             },
         );
         writer.join().expect("competing writer completed");
@@ -3618,7 +4033,7 @@ mod tests {
             .into_iter()
             .filter(|migration| migration.version <= 71)
         {
-            conn.execute_batch(&migration.sql)
+            conn.execute_batch(migration.sql)
                 .expect("apply migrations through dirty ledger v71");
         }
         conn.execute(
@@ -3662,7 +4077,7 @@ mod tests {
             .expect("dirty entries before migration 72");
 
         conn.execute_batch(
-            &crate::db::migrations::m72_invoke_scope_dirty_conflicts::migration72().sql,
+            crate::db::migrations::m72_invoke_scope_dirty_conflicts::migration72().sql,
         )
         .expect("apply dirty-ledger conflict repair");
 
@@ -3867,6 +4282,10 @@ mod tests {
         assert_eq!(result.active_updated, 1);
         assert_eq!(result.removed_updated, 1);
 
+        #[allow(
+            clippy::type_complexity,
+            reason = "the tuple mirrors the SELECT row it reads"
+        )]
         let active_state: (
             String,
             Option<String>,
@@ -4079,6 +4498,429 @@ mod tests {
         )
         .expect("repeat inventory");
         assert_eq!(repeated, super::InvokeImageSourceReconcileResult::default());
+    }
+
+    /// The inventory update as it ran before #568, kept as the oracle for the index-driven one.
+    fn former_owner_inventory_update(
+        conn: &Connection,
+        input: &super::InvokeImageOwnerInventoryInput,
+    ) -> super::InvokeImageSourceReconcileResult {
+        let db_path = super::normalize_invoke_root(&input.db_path);
+        conn.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS temp_invoke_owner_inventory (
+                 id TEXT PRIMARY KEY,
+                 owner_id TEXT
+             );
+             DELETE FROM temp_invoke_owner_inventory;",
+        )
+        .unwrap();
+        for item in &input.images {
+            conn.execute(
+                "INSERT INTO temp_invoke_owner_inventory (id, owner_id)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET
+                     owner_id = CASE
+                         WHEN temp_invoke_owner_inventory.owner_id IS excluded.owner_id
+                         THEN excluded.owner_id
+                         ELSE NULL
+                     END",
+                params![item.id.trim(), item.invoke_owner_id.as_deref()],
+            )
+            .unwrap();
+        }
+        // A literal copy of the predicate on origin/main, not `invoke_source_match_sql`: the oracle
+        // must not share a typo with the code it checks.
+        let source_match = if cfg!(windows) {
+            "LOWER(RTRIM(REPLACE(invoke_source_id, '\\', '/'), '/')) = LOWER(?1)"
+        } else {
+            "invoke_source_id = ?1"
+        };
+        let mut result = super::InvokeImageSourceReconcileResult::default();
+        for (table, count) in [
+            ("images", &mut result.active_updated),
+            ("removed_images", &mut result.removed_updated),
+        ] {
+            *count = conn
+                .execute(
+                    &format!(
+                        "UPDATE {table}
+                         SET invoke_owner_id = (
+                             SELECT inventory.owner_id
+                             FROM temp_invoke_owner_inventory inventory
+                             WHERE inventory.id = {table}.id
+                         )
+                         WHERE {source_match}
+                           AND invoke_owner_id IS NOT (
+                               SELECT inventory.owner_id
+                               FROM temp_invoke_owner_inventory inventory
+                               WHERE inventory.id = {table}.id
+                           )"
+                    ),
+                    [&db_path],
+                )
+                .unwrap();
+        }
+        result
+    }
+
+    const INVENTORY_SOURCES: [Option<&str>; 6] = [
+        Some("C:/Invoke/databases/invokeai.db"),
+        Some("c:\\invoke\\databases\\INVOKEAI.db"),
+        Some("C:/Invoke/databases/invokeai.db/"),
+        Some("C:/Other/databases/invokeai.db"),
+        None,
+        Some("C:/Invoke/databases/invokeai.db"),
+    ];
+
+    /// Two owners, an owner-less row, rows of another source, rows of Windows spellings of this
+    /// source, active and removed rows; the inventory omits some rows, repeats some with another
+    /// owner (so they turn ambiguous) and names rows that do not exist.
+    fn seed_owner_inventory_fixture(conn: &Connection) -> super::InvokeImageOwnerInventoryInput {
+        let owners = [Some("a"), Some("b"), None, Some("c")];
+        let mut images = Vec::new();
+        for i in 0..240usize {
+            let source = INVENTORY_SOURCES[i % INVENTORY_SOURCES.len()];
+            let owner = owners[(i / 3) % owners.len()];
+            let (table, id) = if i % 8 == 7 {
+                ("removed_images", format!("removed-{i}"))
+            } else {
+                ("images", format!("image-{i}"))
+            };
+            let columns = if table == "images" {
+                "(id, path, timestamp, invoke_source_id, invoke_owner_id)"
+            } else {
+                "(id, path, timestamp, removed_at, invoke_source_id, invoke_owner_id)"
+            };
+            let extra = if table == "images" { "" } else { "1, " };
+            conn.execute(
+                &format!("INSERT INTO {table} {columns} VALUES (?1, ?2, 1, {extra}?3, ?4)"),
+                params![
+                    id,
+                    format!("C:/Invoke/outputs/images/{id}.png"),
+                    source,
+                    owner
+                ],
+            )
+            .unwrap();
+            let named = match i % 5 {
+                0 => None,
+                1 | 2 => Some(Some("b")),
+                3 => Some(None),
+                _ => Some(Some("a")),
+            };
+            if let Some(inventory_owner) = named {
+                images.push(super::InvokeImageOwnerInventoryItem {
+                    id: id.clone(),
+                    invoke_owner_id: inventory_owner.map(str::to_string),
+                });
+            }
+            if i % 11 == 0 {
+                images.push(super::InvokeImageOwnerInventoryItem {
+                    id: format!("  {id} "),
+                    invoke_owner_id: Some("c".to_string()),
+                });
+            }
+        }
+        images.push(super::InvokeImageOwnerInventoryItem {
+            id: "never-imported".to_string(),
+            invoke_owner_id: Some("a".to_string()),
+        });
+        super::InvokeImageOwnerInventoryInput {
+            db_path: "C:\\Invoke\\databases\\invokeai.db\\".to_string(),
+            images,
+        }
+    }
+
+    fn owners_of(conn: &Connection, table: &str) -> Vec<(String, Option<String>)> {
+        conn.prepare(&format!(
+            "SELECT id, invoke_owner_id FROM {table} ORDER BY id"
+        ))
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    }
+
+    // #568: the inventory reads its rows from indexes and writes only the rows that change. It
+    // must leave every owner exactly as the former full-scan UPDATE did.
+    #[test]
+    fn owner_inventory_gives_the_same_owners_as_the_former_update() {
+        let before = Connection::open_in_memory().unwrap();
+        let after = Connection::open_in_memory().unwrap();
+        apply_all_migrations(&before);
+        apply_all_migrations(&after);
+        let input = seed_owner_inventory_fixture(&before);
+        seed_owner_inventory_fixture(&after);
+
+        let expected = former_owner_inventory_update(&before, &input);
+        let actual = super::reconcile_invoke_owner_inventory_inner(&after, &input).unwrap();
+
+        assert_eq!(actual, expected);
+        assert!(actual.active_updated + actual.removed_updated > 0);
+        for table in ["images", "removed_images"] {
+            assert_eq!(
+                owners_of(&after, table),
+                owners_of(&before, table),
+                "{table}"
+            );
+        }
+        // Another source is never touched.
+        let other_source_owner: Option<String> = after
+            .query_row(
+                "SELECT invoke_owner_id FROM images WHERE id = 'image-3'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(other_source_owner, Some("b".to_string()));
+        let repeated = super::reconcile_invoke_owner_inventory_inner(&after, &input).unwrap();
+        assert_eq!(repeated, super::InvokeImageSourceReconcileResult::default());
+    }
+
+    // #568: a row whose source id is spelled with backslashes belongs to the source; when its
+    // owner moved (Oscar to System) the inventory must move it, or the old owner still sees it.
+    #[test]
+    fn owner_inventory_moves_a_backslash_spelled_row_to_its_new_owner() {
+        let conn = Connection::open_in_memory().unwrap();
+        apply_all_migrations(&conn);
+        for (table, id, extra_columns, extra_values) in [
+            ("images", "active-oscar", "", ""),
+            ("removed_images", "removed-oscar", "removed_at, ", "1, "),
+        ] {
+            conn.execute(
+                &format!(
+                    "INSERT INTO {table} (id, path, timestamp, {extra_columns}invoke_source_id, invoke_owner_id)
+                     VALUES (?1, ?2, 1, {extra_values}?3, 'oscar')"
+                ),
+                params![
+                    id,
+                    format!("C:/Invoke/outputs/images/{id}.png"),
+                    "C:\\Invoke\\databases\\InvokeAI.db"
+                ],
+            )
+            .unwrap();
+        }
+        let input = super::InvokeImageOwnerInventoryInput {
+            db_path: "c:/invoke/databases/invokeai.db".to_string(),
+            images: ["active-oscar", "removed-oscar"]
+                .into_iter()
+                .map(|id| super::InvokeImageOwnerInventoryItem {
+                    id: id.to_string(),
+                    invoke_owner_id: Some("system".to_string()),
+                })
+                .collect(),
+        };
+
+        let result = super::reconcile_invoke_owner_inventory_inner(&conn, &input).unwrap();
+
+        if cfg!(windows) {
+            assert_eq!((result.active_updated, result.removed_updated), (1, 1));
+            for table in ["images", "removed_images"] {
+                let visible_to_oscar: i64 = conn
+                    .query_row(
+                        &format!("SELECT COUNT(*) FROM {table} WHERE invoke_owner_id = 'oscar'"),
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(visible_to_oscar, 0, "{table} still shows Oscar's old owner");
+            }
+        } else {
+            // Off Windows the source id is compared exactly, so this spelling is another source.
+            assert_eq!((result.active_updated, result.removed_updated), (0, 0));
+        }
+    }
+
+    // #568: the full SCAN of `images` read each row's late columns past about 40 KB of overflow
+    // pages. Every read must come from an index that already exists.
+    #[test]
+    fn owner_inventory_reads_use_the_existing_indexes() {
+        let conn = Connection::open_in_memory().unwrap();
+        apply_all_migrations(&conn);
+        let input = seed_owner_inventory_fixture(&conn);
+        super::reconcile_invoke_owner_inventory_inner(&conn, &input).unwrap();
+
+        let plan = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> String {
+            conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(params, |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .join(" | ")
+        };
+        for (table, source_index, id_index) in [
+            (
+                "images",
+                "idx_images_invoke_source_owner",
+                "sqlite_autoindex_images_1",
+            ),
+            (
+                "removed_images",
+                // The planner picks this covering index, which also holds the source and owner.
+                "idx_removed_images_maintenance_counts_v1",
+                "sqlite_autoindex_removed_images_1",
+            ),
+        ] {
+            let sql = super::owner_inventory_sql(table);
+            let current = plan(&sql.current, &[&"c:/invoke/databases/invokeai.db"]);
+            let target = plan(&sql.target, &[]);
+            let update = plan(&sql.update, &[]);
+            eprintln!("{table}\n  current: {current}\n  target: {target}\n  update: {update}");
+            assert!(
+                current.contains(&format!("{table} USING COVERING INDEX {source_index}")),
+                "{current}"
+            );
+            assert!(
+                target.contains(&format!("USING COVERING INDEX {id_index} (id=?)")),
+                "{target}"
+            );
+            assert!(
+                update.contains("USING INTEGER PRIMARY KEY (rowid=?)"),
+                "{update}"
+            );
+        }
+    }
+
+    /// Runs `entry` while another connection holds the SQLite write lock for 400 ms, optionally
+    /// together with the facet-build coordinator, and returns what it did and how long it waited.
+    fn inventory_against_a_writer(
+        name: &str,
+        holder_owns_facet_build: bool,
+        entry: fn(
+            &Connection,
+            &super::InvokeImageOwnerInventoryInput,
+        ) -> Result<super::InvokeImageSourceReconcileResult, String>,
+    ) -> (
+        Result<super::InvokeImageSourceReconcileResult, String>,
+        Duration,
+        Option<String>,
+    ) {
+        let _serial = crate::db::facets::serialize_facet_lock_test();
+        let (_temporary_database, db_path) = migrated_file_database(name);
+        let seed = Connection::open(&db_path).unwrap();
+        let input = seed_owner_inventory_fixture(&seed);
+        drop(seed);
+
+        let (locked_tx, locked_rx) = mpsc::sync_channel(0);
+        let writer_path = db_path.clone();
+        let writer = thread::spawn(move || {
+            // A facet build owns the build lock and then writes; an import or a thumbnail write
+            // takes only the SQLite write lock.
+            let _build = holder_owns_facet_build.then(|| {
+                crate::db::facets::lock_facet_builds("test facet build").expect("facet build lock")
+            });
+            let conn = Connection::open(&writer_path).unwrap();
+            crate::db::configure_connection(&conn).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            conn.execute(
+                "UPDATE images SET notes = 'writer' WHERE id = 'image-0'",
+                [],
+            )
+            .unwrap();
+            locked_tx.send(()).unwrap();
+            thread::sleep(Duration::from_millis(400));
+            conn.execute_batch("COMMIT").unwrap();
+        });
+        locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let conn = Connection::open(&db_path).unwrap();
+        crate::db::configure_connection(&conn).unwrap();
+        let started = Instant::now();
+        let result = entry(&conn, &input);
+        let waited = started.elapsed();
+        writer.join().unwrap();
+        let notes = conn
+            .query_row("SELECT notes FROM images WHERE id = 'image-0'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        (result, waited, notes)
+    }
+
+    // #568: the inventory waits for a facet build to finish, then for the write lock it still
+    // holds, and then succeeds; it neither fails with `SQLITE_BUSY` nor skips the wait.
+    #[test]
+    fn owner_inventory_waits_for_a_facet_build_holding_the_write_lock() {
+        let (result, waited, notes) = inventory_against_a_writer(
+            "inventory-facet-build",
+            true,
+            super::reconcile_invoke_owner_inventory_after_facet_builds,
+        );
+        let result = result.expect("the inventory must wait for the facet build, not fail");
+        assert!(
+            waited >= Duration::from_millis(300),
+            "waited only {waited:?}"
+        );
+        assert!(result.active_updated > 0);
+        assert_eq!(notes.as_deref(), Some("writer"), "the facet write is kept");
+    }
+
+    // #568: an import or a thumbnail write holds the SQLite write lock without the facet
+    // coordinator. The inventory reads before it writes, so it must start IMMEDIATE and wait for
+    // that lock; a deferred transaction would read first and then fail at its first write with
+    // a stale snapshot.
+    #[test]
+    fn owner_inventory_waits_for_a_plain_writer_holding_the_write_lock() {
+        let (result, waited, notes) = inventory_against_a_writer(
+            "inventory-plain-writer",
+            false,
+            super::reconcile_invoke_owner_inventory_inner,
+        );
+        let result = result.expect("the inventory must wait for the writer, not fail");
+        assert!(
+            waited >= Duration::from_millis(300),
+            "waited only {waited:?}"
+        );
+        assert!(result.active_updated > 0);
+        assert_eq!(notes.as_deref(), Some("writer"), "the other write is kept");
+    }
+
+    // #568: through the entry the Tauri command calls, the inventory runs its index-driven
+    // statements (the two temp tables it fills, then writes by rowid) and not one UPDATE that
+    // scans the library.
+    #[test]
+    fn owner_inventory_entry_runs_the_index_driven_statements() {
+        let _serial = crate::db::facets::serialize_facet_lock_test();
+        use rusqlite::hooks::{AuthAction, Authorization};
+        use std::collections::BTreeSet;
+        use std::sync::{Arc, Mutex};
+
+        let conn = Connection::open_in_memory().unwrap();
+        apply_all_migrations(&conn);
+        let input = seed_owner_inventory_fixture(&conn);
+        let seen = Arc::new(Mutex::new(BTreeSet::new()));
+        let recorder = seen.clone();
+        conn.authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
+            let entry = match context.action {
+                AuthAction::Insert { table_name } => Some(format!("insert {table_name}")),
+                AuthAction::Update { table_name, .. } => Some(format!("update {table_name}")),
+                _ => None,
+            };
+            if let Some(entry) = entry {
+                recorder.lock().unwrap().insert(entry);
+            }
+            Authorization::Allow
+        }));
+
+        let result =
+            super::reconcile_invoke_owner_inventory_after_facet_builds(&conn, &input).unwrap();
+        conn.authorizer(None::<fn(rusqlite::hooks::AuthContext<'_>) -> Authorization>);
+
+        assert!(result.active_updated > 0 && result.removed_updated > 0);
+        let seen = seen.lock().unwrap();
+        for statement in [
+            "insert temp_invoke_owner_current",
+            "insert temp_invoke_owner_target",
+            "update images",
+            "update removed_images",
+        ] {
+            assert!(
+                seen.contains(statement),
+                "the entry never ran `{statement}`: {seen:?}"
+            );
+        }
     }
 
     #[test]
@@ -4450,6 +5292,162 @@ mod tests {
         );
     }
 
+    #[test]
+    fn restored_scope_snapshot_hides_thumbnails_masked_since_it_was_saved() {
+        // Startup can show a restored snapshot while its repair runs in the background, so the
+        // snapshot must never reveal a thumbnail that the current privacy mask hides.
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        apply_all_migrations(&conn);
+        let hidden = create_image_record("hidden-image", 100, 10, "{}");
+        let shown = create_image_record("shown-image", 101, 10, "{}");
+        let safe = create_image_record("safe-image", 102, 10, "{}");
+        super::save_images_batch_inner(&conn, &[hidden.clone(), shown.clone(), safe])
+            .expect("insert images");
+        conn.execute_batch(
+            "UPDATE images SET thumbnail_path = 'thumbs/shown.webp' WHERE id = 'shown-image';
+             UPDATE images SET privacy_hidden = 1, thumbnail_path = 'thumbs/hidden.webp'
+             WHERE id = 'hidden-image';
+             UPDATE images SET privacy_hidden = 1, thumbnail_path = 'thumbs/safe.webp'
+             WHERE id = 'safe-image';",
+        )
+        .expect("mask images after the snapshot, including one used as a safe thumbnail");
+        conn.execute(
+            "INSERT INTO privacy_mask_keywords (keyword) VALUES ('secret')",
+            [],
+        )
+        .expect("widen mask after the snapshot");
+        conn.execute_batch(
+            "INSERT INTO invoke_scope_cache_state (
+                 scope_key, db_path, images_root, scope_mode, status, generation, built_generation, updated_at
+             ) VALUES ('scope', 'D:/Invoke/invokeai.db', 'D:/Invoke', 'all', 'dirty', 2, 1, 0);
+             INSERT INTO invoke_scope_facet_cache (
+                 scope_key, facet_type, resource_name, count, thumbnail_path,
+                 safe_thumbnail_path, thumbnail_image_id, thumbnail_is_sensitive,
+                 thumbnail_sensitivity_override
+             ) VALUES
+                 ('scope', 'loras', 'MySecretStyle', 1, NULL, NULL, NULL, 0, NULL),
+                 ('scope', 'checkpoints', 'HiddenThumb', 1, NULL, NULL, 'hidden-image', 0, NULL),
+                 ('scope', 'checkpoints', 'ShownThumb', 1, NULL, NULL, 'shown-image', 0, NULL),
+                 ('scope', 'loras', 'SecretButAllowed', 1, NULL, NULL, 'hidden-image', 0, 0),
+                 ('scope', 'checkpoints', 'SafeNowHidden', 1, 'thumbs/hidden.webp',
+                  'thumbs/safe.webp', 'hidden-image', 1, NULL),
+                 ('scope', 'checkpoints', 'ShowsSafeNowHidden', 1, 'thumbs/safe.webp',
+                  'thumbs/safe.webp', NULL, 0, NULL),
+                 ('scope', 'checkpoints', 'SafeStillShown', 1, 'thumbs/hidden.webp',
+                  'thumbs/shown.webp', 'hidden-image', 1, NULL);
+             INSERT INTO collections (id, name) VALUES
+                 ('masked', 'Masked'), ('masked-thumb', 'Masked thumb'), ('visible', 'Visible'),
+                 ('safe-now-hidden', 'Safe now hidden'), ('safe-still-shown', 'Safe still shown');",
+        )
+        .expect("seed snapshot saved before the mask changed");
+        conn.execute(
+            "INSERT INTO invoke_scope_collection_cache (
+                 scope_key, collection_id, dynamic_thumbnail_path, dynamic_safe_thumbnail_path,
+                 dynamic_thumbnail_is_sensitive
+             ) VALUES
+                 ('scope', 'masked', ?1, NULL, 0),
+                 ('scope', 'masked-thumb', 'thumbs/hidden.webp', NULL, 0),
+                 ('scope', 'visible', ?2, NULL, 0),
+                 ('scope', 'safe-now-hidden', 'thumbs/hidden.webp', 'thumbs/safe.webp', 1),
+                 ('scope', 'safe-still-shown', 'thumbs/hidden.webp', 'thumbs/shown.webp', 1)",
+            params![hidden.path, shown.path],
+        )
+        .expect("seed collection snapshot");
+
+        super::restore_scope_cache(&conn, "scope").expect("restore snapshot");
+
+        let facet = |name: &str| -> i64 {
+            conn.query_row(
+                "SELECT thumbnail_is_sensitive FROM facet_cache WHERE resource_name = ?1",
+                [name],
+                |row| row.get(0),
+            )
+            .expect("restored facet")
+        };
+        assert_eq!(facet("MySecretStyle"), 1, "name matches a masked keyword");
+        assert_eq!(facet("HiddenThumb"), 1, "thumbnail image is now hidden");
+        assert_eq!(facet("ShownThumb"), 0, "unmasked thumbnails stay visible");
+        assert_eq!(facet("SecretButAllowed"), 0, "a user override still wins");
+        // A safe thumbnail is shown unblurred in place of a sensitive one, so a safe image
+        // hidden since the snapshot must stop being offered.
+        let facet_safe = |name: &str| -> Option<String> {
+            conn.query_row(
+                "SELECT safe_thumbnail_path FROM facet_cache WHERE resource_name = ?1",
+                [name],
+                |row| row.get(0),
+            )
+            .expect("restored facet safe thumbnail")
+        };
+        assert_eq!(
+            facet_safe("SafeNowHidden"),
+            None,
+            "hidden safe thumbnail dropped"
+        );
+        assert_eq!(facet("SafeNowHidden"), 1);
+        assert_eq!(facet_safe("ShowsSafeNowHidden"), None);
+        assert_eq!(
+            facet("ShowsSafeNowHidden"),
+            1,
+            "a shown thumbnail hidden since the snapshot is masked even without an image id"
+        );
+        assert_eq!(
+            facet_safe("SafeStillShown").as_deref(),
+            Some("thumbs/shown.webp"),
+            "a safe thumbnail that is still visible is kept"
+        );
+        let collection = |id: &str| -> i64 {
+            conn.query_row(
+                "SELECT dynamic_thumbnail_is_sensitive FROM collections WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .expect("restored collection")
+        };
+        assert_eq!(collection("masked"), 1, "image path is now hidden");
+        assert_eq!(
+            collection("masked-thumb"),
+            1,
+            "thumbnail path is now hidden"
+        );
+        assert_eq!(collection("visible"), 0);
+        let collection_safe = |id: &str| -> Option<String> {
+            conn.query_row(
+                "SELECT dynamic_safe_thumbnail_path FROM collections WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .expect("restored collection safe thumbnail")
+        };
+        assert_eq!(collection_safe("safe-now-hidden"), None);
+        assert_eq!(collection("safe-now-hidden"), 1);
+        assert_eq!(
+            collection_safe("safe-still-shown").as_deref(),
+            Some("thumbs/shown.webp")
+        );
+    }
+
+    #[test]
+    fn restored_scope_mask_looks_up_images_by_index() {
+        // The mask runs on every startup restore, so a full scan of images per collection or
+        // facet blocks a large library for minutes before it is shown (#430).
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        apply_all_migrations(&conn);
+        for sql in super::restored_scope_mask_statements() {
+            let mut stmt = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .expect("explain mask");
+            let plan: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(3))
+                .expect("plan rows")
+                .collect::<Result<_, _>>()
+                .expect("plan");
+            assert!(
+                !plan.iter().any(|step| step.starts_with("SCAN i")),
+                "mask must not scan images: {plan:?}"
+            );
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn owner_scope_reuses_cache_when_windows_path_casing_changes() {
@@ -4760,6 +5758,378 @@ mod tests {
         assert_eq!(
             retry.cache_status.state,
             super::FacetScopeCacheState::Building
+        );
+    }
+
+    fn owner_scope_input(owner: &str) -> super::InvokeOwnerScopeInput {
+        super::InvokeOwnerScopeInput {
+            db_path: "C:/Invoke/databases/invokeai.db".to_string(),
+            images_root: "C:/Invoke".to_string(),
+            mode: super::InvokeOwnerScopeMode::Owner,
+            owner_id: Some(owner.to_string()),
+            force_refresh: false,
+        }
+    }
+
+    /// Owner a has a built snapshot, then one LoRA changes and an earlier page
+    /// claims the repair and never finishes it, as after F5 or a quit mid-repair.
+    fn owner_a_with_unfinished_repair(conn: &Connection) -> super::InvokeScopeCacheBuildClaim {
+        apply_all_migrations(conn);
+        for (id, owner) in [("owner-a", "a"), ("owner-b", "b")] {
+            let mut image = create_image_record(id, 100, 10, "{}");
+            image.path = format!("C:/Invoke/outputs/images/{id}.png");
+            image.invoke_image_name = Some(format!("{id}.png"));
+            image.invoke_owner_id = Some(owner.to_string());
+            super::save_images_batch_inner(conn, &[image]).expect("insert owner row");
+        }
+        super::refresh_invoke_owner_scope_inner(conn, &owner_scope_input("a"))
+            .expect("activate owner a");
+        let first = super::begin_active_scope_cache_build_for_session_inner(conn, "page-1")
+            .expect("first build");
+        conn.execute("DELETE FROM facet_cache", []).unwrap();
+        conn.execute(
+            "INSERT INTO facet_cache (facet_type, resource_name, count)
+             VALUES ('tools', 'Owner A', 11)",
+            [],
+        )
+        .unwrap();
+        super::commit_active_scope_cache_for_session_inner(conn, &first.ticket(), "page-1")
+            .expect("commit first build");
+        conn.execute(
+            "INSERT INTO image_loras (image_id, lora_name) VALUES ('owner-a', 'NewDetailer')",
+            [],
+        )
+        .expect("change one owner-a resource");
+        let unfinished = super::begin_active_scope_cache_build_for_session_inner(conn, "page-1")
+            .expect("claim the repair");
+        assert_eq!(
+            unfinished.cache_repair.action,
+            super::InvokeScopeCacheAction::Selective
+        );
+        // The repair had started rewriting the live cache when its page went away.
+        conn.execute("UPDATE facet_cache SET count = 999", [])
+            .unwrap();
+        unfinished
+    }
+
+    fn live_owner_a_count(conn: &Connection) -> i64 {
+        conn.query_row(
+            "SELECT count FROM facet_cache WHERE resource_name = 'Owner A'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn reloaded_page_takes_over_an_unfinished_repair_and_repairs_only_what_changed() {
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        let old_claim = owner_a_with_unfinished_repair(&conn);
+
+        // The reloaded page's gate: same scope, a claim from another page session.
+        let gate = super::refresh_invoke_owner_scope_inner(&conn, &owner_scope_input("a"))
+            .expect("reloaded page gate");
+        assert_eq!(
+            gate.cache_repair.action,
+            super::InvokeScopeCacheAction::Selective
+        );
+        assert_eq!(
+            gate.cache_repair.resources.loras,
+            vec!["NewDetailer".to_string()]
+        );
+        assert_eq!(
+            live_owner_a_count(&conn),
+            11,
+            "the gate restores the snapshot under the selective repair"
+        );
+
+        let new_claim = super::begin_active_scope_cache_build_for_session_inner(&conn, "page-2")
+            .expect("the reloaded page takes the claim over (#432)");
+        assert_eq!(new_claim.generation, old_claim.generation);
+        assert_eq!(
+            new_claim.cache_repair.action,
+            super::InvokeScopeCacheAction::Selective
+        );
+
+        // The old page's work unwinds late: it must not release or finish the new claim.
+        super::abort_active_scope_cache_build_for_session_inner(
+            &conn,
+            &old_claim.ticket(),
+            "page-1",
+        )
+        .expect("late abort runs");
+        super::commit_active_scope_cache_for_session_inner(&conn, &old_claim.ticket(), "page-1")
+            .expect_err("a late commit from the old page must be refused");
+        let owner: String = conn
+            .query_row(
+                "SELECT build_session_id FROM invoke_scope_cache_state WHERE scope_key = ?1",
+                [&new_claim.scope_key],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(owner, "page-2");
+
+        let committed = super::commit_active_scope_cache_for_session_inner(
+            &conn,
+            &new_claim.ticket(),
+            "page-2",
+        )
+        .expect("the new page commits its repair");
+        assert_eq!(committed.state, super::FacetScopeCacheState::Ready);
+        assert_eq!(committed.built_generation, Some(new_claim.generation));
+    }
+
+    #[test]
+    fn a_stale_claim_after_a_scope_switch_or_forced_refresh_repairs_from_the_restored_snapshot() {
+        // Switching away and back: the gate and the claim must agree. A selective claim
+        // repairs only the dirty items, so it must start from owner a's restored snapshot,
+        // never from the live rows owner b left behind. One session for the gate and the
+        // claim, as in the app; the abandoned claim belongs to "page-1".
+        let session = "page-2";
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        owner_a_with_unfinished_repair(&conn);
+        super::refresh_invoke_owner_scope_for_session_inner(
+            &conn,
+            &owner_scope_input("b"),
+            session,
+        )
+        .expect("switch to owner b");
+        // Owner a's image changes while owner b is active. The dirty-item triggers record
+        // it for every scope, not only the active one, so a's selective repair includes it.
+        conn.execute(
+            "INSERT INTO image_loras (image_id, lora_name) VALUES ('owner-a', 'WhileBActive')",
+            [],
+        )
+        .expect("change an owner-a resource while owner b is active");
+        conn.execute("DELETE FROM facet_cache", []).unwrap();
+        conn.execute(
+            "INSERT INTO facet_cache (facet_type, resource_name, count)
+             VALUES ('tools', 'Owner B', 22)",
+            [],
+        )
+        .unwrap();
+        let back = super::refresh_invoke_owner_scope_for_session_inner(
+            &conn,
+            &owner_scope_input("a"),
+            session,
+        )
+        .expect("switch back to owner a");
+        let claim = super::begin_active_scope_cache_build_for_session_inner(&conn, session)
+            .expect("claim after switching back");
+        assert_eq!(back.cache_repair.action, claim.cache_repair.action);
+        assert_eq!(
+            claim.cache_repair.action,
+            super::InvokeScopeCacheAction::Selective
+        );
+        assert!(
+            claim
+                .cache_repair
+                .resources
+                .loras
+                .contains(&"WhileBActive".to_string()),
+            "a change made while owner b was active is repaired: {:?}",
+            claim.cache_repair.resources.loras
+        );
+        let owner_b_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM facet_cache WHERE resource_name = 'Owner B'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            owner_b_rows, 0,
+            "owner b's live rows must not be repaired as owner a's"
+        );
+        assert_eq!(
+            live_owner_a_count(&conn),
+            11,
+            "owner a's snapshot is restored"
+        );
+
+        // A forced refresh of the unchanged scope takes the same path.
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        owner_a_with_unfinished_repair(&conn);
+        let forced = super::refresh_invoke_owner_scope_for_session_inner(
+            &conn,
+            &super::InvokeOwnerScopeInput {
+                force_refresh: true,
+                ..owner_scope_input("a")
+            },
+            session,
+        )
+        .expect("forced refresh");
+        let claim = super::begin_active_scope_cache_build_for_session_inner(&conn, session)
+            .expect("claim after a forced refresh");
+        assert_eq!(forced.cache_repair.action, claim.cache_repair.action);
+        assert_eq!(
+            live_owner_a_count(&conn),
+            11,
+            "the selective claim starts from the snapshot"
+        );
+    }
+
+    /// The background owner repair (#539) shows the live cache before it is repaired, which is
+    /// safe only because a selective plan has just restored this owner's own snapshot. Rows
+    /// that exist only for another owner must not survive that restore.
+    #[test]
+    fn selective_owner_start_restores_only_its_own_snapshot() {
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        apply_all_migrations(&conn);
+        for (id, owner) in [("owner-a", "a"), ("owner-b", "b")] {
+            let mut image = create_image_record(id, 100, 10, "{}");
+            image.path = format!("C:/Invoke/outputs/images/{id}.png");
+            image.invoke_image_name = Some(format!("{id}.png"));
+            image.invoke_owner_id = Some(owner.to_string());
+            super::save_images_batch_inner(&conn, &[image]).expect("insert owner row");
+        }
+        conn.execute(
+            "INSERT INTO collections (id, name, created_at, source, filter_state)
+             VALUES ('known', 'Known', 1, 'ambit', NULL),
+                    ('smart-known', 'Smart known', 1, 'ambit', '{}')",
+            [],
+        )
+        .expect("insert collections");
+
+        super::refresh_invoke_owner_scope_inner(&conn, &owner_scope_input("a"))
+            .expect("activate owner a");
+        let claim = super::begin_active_scope_cache_build_inner(&conn).expect("begin owner a");
+        conn.execute("DELETE FROM facet_cache", []).unwrap();
+        conn.execute(
+            "INSERT INTO facet_cache (facet_type, resource_name, count)
+             VALUES ('tools', 'Owner A', 11)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE collections
+             SET dynamic_count = 11, dynamic_thumbnail_path = 'C:/thumbs/owner-a.webp'
+             WHERE id IN ('known', 'smart-known')",
+            [],
+        )
+        .unwrap();
+        super::commit_active_scope_cache_inner(&conn, &claim.ticket()).expect("commit owner a");
+
+        // A collection created after the snapshot and a new LoRA make the plan selective.
+        conn.execute(
+            "INSERT INTO collections (id, name, created_at, source, filter_state)
+             VALUES ('late', 'Late', 2, 'ambit', NULL),
+                    ('smart-late', 'Smart late', 2, 'ambit', '{}')",
+            [],
+        )
+        .expect("insert collections after the snapshot");
+        conn.execute(
+            "INSERT INTO image_loras (image_id, lora_name) VALUES ('owner-a', 'NewDetailer')",
+            [],
+        )
+        .expect("change one owner-a resource");
+        // What a view of another owner left in the live tables: a facet only b has, a count and
+        // a thumbnail of b's image for a collection a's snapshot does not hold, and b's values
+        // for the one it does.
+        conn.execute(
+            "INSERT INTO facet_cache (facet_type, resource_name, count)
+             VALUES ('tools', 'Only Owner B', 22)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE collections
+             SET dynamic_count = 22, dynamic_thumbnail_path = 'C:/thumbs/owner-b.webp'
+             WHERE id IN ('known', 'late', 'smart-known', 'smart-late')",
+            [],
+        )
+        .unwrap();
+
+        let restart = super::refresh_invoke_owner_scope_inner(&conn, &owner_scope_input("a"))
+            .expect("restart on owner a");
+        assert_eq!(
+            restart.cache_repair.action,
+            super::InvokeScopeCacheAction::Selective
+        );
+        assert!(restart.cache_repair.collections_dirty);
+
+        let facets: Vec<(String, i64)> = conn
+            .prepare("SELECT resource_name, count FROM facet_cache ORDER BY resource_name")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(facets, vec![("Owner A".to_string(), 11)]);
+        let collection = |id: &str| -> (Option<i64>, Option<String>) {
+            conn.query_row(
+                "SELECT dynamic_count, dynamic_thumbnail_path FROM collections WHERE id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            collection("known"),
+            (Some(11), Some("C:/thumbs/owner-a.webp".to_string()))
+        );
+        assert_eq!(
+            collection("smart-known"),
+            (Some(11), Some("C:/thumbs/owner-a.webp".to_string()))
+        );
+        assert_eq!(collection("late"), (None, None));
+        assert_eq!(collection("smart-late"), (None, None));
+    }
+
+    #[test]
+    fn unfinished_repair_still_rebuilds_fully_when_selective_would_be_wrong() {
+        // A full-rebuild reason recorded before the claim keeps the full rebuild.
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        let claim = owner_a_with_unfinished_repair(&conn);
+        conn.execute(
+            "INSERT INTO invoke_scope_cache_dirty_items (scope_key, domain, facet_type, resource_name)
+             VALUES (?1, 'full', '', '')",
+            [&claim.scope_key],
+        )
+        .unwrap();
+        let gate = super::refresh_invoke_owner_scope_inner(&conn, &owner_scope_input("a"))
+            .expect("gate with a full reason");
+        assert_eq!(
+            gate.cache_repair.action,
+            super::InvokeScopeCacheAction::Full
+        );
+
+        // No snapshot to restore: nothing was built for a selective repair to start from.
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        let claim = owner_a_with_unfinished_repair(&conn);
+        conn.execute(
+            "DELETE FROM invoke_scope_facet_cache WHERE scope_key = ?1",
+            [&claim.scope_key],
+        )
+        .unwrap();
+        let gate = super::refresh_invoke_owner_scope_inner(&conn, &owner_scope_input("a"))
+            .expect("gate without a snapshot");
+        assert_eq!(
+            gate.cache_repair.action,
+            super::InvokeScopeCacheAction::Full
+        );
+
+        // This page's own claim in progress is not stale: the gate must not restore over it.
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        let claim = owner_a_with_unfinished_repair(&conn);
+        conn.execute(
+            "UPDATE invoke_scope_cache_state SET build_session_id = ?2 WHERE scope_key = ?1",
+            params![
+                &claim.scope_key,
+                super::invoke_scope_cache_build_session_id()
+            ],
+        )
+        .unwrap();
+        let gate = super::refresh_invoke_owner_scope_inner(&conn, &owner_scope_input("a"))
+            .expect("gate during this page's own repair");
+        assert_eq!(
+            gate.cache_repair.action,
+            super::InvokeScopeCacheAction::Full
+        );
+        assert_eq!(
+            live_owner_a_count(&conn),
+            999,
+            "the repair in progress keeps its cache"
         );
     }
 
@@ -5699,6 +7069,32 @@ mod tests {
     }
 
     #[test]
+    fn source_kind_correction_reads_only_the_target_row() {
+        // The correction runs once per selected image inside one transaction. A scope check that
+        // reads the whole library per image holds the write lock for minutes on a large library,
+        // and every other write fails with "database is locked" behind it (#463).
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        apply_all_migrations(&conn);
+        let mut stmt = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                super::SET_IMAGE_SOURCE_KIND_SQL
+            ))
+            .expect("explain source kind write");
+        let plan: Vec<String> = stmt
+            .query_map(params!["photograph", "id"], |row| row.get::<_, String>(3))
+            .expect("plan rows")
+            .collect::<Result<_, _>>()
+            .expect("plan");
+        // A media_type index search reads every image too, so each read of `i` must be by id.
+        assert!(
+            !plan.iter().any(|step| step.starts_with("SCAN i")
+                || (step.starts_with("SEARCH i ") && !step.contains("(id=?)"))),
+            "source kind write must read only the target image: {plan:?}"
+        );
+    }
+
+    #[test]
     fn source_kind_correction_updates_effective_kind_and_display_time_atomically() {
         use crate::metadata::photo::SourceKind;
 
@@ -6582,6 +7978,327 @@ mod tests {
         assert_eq!(unknown_seed, None);
     }
 
+    fn board_catalog(ownership_only: bool) -> super::InvokeBoardSnapshotInput {
+        super::InvokeBoardSnapshotInput {
+            db_path: "invoke.db".into(),
+            mode: super::InvokeOwnerScopeMode::All,
+            owner_id: None,
+            boards: vec![super::InvokeBoardSnapshotBoard {
+                id: "board".into(),
+                name: "A".into(),
+                created_at: 1,
+                owner_id: Some("owner-new".into()),
+            }],
+            memberships: Vec::new(),
+            reconcile_memberships: false,
+            delete_missing_collections: false,
+            ownership_only,
+        }
+    }
+
+    #[test]
+    fn explicit_board_name_override_survives_upstream_name_convergence() {
+        for with_revision in [false, true] {
+            let conn = Connection::open_in_memory().unwrap();
+            apply_all_migrations(&conn);
+            if with_revision {
+                conn.execute("ALTER TABLE collections ADD COLUMN updated_at INTEGER", [])
+                    .unwrap();
+            }
+            let mut snapshot = board_catalog(false);
+            super::reconcile_invoke_board_snapshot_inner(&conn, &snapshot).unwrap();
+            let read = |conn: &Connection| -> (String, String, i64) {
+                conn.query_row("SELECT name,invoke_source_name,invoke_name_overridden FROM collections WHERE id='board'", [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap()
+            };
+            assert_eq!(read(&conn), ("A".into(), "A".into(), 0));
+            conn.execute(
+                "UPDATE collections SET name='B',invoke_name_overridden=1 WHERE id='board'",
+                [],
+            )
+            .unwrap();
+            for name in ["A", "B", "C"] {
+                snapshot.boards[0].name = name.into();
+                super::reconcile_invoke_board_snapshot_inner(&conn, &snapshot).unwrap();
+                assert_eq!(
+                    read(&conn),
+                    ("B".into(), name.into(), 1),
+                    "source convergence must not relinquish the local rename"
+                );
+            }
+            conn.execute("UPDATE collections SET name=invoke_source_name,invoke_name_overridden=0 WHERE id='board'", []).unwrap();
+            snapshot.boards[0].name = "D".into();
+            super::reconcile_invoke_board_snapshot_inner(&conn, &snapshot).unwrap();
+            assert_eq!(
+                read(&conn),
+                ("D".into(), "D".into(), 0),
+                "unmodified names follow upstream"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_board_adoption_preserves_ambiguous_names() {
+        let conn = Connection::open_in_memory().unwrap();
+        apply_all_migrations(&conn);
+        conn.execute(
+            "INSERT INTO collections (id,name,created_at) VALUES ('board','A',1)",
+            [],
+        )
+        .unwrap();
+        let mut snapshot = board_catalog(false);
+        for name in ["A", "B", "C"] {
+            snapshot.boards[0].name = name.into();
+            super::reconcile_invoke_board_snapshot_inner(&conn, &snapshot).unwrap();
+            let state: (String, i64) = conn
+                .query_row(
+                    "SELECT name,invoke_name_overridden FROM collections WHERE id='board'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                state,
+                ("A".into(), 1),
+                "matching the first catalog name cannot prove legacy rename intent"
+            );
+        }
+    }
+
+    #[test]
+    fn board_sync_off_first_and_different_sources_never_adopt_unknown_boards() {
+        for previous_source in [None, Some("other.db")] {
+            for mode in [
+                super::InvokeOwnerScopeMode::Owner,
+                super::InvokeOwnerScopeMode::Unselected,
+            ] {
+                let conn = Connection::open_in_memory().unwrap();
+                apply_all_migrations(&conn);
+                conn.execute_batch("INSERT INTO collections (id,name,created_at,source,invoke_owner_id,invoke_source_name,invoke_name_overridden) VALUES
+                    ('board','Local name',1,'invoke','owner-new','Old upstream',1),
+                    ('unmatched','Other unknown board',1,'invoke',NULL,NULL,1);
+                    INSERT INTO collections (id,name,created_at,source,invoke_source_id,invoke_owner_id) VALUES
+                    ('foreign','Foreign',1,'invoke','other.db','owner-new');
+                    INSERT INTO images(id,path,invoke_image_name,invoke_owner_id) VALUES
+                    ('image','C:/Current/outputs/images/image.png','image.png','owner-new');").unwrap();
+                if let Some(previous_source) = previous_source {
+                    conn.execute("INSERT INTO invoke_owner_scope_state (state_key,db_path,images_root,scope_mode,boards_verified,updated_at)
+                        VALUES ('current',?1,'C:/Other','all',1,1)", [previous_source]).unwrap();
+                }
+                let db_path = "C:/Current/databases/invokeai.db";
+                super::refresh_invoke_owner_scope_inner(
+                    &conn,
+                    &super::InvokeOwnerScopeInput {
+                        db_path: db_path.into(),
+                        images_root: "C:/Current".into(),
+                        mode,
+                        owner_id: Some("owner-new".into()),
+                        force_refresh: false,
+                    },
+                )
+                .unwrap();
+                let source: Option<String> = conn
+                    .query_row(
+                        "SELECT invoke_source_id FROM images WHERE id='image'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    source,
+                    Some(super::normalize_invoke_root(db_path)),
+                    "image paths still prove source binding"
+                );
+                let mut catalog = board_catalog(true);
+                catalog.db_path = db_path.into();
+                catalog.boards.push(super::InvokeBoardSnapshotBoard {
+                    id: "foreign".into(),
+                    name: "Upstream foreign".into(),
+                    created_at: 2,
+                    owner_id: Some("owner-new".into()),
+                });
+                assert_eq!(
+                    super::reconcile_invoke_board_snapshot_inner(&conn, &catalog)
+                        .unwrap()
+                        .changed_count(),
+                    0
+                );
+                let unknown: (String,Option<String>,i64) = conn.query_row("SELECT name,invoke_source_id,invoke_name_overridden FROM collections WHERE id='board'", [],
+                    |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).unwrap();
+                assert_eq!(
+                    unknown,
+                    ("Local name".into(), None, 1),
+                    "off-mode source preparation cannot adopt legacy boards"
+                );
+                conn.execute("UPDATE invoke_owner_scope_state SET boards_verified=1 WHERE state_key='current'", []).unwrap();
+                assert_eq!(conn.query_row("SELECT COUNT(*) FROM scoped_collections WHERE id IN ('board','unmatched','foreign')", [], |row| row.get::<_,i64>(0)).unwrap(),0,
+                    "unknown and cross-source boards stay guarded even after catalog verification");
+                catalog.ownership_only = false;
+                catalog.boards.truncate(1);
+                super::reconcile_invoke_board_snapshot_inner(&conn, &catalog).unwrap();
+                let adopted: (String, Option<String>) = conn
+                    .query_row(
+                        "SELECT name,invoke_source_id FROM collections WHERE id='board'",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    adopted,
+                    (
+                        "Local name".into(),
+                        Some(super::normalize_invoke_root(db_path))
+                    ),
+                    "sync-on may adopt a catalog-matched board authoritatively"
+                );
+                let unmatched: Option<String> = conn
+                    .query_row(
+                        "SELECT invoke_source_id FROM collections WHERE id='unmatched'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(unmatched, None, "unmatched legacy boards remain unbound");
+            }
+        }
+    }
+
+    #[test]
+    fn ownership_only_board_catalog_updates_only_bound_source_facts() {
+        let conn = Connection::open_in_memory().unwrap();
+        apply_all_migrations(&conn);
+        conn.execute("ALTER TABLE collections ADD COLUMN updated_at INTEGER", [])
+            .unwrap();
+        conn.execute_batch("INSERT INTO collections
+            (id,name,created_at,source,invoke_source_id,invoke_owner_id,invoke_board_verified,
+             invoke_source_name,invoke_source_present,invoke_name_overridden,invoke_suppressed,
+             color,is_pinned,is_archived,custom_thumbnail,updated_at) VALUES
+            ('board','Local',1,'invoke','invoke.db','owner-old',0,'Old source',0,1,1,'red',1,1,'keep.png',42),
+            ('absent','Absent',1,'invoke','invoke.db','owner-verified',1,'Absent source',1,1,1,'blue',1,1,'absent.png',43),
+            ('collision','Other source',1,'invoke','other.db','other-owner',0,'Other',0,0,0,NULL,0,0,NULL,44),
+            ('local','Ambit',1,'ambit','invoke.db',NULL,0,NULL,1,0,0,NULL,0,0,NULL,45),
+            ('unbound','Unbound',1,'invoke',NULL,NULL,0,NULL,1,0,0,NULL,0,0,NULL,46),
+            ('null-source','Legacy',1,NULL,'invoke.db',NULL,0,NULL,1,0,0,NULL,0,0,NULL,47);
+            INSERT INTO images(id,path,invoke_source_id,invoke_owner_id,invoke_image_name,board_id) VALUES ('image','image.png','invoke.db','owner-old','image.png','board');
+            INSERT INTO collection_images VALUES ('board','image');
+            INSERT INTO invoke_board_membership_snapshot VALUES ('board','source.png');
+            INSERT INTO invoke_board_membership_exclusions VALUES ('board','source.png');
+            INSERT INTO invoke_board_membership_additions VALUES ('board','image');").unwrap();
+        let contents = |conn: &Connection| -> Vec<Vec<rusqlite::types::Value>> {
+            let mut rows = Vec::new();
+            for query in [
+                "SELECT id,name,created_at,source,invoke_source_id,invoke_source_name,invoke_name_overridden,invoke_suppressed,color,is_pinned,is_archived,custom_thumbnail,updated_at FROM collections ORDER BY id",
+                "SELECT * FROM images ORDER BY id",
+                "SELECT * FROM collection_images ORDER BY collection_id,image_id",
+                "SELECT * FROM invoke_board_membership_snapshot ORDER BY collection_id,invoke_image_name",
+                "SELECT * FROM invoke_board_membership_exclusions ORDER BY collection_id,invoke_image_name",
+                "SELECT * FROM invoke_board_membership_additions ORDER BY collection_id,image_id",
+            ] {
+                let mut stmt = conn.prepare(query).unwrap();
+                let count = stmt.column_count();
+                rows.extend(stmt.query_map([], |row| (0..count).map(|i| row.get(i)).collect())
+                    .unwrap().collect::<Result<Vec<_>, _>>().unwrap());
+            }
+            rows
+        };
+        let before = contents(&conn);
+        let mut snapshot = board_catalog(true);
+        for id in ["collision", "local", "unbound", "null-source", "new"] {
+            let mut board = snapshot.boards[0].clone();
+            board.id = id.into();
+            snapshot.boards.push(board);
+        }
+        let result = super::reconcile_invoke_board_snapshot_inner(&conn, &snapshot).unwrap();
+        assert_eq!(
+            result,
+            super::InvokeBoardSnapshotResult {
+                collections_updated: 2,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            contents(&conn),
+            before,
+            "ownership refresh must neither insert boards nor mutate content, overlays or images"
+        );
+        let facts: Vec<(String,Option<String>,i64,i64)> = conn.prepare("SELECT id,invoke_owner_id,invoke_board_verified,invoke_source_present FROM collections ORDER BY id")
+            .unwrap().query_map([], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))
+            .unwrap().collect::<Result<_,_>>().unwrap();
+        assert_eq!(
+            facts,
+            vec![
+                ("absent".into(), Some("owner-verified".into()), 1, 0),
+                ("board".into(), Some("owner-new".into()), 1, 1),
+                ("collision".into(), Some("other-owner".into()), 0, 0),
+                ("local".into(), None, 0, 1),
+                ("null-source".into(), None, 0, 1),
+                ("unbound".into(), None, 0, 1),
+            ]
+        );
+        assert_eq!(
+            super::reconcile_invoke_board_snapshot_inner(&conn, &snapshot)
+                .unwrap()
+                .changed_count(),
+            0
+        );
+    }
+
+    #[test]
+    fn ownership_only_board_refresh_rolls_back_on_missing_board_failure() {
+        let conn = Connection::open_in_memory().unwrap();
+        apply_all_migrations(&conn);
+        conn.execute_batch("INSERT INTO collections (id,name,created_at,source,invoke_source_id,invoke_owner_id,invoke_board_verified) VALUES
+            ('board','Local',1,'invoke','invoke.db','old-owner',0),
+            ('absent','Absent',1,'invoke','invoke.db','verified-owner',1);
+            CREATE TRIGGER reject_missing_board BEFORE UPDATE OF invoke_source_present ON collections
+            WHEN NEW.invoke_source_present = 0 BEGIN SELECT RAISE(ABORT,'blocked missing board'); END;").unwrap();
+        let error =
+            super::reconcile_invoke_board_snapshot_inner(&conn, &board_catalog(true)).unwrap_err();
+        assert!(error.contains("blocked missing board"));
+        let state: (String,i64,i64) = conn.query_row("SELECT invoke_owner_id,invoke_board_verified,invoke_source_present FROM collections WHERE id='board'", [],
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).unwrap();
+        assert_eq!(
+            state,
+            ("old-owner".into(), 0, 1),
+            "the present-board update rolls back when any catalog write fails"
+        );
+    }
+
+    #[test]
+    fn ownership_only_catalog_rejects_content_requests_before_writes() {
+        let conn = Connection::open_in_memory().unwrap();
+        apply_all_migrations(&conn);
+        for invalid in 0..4 {
+            let mut snapshot = board_catalog(true);
+            match invalid {
+                0 => snapshot.reconcile_memberships = true,
+                1 => snapshot.delete_missing_collections = true,
+                2 => snapshot
+                    .memberships
+                    .push(super::InvokeBoardSnapshotMembership {
+                        image_name: "image.png".into(),
+                        board_id: "board".into(),
+                    }),
+                _ => {
+                    snapshot.mode = super::InvokeOwnerScopeMode::Owner;
+                    snapshot.owner_id = Some("owner".into());
+                }
+            }
+            assert!(super::reconcile_invoke_board_snapshot_inner(&conn, &snapshot).is_err());
+            assert_eq!(
+                conn.query_row("SELECT COUNT(*) FROM collections", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+        }
+        let snapshot: super::InvokeBoardSnapshotInput = serde_json::from_str(r#"{"dbPath":"invoke.db","mode":"all","ownerId":null,"boards":[],"memberships":[],"reconcileMemberships":false,"deleteMissingCollections":false}"#).unwrap();
+        assert!(
+            !snapshot.ownership_only,
+            "old callers retain their normal mode"
+        );
+    }
+
     #[test]
     fn authoritative_board_snapshot_preserves_revision_for_source_name_backfill() {
         let conn = Connection::open_in_memory().expect("in-memory db");
@@ -6609,6 +8326,7 @@ mod tests {
             memberships: Vec::new(),
             reconcile_memberships: false,
             delete_missing_collections: false,
+            ownership_only: false,
         };
 
         super::reconcile_invoke_board_snapshot_inner(&conn, &snapshot)
@@ -6637,7 +8355,7 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .expect("renamed board");
-        assert_eq!(renamed.0, "Renamed upstream");
+        assert_eq!(renamed.0, "Board A", "an ambiguous legacy name stays local");
         assert!(
             renamed.1 > 123,
             "a genuine upstream rename must advance Recently Updated order"
@@ -6717,6 +8435,7 @@ mod tests {
             ],
             reconcile_memberships: true,
             delete_missing_collections: true,
+            ownership_only: false,
         };
 
         super::reconcile_invoke_board_snapshot_inner(&conn, &snapshot)
@@ -6830,6 +8549,7 @@ mod tests {
             }],
             reconcile_memberships: true,
             delete_missing_collections: true,
+            ownership_only: false,
         };
         let mut catalog_snapshot = snapshot.clone();
         catalog_snapshot.mode = super::InvokeOwnerScopeMode::All;
@@ -6999,6 +8719,7 @@ mod tests {
                 ],
                 reconcile_memberships: true,
                 delete_missing_collections: true,
+                ownership_only: false,
             };
 
             let result = super::reconcile_invoke_board_snapshot_inner(&conn, &snapshot)
@@ -7039,5 +8760,204 @@ mod tests {
                 ]
             );
         }
+    }
+
+    /// Another connection takes the write lock, signals, holds it for `hold`, then commits.
+    fn hold_write_lock(db_path: &Path, hold: Duration) -> thread::JoinHandle<()> {
+        let db_path = db_path.to_owned();
+        let (locked_tx, locked_rx) = mpsc::sync_channel(0);
+        let holder = thread::spawn(move || {
+            let conn = Connection::open(&db_path).expect("open holder");
+            crate::db::configure_connection(&conn).expect("configure holder");
+            conn.execute_batch("BEGIN IMMEDIATE")
+                .expect("holder takes the write lock");
+            conn.execute(
+                "INSERT INTO collections (id, name, created_at) VALUES ('holder', 'Holder', 1)",
+                [],
+            )
+            .expect("holder writes");
+            locked_tx.send(()).expect("signal holder lock");
+            thread::sleep(hold);
+            conn.execute_batch("COMMIT").expect("holder commits");
+        });
+        locked_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("holder acquired the write lock");
+        holder
+    }
+
+    #[test]
+    fn save_images_batch_waits_out_a_write_hold_longer_than_the_old_retry_budget() {
+        // A background job can hold the write lock for many seconds (29 s in #547). An import that
+        // fails during the hold loses its files, so it must wait for the lock instead (#602).
+        // The old retry loop gave up after about 1.5 s, so hold well past that.
+        let (_temporary_database, db_path) = migrated_file_database("save-batch-waits");
+        let conn = Connection::open(&db_path).unwrap();
+        crate::db::configure_connection(&conn).unwrap();
+        let hold = Duration::from_millis(3_500);
+        let holder = hold_write_lock(&db_path, hold);
+
+        let started = Instant::now();
+        let saved =
+            super::save_images_batch_inner(&conn, &[create_image_record("waited", 100, 200, "{}")]);
+        let waited = started.elapsed();
+        holder.join().unwrap();
+
+        assert_eq!(saved, Ok(1));
+        assert!(
+            waited >= hold - Duration::from_millis(200),
+            "the batch should have waited for the hold, waited {waited:?}"
+        );
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM images WHERE id = 'waited'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn save_images_batch_returns_an_error_when_a_hold_outlasts_the_busy_timeout() {
+        // The wait is bounded by the busy timeout: a hold longer than it must fail the batch, so
+        // the caller can report or retry it, rather than hang the import.
+        let (_temporary_database, db_path) = migrated_file_database("save-batch-times-out");
+        let conn = Connection::open(&db_path).unwrap();
+        crate::db::configure_connection(&conn).unwrap();
+        conn.busy_timeout(Duration::from_millis(200)).unwrap();
+        let holder = hold_write_lock(&db_path, Duration::from_secs(2));
+
+        let started = Instant::now();
+        let saved = super::save_images_batch_inner(
+            &conn,
+            &[create_image_record("timed-out", 100, 200, "{}")],
+        );
+        let waited = started.elapsed();
+        holder.join().unwrap();
+
+        let error = saved.expect_err("a hold past the busy timeout must fail the batch");
+        assert!(error.contains("database is locked"), "{error}");
+        assert!(waited < Duration::from_millis(1_500), "waited {waited:?}");
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM images WHERE id = 'timed-out'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    fn replacement_fixture_dir(name: &str) -> PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("ambit-{name}-{}-{unique}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create thumbnail fixture directory");
+        dir
+    }
+
+    fn save_replacement_row(conn: &Connection, id: &str, replacement_path: &Path) {
+        let mut repaired = create_image_record(id, 100, 200, "{}");
+        repaired.thumbnail_path = replacement_path.to_string_lossy().to_string();
+        super::save_images_batch_with_decoded_replacements(conn, &[repaired], &BTreeMap::new())
+            .expect("save repaired row");
+    }
+
+    fn rescanned_record(id: &str, canonical_path: &Path) -> ImageRecord {
+        let mut rescanned = create_image_record(id, 101, 201, r#"{"positivePrompt":"rescan"}"#);
+        rescanned.thumbnail_path = canonical_path.to_string_lossy().to_string();
+        rescanned
+    }
+
+    #[test]
+    fn save_images_batch_does_not_trust_a_replacement_path_that_changed_after_it_was_decoded() {
+        // Replacements are decoded before the write lock so the decode does not block other
+        // writers (#602). If the row's replacement path changed in between, the earlier decode says
+        // nothing about the new file: it is checked again, and a broken one is not kept.
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        apply_all_migrations(&conn);
+        let dir = replacement_fixture_dir("replacement-changed");
+        let canonical_path = dir.join("img-changed.webp");
+        let replacement_path = dir.join("img-changed.replacement.webp");
+        fs::write(&canonical_path, b"canonical").unwrap();
+        fs::write(&replacement_path, b"not a webp").unwrap();
+        save_replacement_row(&conn, "img-changed", &replacement_path);
+        let decoded_earlier = BTreeMap::from([(
+            "img-changed".to_string(),
+            dir.join("img-changed-old.replacement.webp")
+                .to_string_lossy()
+                .to_string(),
+        )]);
+
+        super::save_images_batch_with_decoded_replacements(
+            &conn,
+            &[rescanned_record("img-changed", &canonical_path)],
+            &decoded_earlier,
+        )
+        .expect("rescan row");
+
+        let row = fetch_thumbnail_state(&conn, "img-changed");
+        assert_eq!(row.0, canonical_path.to_string_lossy());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_images_batch_keeps_a_replacement_added_after_the_pre_transaction_read() {
+        // A thumbnail repair can commit a replacement between the read before the lock and the
+        // transaction. A rescan must not overwrite it just because the earlier read missed it.
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        apply_all_migrations(&conn);
+        let dir = replacement_fixture_dir("replacement-added");
+        let canonical_path = dir.join("img-added.webp");
+        let replacement_path = dir.join("img-added.replacement.webp");
+        fs::write(&canonical_path, b"canonical").unwrap();
+        image::RgbaImage::from_pixel(512, 512, image::Rgba([0, 128, 255, 255]))
+            .save(&replacement_path)
+            .unwrap();
+        save_replacement_row(&conn, "img-added", &replacement_path);
+
+        super::save_images_batch_with_decoded_replacements(
+            &conn,
+            &[rescanned_record("img-added", &canonical_path)],
+            &BTreeMap::new(),
+        )
+        .expect("rescan row");
+
+        let row = fetch_thumbnail_state(&conn, "img-added");
+        assert_eq!(row.0, replacement_path.to_string_lossy());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn replacement_read_looks_rows_up_by_id() {
+        // This read runs under the write lock (#602). Through the thumbnail_source index it reads
+        // every Ambit row, nearly the whole library, for each 500-id chunk, so every other writer
+        // waits on a cost that grows with the library instead of the batch.
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        apply_all_migrations(&conn);
+        let mut stmt = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                super::active_replacement_paths_sql(super::ACTIVE_REPLACEMENT_CHUNK)
+            ))
+            .expect("explain replacement read");
+        let ids: Vec<String> = (0..super::ACTIVE_REPLACEMENT_CHUNK)
+            .map(|i| format!("id-{i}"))
+            .collect();
+        let plan: Vec<String> = stmt
+            .query_map(rusqlite::params_from_iter(&ids), |row| {
+                row.get::<_, String>(3)
+            })
+            .expect("plan rows")
+            .collect::<Result<_, _>>()
+            .expect("plan");
+        assert!(
+            plan.iter().all(|step| step.contains("(id=?)")),
+            "replacement read must look rows up by id: {plan:?}"
+        );
     }
 }

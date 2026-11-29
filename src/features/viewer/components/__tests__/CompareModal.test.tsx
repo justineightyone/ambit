@@ -8,13 +8,13 @@ import { useSettingsStore } from '../../../../stores/settingsStore';
 const resizeMocks = vi.hoisted(() => ({
     observe: vi.fn(),
     disconnect: vi.fn(),
-    callbacks: [] as ResizeObserverCallback[]
+    callbacks: [] as ResizeObserverCallback[],
 }));
 
 vi.mock('../../../library/components/SmartImage', () => ({
     SmartImage: ({ src, alt, style }: { src: string; alt: string; style?: React.CSSProperties }) => (
         <img src={src} alt={alt} style={style} />
-    )
+    ),
 }));
 
 const originalResizeObserverDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'ResizeObserver');
@@ -37,9 +37,9 @@ const createImage = (id: string, overrides: Partial<AIImage> = {}): AIImage => (
         cfg: id === 'a' ? 7 : 8,
         sampler: 'Euler',
         positivePrompt: id === 'a' ? 'red sunset over ocean' : 'blue sunrise above mountains',
-        negativePrompt: ''
+        negativePrompt: '',
     },
-    ...overrides
+    ...overrides,
 });
 
 const rect = (overrides: Partial<DOMRect> = {}): DOMRect => ({
@@ -52,7 +52,7 @@ const rect = (overrides: Partial<DOMRect> = {}): DOMRect => ({
     width: 1000,
     height: 600,
     toJSON: () => ({}),
-    ...overrides
+    ...overrides,
 });
 
 const renderModal = (overrides: Partial<React.ComponentProps<typeof CompareModal>> = {}) => {
@@ -62,7 +62,7 @@ const renderModal = (overrides: Partial<React.ComponentProps<typeof CompareModal
         onClose: vi.fn(),
         onToggleFavorite: vi.fn(),
         onTogglePin: vi.fn(),
-        ...overrides
+        ...overrides,
     };
     return { props, ...render(<CompareModal {...props} />) };
 };
@@ -96,6 +96,15 @@ describe('CompareModal', () => {
         } else {
             Reflect.deleteProperty(globalThis, 'ResizeObserver');
         }
+    });
+
+    it('shows the name of a record-shaped model instead of crashing', () => {
+        const record = { name: 'Record model', key: 'k', hash: 'h', base: 'sdxl', type: 'main' };
+        const imageA = createImage('a');
+        renderModal({ imageA: { ...imageA, metadata: { ...imageA.metadata, model: record as unknown as string } } });
+
+        expect(screen.getByText('Record model')).toBeTruthy();
+        expect(screen.getByText('Model B')).toBeTruthy();
     });
 
     it('renders metadata and prompt differences and forwards image actions', () => {
@@ -167,12 +176,30 @@ describe('CompareModal', () => {
         fireEvent.click(screen.getByText('Split'));
     });
 
+    it('does not carry the overlay hover reveal into a later visit to overlay mode', () => {
+        const { container } = renderModal();
+        const root = container.firstElementChild as HTMLElement;
+        const revealLayer = () => container.querySelector('div.transition-opacity.duration-300.ease-out');
+
+        fireEvent.click(screen.getByText('Overlay'));
+        expect(revealLayer()?.className).toContain('opacity-0');
+        fireEvent.mouseMove(root, { clientX: 500, clientY: 300 });
+        expect(revealLayer()?.className).toContain('opacity-100');
+
+        fireEvent.click(screen.getByText('Split'));
+        expect(revealLayer()).toBeNull();
+        fireEvent.click(screen.getByText('Overlay'));
+
+        expect(revealLayer()?.className).toContain('opacity-0');
+        expect(revealLayer()?.className).not.toContain('opacity-100');
+    });
+
     it('switches prompt modes, toggles and resizes the sidebar, and handles identical prompts', () => {
         const identical = createImage('b', {
             metadata: {
                 ...createImage('b').metadata,
-                positivePrompt: 'red sunset over ocean'
-            }
+                positivePrompt: 'red sunset over ocean',
+            },
         });
         const { container } = renderModal({ imageB: identical });
 
@@ -220,12 +247,12 @@ describe('CompareModal', () => {
         Object.defineProperty(globalThis, 'ResizeObserver', {
             configurable: true,
             writable: true,
-            value: MockResizeObserver
+            value: MockResizeObserver,
         });
 
         const view = renderModal({
             imageA: createImage('a', { width: 0, height: 0 }),
-            imageB: createImage('b', { width: 0, height: 0 })
+            imageB: createImage('b', { width: 0, height: 0 }),
         });
         expect(resizeMocks.observe).toHaveBeenCalled();
 

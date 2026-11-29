@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri_specta::Event as SpectaEvent;
 
+use crate::scanner::utils::{app_thumbnail_dir, validate_thumbnail_dir};
+
 const CURRENT_THUMBNAIL_VERSION: i64 = super::CURRENT_THUMBNAIL_VERSION as i64;
 const FAILURE_BACKOFF_MS: i64 = 60 * 60 * 1000;
 const DB_FLUSH_LIMIT: usize = 100;
@@ -41,8 +43,8 @@ impl ThumbnailOptimizationProfile {
 
         match self {
             Self::Quiet => 1,
-            Self::Balanced => std::cmp::max(1, std::cmp::min(6, available / 2)),
-            Self::Fast => std::cmp::max(1, std::cmp::min(12, available.saturating_sub(1))),
+            Self::Balanced => (available / 2).clamp(1, 6),
+            Self::Fast => available.saturating_sub(1).clamp(1, 12),
         }
     }
 
@@ -468,12 +470,13 @@ impl Drop for SourceRootProbeGuard {
 
 #[tauri::command(rename_all = "camelCase")]
 #[specta::specta]
-pub async fn start_thumbnail_optimization_job(
-    app: tauri::AppHandle,
+pub async fn start_thumbnail_optimization_job<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: tauri::State<'_, ThumbnailOptimizationState>,
     config: ThumbnailOptimizationConfig,
     owner_id: String,
 ) -> Result<ThumbnailOptimizationResult, String> {
+    validate_thumbnail_dir(Some(&config.thumbnail_dir), &app_thumbnail_dir(&app)?)?;
     let is_cancelled = state.is_cancelled.clone();
     let is_running = state.is_running.clone();
     let manual_operation = state.manual_operation.clone();
@@ -542,11 +545,12 @@ pub fn finish_thumbnail_repair_operation(
 
 #[tauri::command(rename_all = "camelCase")]
 #[specta::specta]
-pub async fn repair_thumbnail_batch(
-    app: tauri::AppHandle,
+pub async fn repair_thumbnail_batch<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: tauri::State<'_, ThumbnailOptimizationState>,
     input: ThumbnailRepairBatchInput,
 ) -> Result<ThumbnailRepairBatchResult, String> {
+    validate_thumbnail_dir(Some(&input.thumbnail_dir), &app_thumbnail_dir(&app)?)?;
     if input.ids.len() > MAX_REPAIR_BATCH_SIZE {
         return Err(format!(
             "Thumbnail repair batch exceeds the {MAX_REPAIR_BATCH_SIZE}-image limit"
@@ -630,8 +634,8 @@ pub async fn retry_failed_thumbnail_optimizations(app: tauri::AppHandle) -> Resu
     .map_err(|e| e.to_string())?
 }
 
-fn run_thumbnail_optimization_job(
-    app: tauri::AppHandle,
+fn run_thumbnail_optimization_job<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     is_cancelled: Arc<AtomicBool>,
     is_throttled: Arc<AtomicBool>,
     config: ThumbnailOptimizationConfig,
@@ -668,10 +672,7 @@ fn run_thumbnail_optimization_job(
             &result,
             started_at,
             config.profile,
-            0,
-            0,
-            0,
-            0,
+            ProgressTimings::default(),
             ThumbnailOptimizationPhase::Discovering,
             false,
         ),
@@ -776,10 +777,12 @@ fn run_thumbnail_optimization_job(
                             &result,
                             started_at,
                             config.profile,
-                            last_batch_ms,
-                            last_db_ms,
-                            millis_to_u64(encode_ms_since_progress),
-                            last_candidate_fetch_ms,
+                            ProgressTimings {
+                                batch_ms: last_batch_ms,
+                                db_ms: last_db_ms,
+                                encode_ms: millis_to_u64(encode_ms_since_progress),
+                                candidate_fetch_ms: last_candidate_fetch_ms,
+                            },
                             ThumbnailOptimizationPhase::Persisting,
                             is_throttled.load(Ordering::SeqCst),
                         ),
@@ -799,10 +802,12 @@ fn run_thumbnail_optimization_job(
                             &result,
                             started_at,
                             config.profile,
-                            last_batch_ms,
-                            last_db_ms,
-                            millis_to_u64(encode_ms_since_progress),
-                            last_candidate_fetch_ms,
+                            ProgressTimings {
+                                batch_ms: last_batch_ms,
+                                db_ms: last_db_ms,
+                                encode_ms: millis_to_u64(encode_ms_since_progress),
+                                candidate_fetch_ms: last_candidate_fetch_ms,
+                            },
                             if is_throttled.load(Ordering::SeqCst) {
                                 ThumbnailOptimizationPhase::Throttled
                             } else {
@@ -851,10 +856,12 @@ fn run_thumbnail_optimization_job(
             &result,
             started_at,
             config.profile,
-            last_batch_ms,
-            last_db_ms,
-            millis_to_u64(encode_ms_since_progress),
-            last_candidate_fetch_ms,
+            ProgressTimings {
+                batch_ms: last_batch_ms,
+                db_ms: last_db_ms,
+                encode_ms: millis_to_u64(encode_ms_since_progress),
+                candidate_fetch_ms: last_candidate_fetch_ms,
+            },
             ThumbnailOptimizationPhase::Complete,
             is_throttled.load(Ordering::SeqCst),
         ),
@@ -877,8 +884,8 @@ fn run_thumbnail_optimization_job(
     Ok(result)
 }
 
-fn run_thumbnail_repair_batch(
-    app: tauri::AppHandle,
+fn run_thumbnail_repair_batch<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     is_cancelled: Arc<AtomicBool>,
     input: ThumbnailRepairBatchInput,
 ) -> Result<ThumbnailRepairBatchResult, String> {
@@ -1035,20 +1042,31 @@ fn get_thumbnail_optimization_failures_for_conn(
     Ok(ThumbnailOptimizationFailureList { failures })
 }
 
+const RETRY_FAILED_THUMBNAILS_SQL: &str = "UPDATE images
+     SET thumbnail_failure_count = 0,
+         thumbnail_last_error = NULL,
+         thumbnail_last_attempt_at = NULL
+     WHERE EXISTS (SELECT 1 FROM scoped_images AS scoped WHERE scoped.id = images.id)
+       AND is_deleted = 0
+       AND media_type = 'image'
+       AND is_missing = 0
+       AND COALESCE(thumbnail_failure_count, 0) > 0";
+
+const MARK_AMBIT_THUMBNAILS_STALE_SQL: &str = "UPDATE images
+     SET thumbnail_version = 0
+     WHERE thumbnail_source = 'ambit'
+       AND COALESCE(thumbnail_version, 0) >= ?1
+       AND thumbnail_path IS NOT NULL
+       AND thumbnail_path != ''
+       AND path != thumbnail_path
+       AND EXISTS (
+           SELECT 1 FROM scoped_images AS scoped
+           WHERE scoped.id = images.id AND scoped.invoke_scope_hidden = 0
+       )";
+
 fn retry_failed_thumbnail_optimizations_for_conn(conn: &Connection) -> Result<usize, String> {
-    conn.execute(
-        "UPDATE images
-         SET thumbnail_failure_count = 0,
-             thumbnail_last_error = NULL,
-             thumbnail_last_attempt_at = NULL
-         WHERE id IN (SELECT id FROM scoped_images)
-           AND is_deleted = 0
-           AND media_type = 'image'
-           AND is_missing = 0
-           AND COALESCE(thumbnail_failure_count, 0) > 0",
-        [],
-    )
-    .map_err(|e| e.to_string())
+    conn.execute(RETRY_FAILED_THUMBNAILS_SQL, [])
+        .map_err(|e| e.to_string())
 }
 
 fn mark_current_ambit_thumbnails_stale_if_cache_missing_or_empty(
@@ -1060,14 +1078,7 @@ fn mark_current_ambit_thumbnails_stale_if_cache_missing_or_empty(
     }
 
     conn.execute(
-        "UPDATE images
-         SET thumbnail_version = 0
-         WHERE thumbnail_source = 'ambit'
-           AND COALESCE(thumbnail_version, 0) >= ?1
-           AND thumbnail_path IS NOT NULL
-           AND thumbnail_path != ''
-           AND path != thumbnail_path
-           AND id IN (SELECT id FROM scoped_images WHERE invoke_scope_hidden = 0)",
+        MARK_AMBIT_THUMBNAILS_STALE_SQL,
         params![CURRENT_THUMBNAIL_VERSION],
     )
     .map_err(|error| error.to_string())
@@ -1209,17 +1220,29 @@ fn flush_pending_thumbnail_results(
     Ok(elapsed_ms(db_started_at))
 }
 
-fn build_progress_payload(
-    result: &ThumbnailOptimizationResult,
-    started_at: Instant,
-    profile: ThumbnailOptimizationProfile,
+/// Stage timings reported with one optimization progress update.
+#[derive(Debug, Clone, Copy, Default)]
+struct ProgressTimings {
     batch_ms: u64,
     db_ms: u64,
     encode_ms: u64,
     candidate_fetch_ms: u64,
+}
+
+fn build_progress_payload(
+    result: &ThumbnailOptimizationResult,
+    started_at: Instant,
+    profile: ThumbnailOptimizationProfile,
+    timings: ProgressTimings,
     phase: ThumbnailOptimizationPhase,
     is_throttled: bool,
 ) -> ThumbnailOptimizationProgress {
+    let ProgressTimings {
+        batch_ms,
+        db_ms,
+        encode_ms,
+        candidate_fetch_ms,
+    } = timings;
     let elapsed_seconds = started_at.elapsed().as_secs_f64();
     let images_per_second = if elapsed_seconds > 0.0 {
         result.checked as f64 / elapsed_seconds
@@ -1550,6 +1573,7 @@ fn persist_thumbnail_results(
 ) -> Result<BatchStats, String> {
     let mut stats = BatchStats::default();
     let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let _hold = crate::db::write_hold::WriteHold::begin("thumbnails.persist_results");
 
     tx.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS thumbnail_optimizer_results (
@@ -1564,8 +1588,12 @@ fn persist_thumbnail_results(
          CREATE TEMP TABLE IF NOT EXISTS thumbnail_optimizer_affected_scopes (
              scope_key TEXT PRIMARY KEY
          ) WITHOUT ROWID;
+         CREATE TEMP TABLE IF NOT EXISTS thumbnail_optimizer_cache_changes (
+             id TEXT PRIMARY KEY
+         ) WITHOUT ROWID;
          DELETE FROM thumbnail_optimizer_results;
-         DELETE FROM thumbnail_optimizer_affected_scopes;",
+         DELETE FROM thumbnail_optimizer_affected_scopes;
+         DELETE FROM thumbnail_optimizer_cache_changes;",
     )
     .map_err(|e| e.to_string())?;
 
@@ -1702,12 +1730,25 @@ fn persist_thumbnail_results(
                 |row| row.get::<_, i64>(0),
             )
             .map_err(|e| e.to_string())?;
+        // Facet and collection caches keep only the thumbnail path. A regenerated thumbnail
+        // usually keeps its path (the name is a hash of the source), so only a new path or a
+        // missing file changes what those caches show (#530).
+        tx.execute(
+            "INSERT OR IGNORE INTO thumbnail_optimizer_cache_changes (id)
+             SELECT result.id
+             FROM thumbnail_optimizer_results result
+             JOIN images ON images.id = result.id
+             WHERE result.outcome = 'missing'
+                OR (result.outcome = 'success' AND images.thumbnail_path IS NOT result.thumbnail_path)",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
         tx.execute(
             "INSERT OR IGNORE INTO thumbnail_optimizer_affected_scopes (scope_key)
              SELECT DISTINCT visible.scope_key
              FROM thumbnail_optimizer_results result
              CROSS JOIN invoke_scope_cache_visible_image_scopes visible
-             WHERE result.outcome IN ('success', 'missing')
+             WHERE result.id IN (SELECT id FROM thumbnail_optimizer_cache_changes)
                AND visible.image_id = result.id",
             [],
         )
@@ -1760,7 +1801,7 @@ fn persist_thumbnail_results(
              JOIN images ON images.id = result.id
              JOIN invoke_scope_cache_visible_image_scopes visible
                ON visible.image_id = result.id
-             WHERE result.outcome IN ('success', 'missing')
+             WHERE result.id IN (SELECT id FROM thumbnail_optimizer_cache_changes)
              ON CONFLICT(scope_key, domain, facet_type, resource_name) DO NOTHING;
 
              INSERT INTO invoke_scope_cache_dirty_items
@@ -1771,7 +1812,7 @@ fn persist_thumbnail_results(
              JOIN images ON images.id = result.id
              JOIN invoke_scope_cache_visible_image_scopes visible
                ON visible.image_id = result.id
-             WHERE result.outcome IN ('success', 'missing')
+             WHERE result.id IN (SELECT id FROM thumbnail_optimizer_cache_changes)
              ON CONFLICT(scope_key, domain, facet_type, resource_name) DO NOTHING;
 
              INSERT INTO invoke_scope_cache_dirty_items
@@ -1783,27 +1824,27 @@ fn persist_thumbnail_results(
                         resource.lora_name AS resource_name
                  FROM thumbnail_optimizer_results result
                  JOIN image_loras resource ON resource.image_id = result.id
-                 WHERE result.outcome IN ('success', 'missing')
+                 WHERE result.id IN (SELECT id FROM thumbnail_optimizer_cache_changes)
                  UNION
                  SELECT result.id, 'embeddings', resource.embedding_name
                  FROM thumbnail_optimizer_results result
                  JOIN image_embeddings resource ON resource.image_id = result.id
-                 WHERE result.outcome IN ('success', 'missing')
+                 WHERE result.id IN (SELECT id FROM thumbnail_optimizer_cache_changes)
                  UNION
                  SELECT result.id, 'hypernetworks', resource.hypernetwork_name
                  FROM thumbnail_optimizer_results result
                  JOIN image_hypernetworks resource ON resource.image_id = result.id
-                 WHERE result.outcome IN ('success', 'missing')
+                 WHERE result.id IN (SELECT id FROM thumbnail_optimizer_cache_changes)
                  UNION
                  SELECT result.id, 'control_nets', resource.controlnet_name
                  FROM thumbnail_optimizer_results result
                  JOIN image_controlnets resource ON resource.image_id = result.id
-                 WHERE result.outcome IN ('success', 'missing')
+                 WHERE result.id IN (SELECT id FROM thumbnail_optimizer_cache_changes)
                  UNION
                  SELECT result.id, 'ip_adapters', resource.ipadapter_name
                  FROM thumbnail_optimizer_results result
                  JOIN image_ipadapters resource ON resource.image_id = result.id
-                 WHERE result.outcome IN ('success', 'missing')
+                 WHERE result.id IN (SELECT id FROM thumbnail_optimizer_cache_changes)
              ) resources
              JOIN invoke_scope_cache_visible_image_scopes visible
                ON visible.image_id = resources.image_id
@@ -1835,7 +1876,8 @@ fn persist_thumbnail_results(
 
     tx.execute_batch(
         "DELETE FROM thumbnail_optimizer_results;
-         DELETE FROM thumbnail_optimizer_affected_scopes;",
+         DELETE FROM thumbnail_optimizer_affected_scopes;
+         DELETE FROM thumbnail_optimizer_cache_changes;",
     )
     .map_err(|e| e.to_string())?;
 
@@ -2033,11 +2075,17 @@ fn load_thumbnail_candidates_for_ids(
     Ok(candidates)
 }
 
-fn emit_progress(app: &tauri::AppHandle, progress: &ThumbnailOptimizationProgress) {
+fn emit_progress<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    progress: &ThumbnailOptimizationProgress,
+) {
     let _ = progress.clone().emit(app);
 }
 
-fn emit_complete(app: &tauri::AppHandle, result: &ThumbnailOptimizationResult) {
+fn emit_complete<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    result: &ThumbnailOptimizationResult,
+) {
     let _ = ThumbnailOptimizationComplete(result.clone()).emit(app);
 }
 
@@ -2059,6 +2107,24 @@ fn millis_to_u64(value: u128) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // #466: the retry and cache-loss writes run over the library. A scope check that reads
+    // the whole library as a list holds the write lock for that read as well.
+    #[test]
+    fn thumbnail_bulk_writes_check_scope_by_row() {
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        for migration in crate::db::migrations::init_db() {
+            conn.execute_batch(migration.sql).expect("apply migration");
+        }
+        let mut scans = Vec::new();
+        for sql in [RETRY_FAILED_THUMBNAILS_SQL, MARK_AMBIT_THUMBNAILS_STALE_SQL] {
+            scans.push(crate::db::subquery_scans(&conn, sql));
+        }
+        assert!(
+            scans.iter().all(Vec::is_empty),
+            "scope checks must not scan: {scans:?}"
+        );
+    }
 
     fn setup_queue_db() -> Connection {
         let conn = Connection::open_in_memory().expect("in-memory db");
@@ -2602,10 +2668,12 @@ mod tests {
             &result,
             started_at,
             ThumbnailOptimizationProfile::Balanced,
-            12,
-            0,
-            millis_to_u64(encode_ms),
-            7,
+            ProgressTimings {
+                batch_ms: 12,
+                db_ms: 0,
+                encode_ms: millis_to_u64(encode_ms),
+                candidate_fetch_ms: 7,
+            },
             ThumbnailOptimizationPhase::Throttled,
             true,
         );
@@ -2625,10 +2693,7 @@ mod tests {
             &ThumbnailOptimizationResult::default(),
             Instant::now(),
             ThumbnailOptimizationProfile::Balanced,
-            0,
-            0,
-            0,
-            0,
+            ProgressTimings::default(),
             ThumbnailOptimizationPhase::Discovering,
             false,
         );
@@ -3260,6 +3325,131 @@ mod tests {
         assert_eq!(row.5, None);
     }
 
+    // #401: both optimizer commands refuse a thumbnail folder that is not Ambit's own
+    // before they write to it. The test calls the commands themselves (#418), so it fails
+    // if either command stops checking the folder.
+    #[test]
+    fn optimizer_commands_refuse_a_foreign_thumbnail_dir_before_writing_to_it() {
+        use tauri::Manager;
+
+        let temp_root = temp_thumbnail_dir("foreign-thumbnail-dir");
+        let _ = fs::remove_dir_all(&temp_root);
+        fs::create_dir_all(&temp_root).expect("temp root");
+        // The mock app's data folders, and so its database and own thumbnail folder,
+        // live in `temp_root`.
+        let app = crate::library_grants::test_app(&temp_root);
+        app.manage(ThumbnailOptimizationState::default());
+        // The job emits progress, so a job that skipped the check would reach its writes.
+        tauri_specta::Builder::<tauri::test::MockRuntime>::new()
+            .events(tauri_specta::collect_events![
+                ThumbnailOptimizationProgress,
+                ThumbnailOptimizationComplete
+            ])
+            .mount_events(app.handle());
+        let own = app_thumbnail_dir(app.handle()).expect("own thumbnail folder");
+        let foreign = temp_root.join("foreign");
+        fs::create_dir_all(&foreign).expect("foreign directory");
+        let source_path = temp_root.join("source.png");
+        image::ImageBuffer::from_pixel(8, 8, image::Rgba([0_u8, 0, 255, 255]))
+            .save(&source_path)
+            .expect("source image");
+
+        // One image that needs a thumbnail, in the database the commands open.
+        let db_path = crate::db::resolve_db_path(app.handle()).expect("database path");
+        let seed = setup_queue_db();
+        insert_image(&seed, "foreign-dir", None, None, 0, 20);
+        seed.execute(
+            "UPDATE images SET path = ?1 WHERE id = 'foreign-dir'",
+            [source_path.to_string_lossy().as_ref()],
+        )
+        .expect("set source path");
+        seed.execute("VACUUM INTO ?1", [db_path.to_string_lossy().as_ref()])
+            .expect("write the database file");
+        drop(seed);
+
+        let webp_count = |dir: &Path| {
+            fs::read_dir(dir)
+                .map(|entries| {
+                    entries
+                        .filter_map(Result::ok)
+                        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "webp"))
+                        .count()
+                })
+                .unwrap_or(0)
+        };
+        let thumbnail_path = || {
+            Connection::open(&db_path)
+                .expect("open database")
+                .query_row(
+                    "SELECT thumbnail_path FROM images WHERE id = 'foreign-dir'",
+                    [],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .expect("read thumbnail path")
+        };
+        let refused = |error: String| {
+            error.starts_with("Thumbnail folder must be Ambit's own thumbnail folder")
+        };
+        let owner_id = "optimizer-test".to_string();
+        let repair = |dir: &Path, operation_id: u64| {
+            tauri::async_runtime::block_on(repair_thumbnail_batch(
+                app.handle().clone(),
+                app.state::<ThumbnailOptimizationState>(),
+                ThumbnailRepairBatchInput {
+                    operation_id,
+                    ids: vec!["foreign-dir".to_string()],
+                    thumbnail_dir: dir.to_string_lossy().into_owned(),
+                    source_roots: Vec::new(),
+                    force: true,
+                    respect_backoff: false,
+                },
+            ))
+        };
+
+        let job = tauri::async_runtime::block_on(start_thumbnail_optimization_job(
+            app.handle().clone(),
+            app.state::<ThumbnailOptimizationState>(),
+            ThumbnailOptimizationConfig {
+                thumbnail_dir: foreign.to_string_lossy().into_owned(),
+                include_upgradeable: true,
+                profile: ThumbnailOptimizationProfile::Quiet,
+                source_roots: Vec::new(),
+            },
+            owner_id.clone(),
+        ));
+        assert!(
+            job.is_err_and(refused),
+            "the optimization job refuses a foreign thumbnail folder"
+        );
+        assert_eq!(webp_count(&foreign), 0, "the job writes nothing there");
+        assert_eq!(thumbnail_path(), None, "the job records no thumbnail");
+
+        let operation_id = tauri::async_runtime::block_on(begin_thumbnail_repair_operation(
+            app.state::<ThumbnailOptimizationState>(),
+            owner_id.clone(),
+        ))
+        .expect("begin repair operation");
+        assert!(
+            repair(&foreign, operation_id).is_err_and(refused),
+            "the repair batch refuses a foreign thumbnail folder"
+        );
+        assert_eq!(webp_count(&foreign), 0, "the repair writes nothing there");
+        assert_eq!(thumbnail_path(), None, "the repair records no thumbnail");
+
+        // The same repair into Ambit's own folder writes a thumbnail, so the folder
+        // check is what stopped the writes above.
+        fs::create_dir_all(&own).expect("own thumbnail directory");
+        let repaired = repair(&own, operation_id).expect("repair into the own folder");
+        assert_eq!(repaired.updates.len(), 1);
+        assert_eq!(webp_count(&own), 1);
+        assert!(thumbnail_path().is_some());
+
+        finish_thumbnail_repair_operation(app.state::<ThumbnailOptimizationState>(), operation_id)
+            .expect("finish repair operation");
+        drop(app);
+        let _ = fs::remove_dir_all(temp_root);
+    }
+
     #[test]
     fn forced_repair_persistence_failure_preserves_active_thumbnail_and_bounded_slots() {
         let temp_root = temp_thumbnail_dir("persistence-failure");
@@ -3514,7 +3704,7 @@ mod tests {
     fn migrated_repair_batch_marks_only_visible_scopes_with_selective_dirty_items() {
         let mut conn = Connection::open_in_memory().expect("in-memory db");
         for migration in crate::db::migrations::init_db() {
-            conn.execute_batch(&migration.sql)
+            conn.execute_batch(migration.sql)
                 .expect("apply production migration");
         }
         conn.execute_batch(
@@ -3727,12 +3917,111 @@ mod tests {
         assert_eq!(dirty_items, expected_dirty_items);
     }
 
+    // Thumbnail names are a hash of the source, so an upgrade usually rewrites the same path.
+    // Facet and collection caches keep only that path, so a prepared InvokeAI view stays
+    // restorable; marking it would make the next switch recount every smart collection (#530).
+    // A new path still marks every scope that shows the image.
+    #[test]
+    fn same_path_thumbnail_upgrade_leaves_prepared_scopes_ready() {
+        let mut conn = Connection::open_in_memory().expect("in-memory db");
+        for migration in crate::db::migrations::init_db() {
+            conn.execute_batch(migration.sql)
+                .expect("apply production migration");
+        }
+        conn.execute_batch(
+            "INSERT INTO invoke_owner_scope_state (
+                 state_key, db_path, images_root, scope_mode, owner_id, updated_at
+             ) VALUES ('current', 'D:/Invoke/databases/invokeai.db', 'D:/Invoke',
+                       'owner', 'owner-a', 1);
+             INSERT INTO invoke_scope_cache_state (
+                 scope_key, db_path, images_root, scope_mode, owner_id,
+                 status, generation, built_generation, updated_at
+             ) VALUES
+                 ('all', 'D:/Invoke/databases/invokeai.db', 'D:/Invoke',
+                  'all', NULL, 'ready', 4, 4, 1),
+                 ('owner-a', 'D:/Invoke/databases/invokeai.db', 'D:/Invoke',
+                  'owner', 'owner-a', 'ready', 4, 4, 1);
+             INSERT INTO images (
+                 id, path, timestamp, invoke_source_id, invoke_owner_id, thumbnail_path
+             ) VALUES
+                 ('upgraded', 'D:/Invoke/outputs/images/upgraded.png', 3,
+                  'D:/Invoke/databases/invokeai.db', 'owner-a', 'C:/thumbs/upgraded.webp');
+             UPDATE invoke_scope_cache_state
+             SET status = 'ready', generation = 4, built_generation = 4;
+             DELETE FROM invoke_scope_cache_dirty_items;",
+        )
+        .expect("seed scoped cache fixture");
+        let scopes = |conn: &Connection| {
+            conn.prepare(
+                "SELECT scope_key, status,
+                        (SELECT COUNT(*) FROM invoke_scope_cache_dirty_items items
+                         WHERE items.scope_key = state.scope_key)
+                 FROM invoke_scope_cache_state state ORDER BY scope_key",
+            )
+            .expect("scope query")
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .expect("scopes")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect scopes")
+        };
+        let upgrade = |conn: &mut Connection, thumbnail_path: &str| {
+            persist_thumbnail_results(
+                conn,
+                &[ThumbnailItemResult::Success {
+                    id: "upgraded".to_string(),
+                    thumbnail_path: thumbnail_path.to_string(),
+                    micro_thumbnail: Some("micro".to_string()),
+                    reused: false,
+                    processing_ms: 1,
+                }],
+                100,
+            )
+            .expect("persist upgrade")
+        };
+
+        assert_eq!(upgrade(&mut conn, "C:/thumbs/upgraded.webp").optimized, 1);
+        assert_eq!(
+            scopes(&conn),
+            vec![
+                ("all".to_string(), "ready".to_string(), 0),
+                ("owner-a".to_string(), "ready".to_string(), 0),
+            ],
+            "a same-path upgrade left a prepared view dirty"
+        );
+        let version: i64 = conn
+            .query_row(
+                "SELECT thumbnail_version FROM images WHERE id = 'upgraded'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("thumbnail version");
+        assert_eq!(
+            version, CURRENT_THUMBNAIL_VERSION,
+            "the upgrade itself was saved"
+        );
+
+        upgrade(&mut conn, "C:/thumbs/upgraded.replacement.webp");
+        let marked = scopes(&conn);
+        assert!(
+            marked
+                .iter()
+                .all(|(_, status, items)| status == "dirty" && *items > 0),
+            "a new path must mark every scope that shows it: {marked:?}"
+        );
+    }
+
     #[test]
     fn migrated_schema_scales_missing_reconciliation_per_scope_and_uses_disjoint_queue_indexes() {
         const IMAGE_COUNT: usize = 2_000;
         let mut conn = Connection::open_in_memory().expect("in-memory db");
         for migration in crate::db::migrations::init_db() {
-            conn.execute_batch(&migration.sql)
+            conn.execute_batch(migration.sql)
                 .expect("apply production migration");
         }
         conn.execute_batch(
@@ -3901,7 +4190,7 @@ mod tests {
         const REPAIR_COUNT: usize = 4_500;
         let mut conn = Connection::open_in_memory().expect("in-memory db");
         for migration in crate::db::migrations::init_db() {
-            conn.execute_batch(&migration.sql)
+            conn.execute_batch(migration.sql)
                 .expect("apply production migration");
         }
 
@@ -4048,7 +4337,7 @@ mod tests {
             .expect("inspect benchmark schema");
         if has_candidate_views == 0 {
             conn.execute_batch(
-                &crate::db::migrations::m79_thumbnail_repair_candidates::migration79().sql,
+                crate::db::migrations::m79_thumbnail_repair_candidates::migration79().sql,
             )
             .expect("apply migration 79 to benchmark copy");
         }
@@ -4383,6 +4672,10 @@ mod tests {
         static PROBE_REGISTRY: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
         let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let first_starts = starts.clone();
+        // The first worker stays stalled until the test releases it, so no
+        // assertion depends on how long a sleep outlasts the main thread.
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
 
         let first = run_cancellable_probe(
             &PROBE_REGISTRY,
@@ -4391,7 +4684,8 @@ mod tests {
             Duration::from_millis(20),
             move || {
                 first_starts.fetch_add(1, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(200));
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
                 true
             },
         );
@@ -4409,16 +4703,22 @@ mod tests {
 
         assert_eq!(first, SourceRootProbeResult::Unavailable);
         assert_eq!(second, SourceRootProbeResult::Busy);
+        started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("first probe worker should start");
         assert_eq!(starts.load(Ordering::SeqCst), 1);
 
+        // A healthy root must still get a worker. Its timeout is generous so the
+        // result does not depend on how quickly the scheduler runs the worker.
         let healthy = run_cancellable_probe(
             &PROBE_REGISTRY,
             "healthy".to_string(),
             &AtomicBool::new(false),
-            Duration::from_millis(20),
+            Duration::from_secs(10),
             || true,
         );
         assert_eq!(healthy, SourceRootProbeResult::Available);
+        let _ = release_tx.send(());
     }
 
     #[test]

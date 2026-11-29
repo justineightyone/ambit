@@ -3,6 +3,8 @@ import { fireEvent, render, screen, waitFor } from '../../../../test/testUtils';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { GeneratorTool, type VideoAsset } from '../../../../types';
 import { VideoViewer } from '../VideoViewer';
+import { endOwnerSwitchForTest, OWNER_SWITCH_TOAST, startOwnerSwitchForTest } from '../../../../test/ownerSwitch';
+import { useWorkflowGraphStore } from '../../../../stores/workflowGraphStore';
 
 const mocks = vi.hoisted(() => ({
     updateVideoPlaybackStatus: vi.fn().mockResolvedValue(undefined),
@@ -21,33 +23,31 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('../../../../services/db/imageRepo', () => ({
     getImageWithFullMetadata: mocks.getImageWithFullMetadata,
-    updateVideoPlaybackStatus: mocks.updateVideoPlaybackStatus
+    updateVideoPlaybackStatus: mocks.updateVideoPlaybackStatus,
 }));
 vi.mock('../../../../services/db/collectionRepo', () => ({
-    getCollectionsForImage: mocks.getCollectionsForImage
+    getCollectionsForImage: mocks.getCollectionsForImage,
 }));
 vi.mock('../../../../services/osOpen', () => ({
-    openFileInDefaultApp: mocks.openFileInDefaultApp
+    openFileInDefaultApp: mocks.openFileInDefaultApp,
 }));
 vi.mock('../../../../hooks/useToast', () => ({
-    useToast: () => ({ addToast: mocks.addToast })
+    useToast: () => ({ addToast: mocks.addToast }),
 }));
 vi.mock('@tauri-apps/api/core', () => ({
-    convertFileSrc: mocks.convertFileSrc
+    convertFileSrc: mocks.convertFileSrc,
 }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({
-    open: mocks.open
+    open: mocks.open,
 }));
 vi.mock('../../../../stores/collectionStore', () => ({
     useCollectionStore: (selector: (state: { collections: Array<{ id: string; name: string }> }) => unknown) =>
-        selector({ collections: [{ id: 'collection-1', name: 'Favorites set' }] })
+        selector({ collections: [{ id: 'collection-1', name: 'Favorites set' }] }),
 }));
 vi.mock('../../../../stores/settingsStore', () => ({
-    useSettingsStore: (selector: (state: {
-        settings: typeof mocks.settings;
-        isLoaded: boolean;
-        setSettings: typeof mocks.setViewerTab;
-    }) => unknown) => {
+    useSettingsStore: (
+        selector: (state: { settings: typeof mocks.settings; isLoaded: boolean; setSettings: typeof mocks.setViewerTab }) => unknown
+    ) => {
         const state = {
             settings: mocks.settings,
             isLoaded: true,
@@ -59,15 +59,15 @@ vi.mock('../../../../stores/settingsStore', () => ({
                 return () => mocks.settingsListeners.delete(listener);
             },
             () => selector(state),
-            () => selector(state),
+            () => selector(state)
         );
     },
 }));
 vi.mock('../../../../bindings', () => ({
     commands: {
         exportAssetOriginal: mocks.exportAssetOriginal,
-        prepareVideoPlayback: mocks.prepareVideoPlayback
-    }
+        prepareVideoPlayback: mocks.prepareVideoPlayback,
+    },
 }));
 
 const video: VideoAsset = {
@@ -103,9 +103,9 @@ const video: VideoAsset = {
             generationMode: 'trusted_sidecar',
             model: 'trusted_sidecar',
             positivePrompt: 'trusted_sidecar',
-            negativePrompt: 'trusted_sidecar'
-        }
-    }
+            negativePrompt: 'trusted_sidecar',
+        },
+    },
 };
 
 const setup = (isMasked = false, videoOverrides: Partial<VideoAsset> = {}, initiallyRevealed = false) => {
@@ -127,7 +127,7 @@ const setup = (isMasked = false, videoOverrides: Partial<VideoAsset> = {}, initi
         onUpdateGenerationMode: vi.fn(),
         onRevertMetadata: vi.fn(),
         onSearch: vi.fn(),
-        onSetCollectionMembership: vi.fn().mockResolvedValue(true)
+        onSetCollectionMembership: vi.fn().mockResolvedValue(true),
     };
     return { ...render(<VideoViewer {...props} />), props };
 };
@@ -143,7 +143,7 @@ describe('VideoViewer', () => {
         mocks.setViewerTab.mockReset();
         mocks.setViewerTab.mockImplementation((update: { viewerPreferredTab: 'details' | 'metadata' | 'workflow' }) => {
             mocks.settings.viewerPreferredTab = update.viewerPreferredTab;
-            mocks.settingsListeners.forEach(listener => listener());
+            mocks.settingsListeners.forEach((listener) => listener());
         });
     });
 
@@ -189,13 +189,15 @@ describe('VideoViewer', () => {
         fireEvent.click(screen.getByRole('button', { name: 'Reveal video' }));
         await waitFor(() => expect(document.querySelector('video')).not.toBeNull());
 
-        view.rerender(<VideoViewer
-            {...view.props}
-            video={{
-                ...view.props.video,
-                metadata: { ...view.props.video.metadata, generationMode: 'guided_video' },
-            }}
-        />);
+        view.rerender(
+            <VideoViewer
+                {...view.props}
+                video={{
+                    ...view.props.video,
+                    metadata: { ...view.props.video.metadata, generationMode: 'guided_video' },
+                }}
+            />
+        );
 
         expect(screen.queryByRole('button', { name: 'Reveal video' })).toBeNull();
         expect(document.querySelector('video')).not.toBeNull();
@@ -242,10 +244,7 @@ describe('VideoViewer', () => {
         fireEvent.click(disclosure);
         expect(disclosure.getAttribute('aria-expanded')).toBe('false');
 
-        view.rerender(<VideoViewer
-            {...view.props}
-            video={{ ...view.props.video, id: 'C:/videos/next.mp4', filename: 'next.mp4' }}
-        />);
+        view.rerender(<VideoViewer {...view.props} video={{ ...view.props.video, id: 'C:/videos/next.mp4', filename: 'next.mp4' }} />);
 
         expect(screen.getByRole('button', { name: 'Generation parameters' }).getAttribute('aria-expanded')).toBe('false');
     });
@@ -257,14 +256,16 @@ describe('VideoViewer', () => {
         fireEvent.click(screen.getByRole('tab', { name: 'Workflow' }));
         expect(screen.getAllByText('FirstVideoNode')).toHaveLength(2);
 
-        view.rerender(<VideoViewer
-            {...view.props}
-            video={{
-                ...view.props.video,
-                id: 'C:/videos/next.mp4',
-                metadata: { ...view.props.video.metadata, workflowJson: secondWorkflow },
-            }}
-        />);
+        view.rerender(
+            <VideoViewer
+                {...view.props}
+                video={{
+                    ...view.props.video,
+                    id: 'C:/videos/next.mp4',
+                    metadata: { ...view.props.video.metadata, workflowJson: secondWorkflow },
+                }}
+            />
+        );
 
         expect(screen.queryAllByText('FirstVideoNode')).toHaveLength(0);
         expect(screen.getAllByText('SecondVideoNode')).toHaveLength(2);
@@ -278,9 +279,12 @@ describe('VideoViewer', () => {
         await waitFor(() => expect(document.querySelector('video')?.getAttribute('src')).toContain('clip.mp4'));
 
         let resolveNextPlayback: ((value: { status: 'ok'; data: string }) => void) | undefined;
-        mocks.prepareVideoPlayback.mockImplementationOnce(() => new Promise(resolve => {
-            resolveNextPlayback = resolve;
-        }));
+        mocks.prepareVideoPlayback.mockImplementationOnce(
+            () =>
+                new Promise((resolve) => {
+                    resolveNextPlayback = resolve;
+                })
+        );
         const nextVideo: VideoAsset = {
             ...view.props.video,
             id: 'C:/videos/next.mp4',
@@ -322,15 +326,17 @@ describe('VideoViewer', () => {
     it('renders resource chips as inert when gallery search is unavailable', () => {
         setup(false, {
             metadata: { ...video.metadata, loras: ['motion-detail'] },
-        }).rerender(<VideoViewer
-            video={{ ...video, metadata: { ...video.metadata, loras: ['motion-detail'] } }}
-            isMasked={false}
-            onClose={vi.fn()}
-            onNext={vi.fn()}
-            onPrev={vi.fn()}
-            onToggleFavorite={vi.fn()}
-            onSetCollectionMembership={vi.fn().mockResolvedValue(true)}
-        />);
+        }).rerender(
+            <VideoViewer
+                video={{ ...video, metadata: { ...video.metadata, loras: ['motion-detail'] } }}
+                isMasked={false}
+                onClose={vi.fn()}
+                onNext={vi.fn()}
+                onPrev={vi.fn()}
+                onToggleFavorite={vi.fn()}
+                onSetCollectionMembership={vi.fn().mockResolvedValue(true)}
+            />
+        );
         fireEvent.click(screen.getByRole('tab', { name: 'Metadata' }));
 
         expect(screen.getByText('motion-detail')).toBeTruthy();
@@ -398,8 +404,8 @@ describe('VideoViewer', () => {
             data: {
                 assetId: video.id,
                 outputPath: '//?/C:/exports/clip.mp4',
-                bytesCopied: 2_500
-            }
+                bytesCopied: 2_500,
+            },
         });
         setup();
 
@@ -407,6 +413,20 @@ describe('VideoViewer', () => {
 
         await waitFor(() => expect(mocks.exportAssetOriginal).toHaveBeenCalledWith(video.id, 'C:/exports'));
         expect(mocks.addToast).toHaveBeenCalledWith('Exported C:/exports/clip.mp4', 'success');
+    });
+
+    // #527: export reads the owner-scoped view, which already follows the target owner during a switch.
+    it('refuses Export Original while an InvokeAI owner switch is pending, before asking for a folder', () => {
+        setup();
+        startOwnerSwitchForTest();
+        try {
+            fireEvent.click(screen.getByRole('button', { name: 'Export Original' }));
+            expect(mocks.addToast).toHaveBeenCalledWith(OWNER_SWITCH_TOAST, 'info');
+            expect(mocks.open).not.toHaveBeenCalled();
+            expect(mocks.exportAssetOriginal).not.toHaveBeenCalled();
+        } finally {
+            endOwnerSwitchForTest();
+        }
     });
 
     it('persists notes and collection membership through generic asset actions', async () => {
@@ -420,11 +440,7 @@ describe('VideoViewer', () => {
         const membership = screen.getByRole('button', { name: 'Favorites set' }) as HTMLButtonElement;
         await waitFor(() => expect(membership.disabled).toBe(false));
         fireEvent.click(membership);
-        await waitFor(() => expect(props.onSetCollectionMembership).toHaveBeenCalledWith(
-            video.id,
-            'collection-1',
-            true
-        ));
+        await waitFor(() => expect(props.onSetCollectionMembership).toHaveBeenCalledWith(video.id, 'collection-1', true));
     });
 
     it('does not persist unchanged blur values as user edits', () => {
@@ -457,13 +473,15 @@ describe('VideoViewer', () => {
         fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
         expect(view.props.onUpdateModel).not.toHaveBeenCalled();
 
-        view.rerender(<VideoViewer
-            {...view.props}
-            video={{
-                ...view.props.video,
-                metadata: { ...view.props.video.metadata, model: 'Resolved model', modelHash: 'f8bb2922e1' },
-            }}
-        />);
+        view.rerender(
+            <VideoViewer
+                {...view.props}
+                video={{
+                    ...view.props.video,
+                    metadata: { ...view.props.video.metadata, model: 'Resolved model', modelHash: 'f8bb2922e1' },
+                }}
+            />
+        );
         await waitFor(() => expect(screen.getByText('Resolved model')).toBeTruthy());
         expect(screen.queryByText('Unresolved hash')).toBeNull();
         expect(screen.getByText('Model Hash').parentElement?.textContent).toContain('f8bb2922e1');
@@ -478,20 +496,14 @@ describe('VideoViewer', () => {
         await waitFor(() => expect(screen.getByRole('button', { name: 'Edit Generation Tool' })).toBeTruthy());
         fireEvent.click(screen.getByRole('button', { name: 'Edit Generation Tool' }));
         fireEvent.change(screen.getByRole('combobox', { name: 'Generator software' }), { target: { value: GeneratorTool.INVOKEAI } });
-        view.rerender(<VideoViewer
-            {...view.props}
-            video={{ ...view.props.video, id: 'C:/videos/next.mp4' }}
-        />);
+        view.rerender(<VideoViewer {...view.props} video={{ ...view.props.video, id: 'C:/videos/next.mp4' }} />);
         await waitFor(() => expect(screen.getByRole('button', { name: 'Edit Generation Tool' })).toBeTruthy());
         expect(screen.queryByRole('button', { name: /save/i })).toBeNull();
 
         fireEvent.click(screen.getByRole('button', { name: 'Edit Model' }));
         fireEvent.click(screen.getByRole('option', { name: /Custom model/i }));
         fireEvent.change(screen.getByLabelText('Custom model name'), { target: { value: 'Unsaved Model' } });
-        view.rerender(<VideoViewer
-            {...view.props}
-            video={{ ...view.props.video, id: 'C:/videos/third.mp4' }}
-        />);
+        view.rerender(<VideoViewer {...view.props} video={{ ...view.props.video, id: 'C:/videos/third.mp4' }} />);
         await waitFor(() => expect(screen.getByRole('button', { name: 'Edit Model' })).toBeTruthy());
         expect(screen.queryByLabelText('Custom model name')).toBeNull();
         expect(view.props.onUpdateTool).not.toHaveBeenCalled();
@@ -521,8 +533,8 @@ describe('VideoViewer', () => {
                     cfg: 'trusted_sidecar',
                     sampler: 'trusted_sidecar',
                 },
-                diagnostics: [{ code: 'sidecar_media_mismatch', message: 'Ignored mismatched sidecar' }]
-            }
+                diagnostics: [{ code: 'sidecar_media_mismatch', message: 'Ignored mismatched sidecar' }],
+            },
         });
         fireEvent.click(screen.getByRole('tab', { name: 'Metadata' }));
 
@@ -564,16 +576,18 @@ describe('VideoViewer', () => {
         fireEvent.click(screen.getByRole('tab', { name: 'Metadata' }));
         expect(screen.queryByRole('button', { name: 'Revert user overrides' })).toBeNull();
 
-        rerender(<VideoViewer
-            {...props}
-            video={{
-                ...video,
-                metadata: {
-                    ...video.metadata,
-                    fieldSources: { ...video.metadata.fieldSources, positivePrompt: 'user_override' },
-                },
-            }}
-        />);
+        rerender(
+            <VideoViewer
+                {...props}
+                video={{
+                    ...video,
+                    metadata: {
+                        ...video.metadata,
+                        fieldSources: { ...video.metadata.fieldSources, positivePrompt: 'user_override' },
+                    },
+                }}
+            />
+        );
         expect(screen.getByRole('button', { name: 'Revert user overrides' })).toBeTruthy();
     });
 
@@ -582,29 +596,19 @@ describe('VideoViewer', () => {
         setup();
         fireEvent.click(screen.getByRole('tab', { name: 'Details' }));
 
-        await waitFor(() =>
-            expect(
-                screen.getByRole('button', { name: 'Favorites set' }).getAttribute('aria-pressed'),
-            ).toBe('true'),
-        );
+        await waitFor(() => expect(screen.getByRole('button', { name: 'Favorites set' }).getAttribute('aria-pressed')).toBe('true'));
         expect(mocks.getCollectionsForImage).toHaveBeenCalledWith(video.id);
     });
 
     it('shows a retryable error when collection membership cannot be loaded', async () => {
         const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-        mocks.getCollectionsForImage
-            .mockRejectedValueOnce(new Error('sqlite busy'))
-            .mockResolvedValueOnce(['collection-1']);
+        mocks.getCollectionsForImage.mockRejectedValueOnce(new Error('sqlite busy')).mockResolvedValueOnce(['collection-1']);
         setup();
         fireEvent.click(screen.getByRole('tab', { name: 'Details' }));
 
         expect((await screen.findByRole('alert')).textContent).toContain('Could not load collection membership.');
         fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
-        await waitFor(() =>
-            expect(
-                screen.getByRole('button', { name: 'Favorites set' }).getAttribute('aria-pressed'),
-            ).toBe('true'),
-        );
+        await waitFor(() => expect(screen.getByRole('button', { name: 'Favorites set' }).getAttribute('aria-pressed')).toBe('true'));
         expect(mocks.getCollectionsForImage).toHaveBeenCalledTimes(2);
         expect(error).toHaveBeenCalled();
     });
@@ -678,6 +682,34 @@ describe('VideoViewer', () => {
         expect(props.onClose).toHaveBeenCalledOnce();
     });
 
+    it('leaves playback, seeking and navigation keys to the workflow graph while it is open', async () => {
+        const { props } = setup();
+        const player = await waitFor(() => {
+            const element = document.querySelector('video') as HTMLVideoElement | null;
+            expect(element).not.toBeNull();
+            return element as HTMLVideoElement;
+        });
+        Object.defineProperty(player, 'duration', { configurable: true, value: 60 });
+        Object.defineProperty(player, 'paused', { configurable: true, value: true });
+        player.currentTime = 30;
+        const play = vi.spyOn(player, 'play').mockResolvedValue(undefined);
+
+        useWorkflowGraphStore.setState({ open: true });
+        try {
+            for (const key of [' ', 'j', 'l', 'ArrowLeft', 'ArrowRight', 'Delete', 'f', 'Escape']) {
+                fireEvent.keyDown(window, { key });
+            }
+        } finally {
+            useWorkflowGraphStore.setState({ open: false });
+        }
+
+        expect(play).not.toHaveBeenCalled();
+        expect(player.currentTime).toBe(30);
+        expect(props.onPrev).not.toHaveBeenCalled();
+        expect(props.onNext).not.toHaveBeenCalled();
+        expect(props.onClose).not.toHaveBeenCalled();
+    });
+
     it('closes from bare playback background but not from the player', async () => {
         const { props } = setup();
         const player = await waitFor(() => {
@@ -722,5 +754,87 @@ describe('VideoViewer', () => {
 
         expect(screen.getByText('No trusted workflow evidence was found for this video.')).toBeTruthy();
         expect(screen.queryByText(/ComfyUI workflow evidence/)).toBeNull();
+    });
+});
+
+// #407: these resets happen during render, so no committed frame shows the previous state.
+describe('VideoViewer first committed frame after a change', () => {
+    const baseProps = (overrides: Partial<VideoAsset> = {}): React.ComponentProps<typeof VideoViewer> => ({
+        video: { ...video, ...overrides },
+        isMasked: false,
+        onClose: vi.fn(),
+        onNext: vi.fn(),
+        onPrev: vi.fn(),
+        onUpdateNotes: vi.fn(),
+    });
+
+    /** Renders the viewer in a Profiler and records `probe()` after every commit. */
+    const renderWithCommitLog = <T,>(props: React.ComponentProps<typeof VideoViewer>, probe: () => T) => {
+        const commits: T[] = [];
+        const ui = (next: React.ComponentProps<typeof VideoViewer>) => (
+            <React.Profiler id="video-viewer" onRender={() => commits.push(probe())}>
+                <VideoViewer {...next} />
+            </React.Profiler>
+        );
+        const view = render(ui(props));
+        return { ...view, commits, rerenderWith: (next: React.ComponentProps<typeof VideoViewer>) => view.rerender(ui(next)) };
+    };
+
+    beforeEach(() => {
+        vi.clearAllMocks();
+        mocks.getCollectionsForImage.mockResolvedValue([]);
+        mocks.getImageWithFullMetadata.mockResolvedValue(video);
+        mocks.prepareVideoPlayback.mockResolvedValue({ status: 'ok', data: 'C:/videos/clip.mp4' });
+        mocks.settings.viewerPreferredTab = 'details';
+        mocks.settingsListeners.clear();
+    });
+
+    it('gates a masked video in the first frame after its reveal grant is withdrawn', async () => {
+        const props = { ...baseProps(), isMasked: true, initiallyRevealed: true };
+        const view = renderWithCommitLog(props, () => screen.queryByRole('button', { name: 'Reveal video' }) === null);
+        await waitFor(() => expect(document.querySelector('video')).not.toBeNull());
+        view.commits.length = 0;
+
+        view.rerenderWith({ ...props, initiallyRevealed: false });
+
+        expect(view.commits.length).toBeGreaterThan(0);
+        expect(view.commits).not.toContain(true);
+    });
+
+    it('shows a changed playback status in the first frame', async () => {
+        const props = baseProps({ playbackStatus: 'playable' });
+        const view = renderWithCommitLog(props, () => screen.queryByText('Playback unavailable here') !== null);
+        await waitFor(() => expect(document.querySelector('video')).not.toBeNull());
+        view.commits.length = 0;
+
+        view.rerenderWith({ ...props, video: { ...props.video, playbackStatus: 'external_required' } });
+
+        expect(view.commits[0]).toBe(true);
+    });
+
+    it('shows changed notes for the same video in the first frame', async () => {
+        const props = baseProps({ notes: 'first notes' });
+        const view = renderWithCommitLog(props, () => (screen.queryByLabelText('Notes') as HTMLTextAreaElement | null)?.value);
+        await waitFor(() => expect(mocks.getImageWithFullMetadata).toHaveBeenCalled());
+        view.commits.length = 0;
+
+        view.rerenderWith({ ...props, video: { ...props.video, notes: 'saved notes' } });
+
+        expect(view.commits[0]).toBe('saved notes');
+    });
+
+    it('drops full-record evidence in the first frame after the source goes missing', async () => {
+        const props = baseProps({ metadata: { ...video.metadata, loras: [] } });
+        mocks.getImageWithFullMetadata.mockResolvedValue({ ...video, metadata: { ...video.metadata, loras: ['full-evidence-lora'] } });
+        mocks.settings.viewerPreferredTab = 'metadata';
+        const view = renderWithCommitLog(props, () => screen.queryByText('full-evidence-lora') !== null);
+        expect(screen.getByRole('tab', { name: 'Metadata' }).getAttribute('aria-selected')).toBe('true');
+        await waitFor(() => expect(screen.getByText('full-evidence-lora')).toBeTruthy());
+        view.commits.length = 0;
+
+        view.rerenderWith({ ...props, video: { ...props.video, isMissing: true } });
+
+        expect(view.commits.length).toBeGreaterThan(0);
+        expect(view.commits).not.toContain(true);
     });
 });

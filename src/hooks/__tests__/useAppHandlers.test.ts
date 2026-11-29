@@ -1,10 +1,12 @@
-
 import React from 'react';
 import { QueryClient, QueryClientProvider, QueryObserver } from '@tanstack/react-query';
 import { renderHook, act } from '@testing-library/react';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest';
 import { useAppHandlers } from '../useAppHandlers';
 import { AIImage, GeneratorTool } from '../../types';
+import { countPendingImageFieldWritesForTests } from '../../utils/imageFieldWrites';
+import { OwnerSwitchPendingError } from '../../services/invoke/ownerSwitchGuard';
+import { endOwnerSwitchForTest, OWNER_SWITCH_TOAST, startOwnerSwitchForTest } from '../../test/ownerSwitch';
 
 const mockAddToast = vi.fn();
 vi.mock('../useToast', () => ({
@@ -44,7 +46,8 @@ vi.mock('../../services/db/exactDuplicateRepo', () => ({
 }));
 
 vi.mock('../../stores/libraryStore', () => ({
-    useLibraryStore: (selector: (state: { incrementFacetCacheVersion: typeof mockIncrementFacetCacheVersion }) => unknown) => selector({ incrementFacetCacheVersion: mockIncrementFacetCacheVersion }),
+    useLibraryStore: (selector: (state: { incrementFacetCacheVersion: typeof mockIncrementFacetCacheVersion }) => unknown) =>
+        selector({ incrementFacetCacheVersion: mockIncrementFacetCacheVersion }),
 }));
 
 describe('useAppHandlers', () => {
@@ -69,9 +72,9 @@ describe('useAppHandlers', () => {
                 negativePrompt: 'low res',
                 model: 'Model A',
                 tool: GeneratorTool.AUTOMATIC1111,
-                steps: 20
-            } as any
-        }
+                steps: 20,
+            } as any,
+        },
     ];
 
     const props = {
@@ -100,8 +103,13 @@ describe('useAppHandlers', () => {
             notFoundIds: [],
             membershipWarningIds: [],
             touchedResources: {
-                checkpoints: ['Unknown'], loras: [], embeddings: [], hypernetworks: [],
-                controlNets: [], ipAdapters: [], tools: ['Unknown'],
+                checkpoints: ['Unknown'],
+                loras: [],
+                embeddings: [],
+                hypernetworks: [],
+                controlNets: [],
+                ipAdapters: [],
+                tools: ['Unknown'],
             },
         });
         mockRemoveImagesFromLibrary.mockImplementation(async (ids: string[]) => lifecycleResult(ids));
@@ -123,13 +131,11 @@ describe('useAppHandlers', () => {
         });
     });
 
-    const renderHandlers = () => renderHook(() => useAppHandlers(props), {
-        wrapper: ({ children }: { children: React.ReactNode }) => React.createElement(
-            QueryClientProvider,
-            { client: queryClient },
-            children,
-        ),
-    });
+    const renderHandlers = () =>
+        renderHook(() => useAppHandlers(props), {
+            wrapper: ({ children }: { children: React.ReactNode }) =>
+                React.createElement(QueryClientProvider, { client: queryClient }, children),
+        });
 
     it('should update positive prompt and call DB', async () => {
         const { result } = renderHandlers();
@@ -180,9 +186,10 @@ describe('useAppHandlers', () => {
         const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
         const queryKey = ['images', { scope: 'library' }] as const;
         queryClient.setQueryData(queryKey, {
-            pages: [{ images: mockImages, totalCount: 1, globalCount: 1 }],
+            pages: [{ images: mockImages }],
             pageParams: [undefined],
         });
+        queryClient.setQueryData([...queryKey, 'counts'], { totalCount: 1, globalCount: 1 });
         const { result } = renderHandlers();
 
         await act(async () => {
@@ -192,9 +199,8 @@ describe('useAppHandlers', () => {
         expect(mockRemoveImagesFromLibrary).toHaveBeenCalledWith(['img1']);
         expect(mockSetImages).toHaveBeenCalled();
         expect(mockRefreshMaintenanceCounts).toHaveBeenCalled();
-        expect(queryClient.getQueryData<{
-            pages: Array<{ images: AIImage[]; totalCount: number; globalCount: number }>;
-        }>(queryKey)?.pages[0]).toMatchObject({ images: [], totalCount: 0, globalCount: 0 });
+        expect(queryClient.getQueryData<{ pages: Array<{ images: AIImage[] }> }>(queryKey)?.pages[0].images).toEqual([]);
+        expect(queryClient.getQueryData([...queryKey, 'counts'])).toEqual({ totalCount: 0, globalCount: 0 });
         expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['images'] });
         expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['invoke-image-references'] });
     });
@@ -211,10 +217,7 @@ describe('useAppHandlers', () => {
             });
 
             expect(mockSetImages).not.toHaveBeenCalled();
-            expect(mockAddToast).toHaveBeenCalledWith(
-                'Could not remove the selected items. The library was left unchanged.',
-                'error'
-            );
+            expect(mockAddToast).toHaveBeenCalledWith('Could not remove the selected items. The library was left unchanged.', 'error');
         } finally {
             errorSpy.mockRestore();
         }
@@ -231,10 +234,7 @@ describe('useAppHandlers', () => {
 
             expect(dispatchedImages).toEqual([]);
             expect(mockAddToast).toHaveBeenCalledWith('Removed 1 item from the library', 'success');
-            expect(mockAddToast).toHaveBeenCalledWith(
-                'Items were removed, but some views may need a refresh.',
-                'warning'
-            );
+            expect(mockAddToast).toHaveBeenCalledWith('Items were removed, but some views may need a refresh.', 'warning');
         } finally {
             errorSpy.mockRestore();
         }
@@ -256,7 +256,15 @@ describe('useAppHandlers', () => {
                     affectedIds: ids,
                     notFoundIds: [],
                     membershipWarningIds: [],
-                    touchedResources: { checkpoints: [], loras: [], embeddings: [], hypernetworks: [], controlNets: [], ipAdapters: [], tools: [] },
+                    touchedResources: {
+                        checkpoints: [],
+                        loras: [],
+                        embeddings: [],
+                        hypernetworks: [],
+                        controlNets: [],
+                        ipAdapters: [],
+                        tools: [],
+                    },
                 };
             });
             const queryKey = ['images', { showInvokeImageAssets }] as const;
@@ -270,11 +278,13 @@ describe('useAppHandlers', () => {
             const observer = new QueryObserver(queryClient, {
                 queryKey,
                 queryFn: async () => ({
-                    pages: [{
-                        images: isRestored && showInvokeImageAssets ? [restoredAsset] : [],
-                        totalCount: isRestored && showInvokeImageAssets ? 1 : 0,
-                        globalCount: 1,
-                    }],
+                    pages: [
+                        {
+                            images: isRestored && showInvokeImageAssets ? [restoredAsset] : [],
+                            totalCount: isRestored && showInvokeImageAssets ? 1 : 0,
+                            globalCount: 1,
+                        },
+                    ],
                     pageParams: [undefined],
                 }),
                 initialData: emptyResult,
@@ -290,9 +300,7 @@ describe('useAppHandlers', () => {
 
                 const refreshed = queryClient.getQueryData<typeof emptyResult>(queryKey);
                 expect(mockRestoreRemovedImages).toHaveBeenCalledWith(['invoke-control']);
-                expect(refreshed?.pages[0].images.map(image => image.id)).toEqual(
-                    showInvokeImageAssets ? ['invoke-control'] : []
-                );
+                expect(refreshed?.pages[0].images.map((image) => image.id)).toEqual(showInvokeImageAssets ? ['invoke-control'] : []);
                 expect(mockSetImages).not.toHaveBeenCalled();
                 expect(mockRefreshHiddenAvailability).toHaveBeenCalledOnce();
             } finally {
@@ -304,9 +312,10 @@ describe('useAppHandlers', () => {
     it('should handle delete file for removed items', async () => {
         const queryKey = ['images', { scope: 'stale-library' }] as const;
         queryClient.setQueryData(queryKey, {
-            pages: [{ images: mockImages, totalCount: 1, globalCount: 1 }],
+            pages: [{ images: mockImages }],
             pageParams: [undefined],
         });
+        queryClient.setQueryData([...queryKey, 'counts'], { totalCount: 1, globalCount: 1 });
         const { result } = renderHandlers();
 
         await act(async () => {
@@ -315,9 +324,8 @@ describe('useAppHandlers', () => {
 
         expect(mockDeleteRemovedImagesFromDisk).toHaveBeenCalledWith(['img1']);
         expect(dispatchedImages).toEqual([]);
-        expect(queryClient.getQueryData<{
-            pages: Array<{ images: AIImage[]; totalCount: number; globalCount: number }>;
-        }>(queryKey)?.pages[0]).toMatchObject({ images: [], totalCount: 0, globalCount: 0 });
+        expect(queryClient.getQueryData<{ pages: Array<{ images: AIImage[] }> }>(queryKey)?.pages[0].images).toEqual([]);
+        expect(queryClient.getQueryData([...queryKey, 'counts'])).toEqual({ totalCount: 0, globalCount: 0 });
     });
 
     it('keeps a committed disk deletion successful when gallery refresh fails', async () => {
@@ -334,14 +342,8 @@ describe('useAppHandlers', () => {
             });
 
             expect(dispatchedImages).toEqual([]);
-            expect(mockAddToast).toHaveBeenCalledWith(
-                'Moved 1 file to OS trash and removed it from Ambit',
-                'success'
-            );
-            expect(mockAddToast).toHaveBeenCalledWith(
-                'Files were deleted, but some views may need a refresh.',
-                'warning'
-            );
+            expect(mockAddToast).toHaveBeenCalledWith('Moved 1 file to OS trash and removed it from Ambit', 'success');
+            expect(mockAddToast).toHaveBeenCalledWith('Files were deleted, but some views may need a refresh.', 'warning');
             expect(mockAddToast).not.toHaveBeenCalledWith(
                 'Could not finish deleting the selected files. The Removed entries were kept.',
                 'error'
@@ -453,9 +455,33 @@ describe('useAppHandlers', () => {
         dispatchedImages = [mockImages[0], { ...mockImages[0], id: 'img2' }];
         const { result } = renderHandlers();
         await act(async () => result.current.handleUpdateNotes('img1', 'note'));
-        expect(dispatchedImages.map(image => image.notes)).toEqual(['note', undefined]);
+        expect(dispatchedImages.map((image) => image.notes)).toEqual(['note', undefined]);
         expect(mockUpdateImageNotesCol).toHaveBeenCalledWith('img1', 'note');
         expect(mockAddToast).toHaveBeenCalledWith('Saved', 'success');
+    });
+
+    // A failed notes write reverts only the notes: a pin that landed meanwhile is in the database (#492).
+    it('keeps a pin that landed while a notes write was pending when the notes write fails', async () => {
+        let failNotes: (error: Error) => void = () => undefined;
+        mockUpdateImageNotesCol.mockReturnValueOnce(new Promise((_, reject) => (failNotes = reject)));
+        const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+        const { result } = renderHandlers();
+
+        let notesWrite: Promise<void> = Promise.resolve();
+        act(() => {
+            notesWrite = result.current.handleUpdateNotes('img1', 'note');
+        });
+        dispatchedImages = dispatchedImages.map((image) => (image.id === 'img1' ? { ...image, isPinned: true } : image));
+        await act(async () => {
+            failNotes(new Error('database is locked'));
+            await notesWrite;
+        });
+
+        expect(mockAddToast).toHaveBeenCalledWith('Failed to save notes', 'error');
+        expect(dispatchedImages[0].notes).toBeUndefined();
+        expect(dispatchedImages[0].isPinned).toBe(true);
+        expect(countPendingImageFieldWritesForTests()).toBe(0);
+        error.mockRestore();
     });
 
     it('rolls back notes and reports an error when persistence fails', async () => {
@@ -466,7 +492,7 @@ describe('useAppHandlers', () => {
 
         await act(async () => result.current.handleUpdateNotes('img1', 'note'));
 
-        expect(dispatchedImages.map(image => image.notes)).toEqual([undefined, undefined]);
+        expect(dispatchedImages.map((image) => image.notes)).toEqual([undefined, undefined]);
         expect(mockAddToast).toHaveBeenCalledWith('Failed to save notes', 'error');
         expect(error).toHaveBeenCalledWith('[Notes] Failed to persist notes', expect.any(Error));
         error.mockRestore();
@@ -479,7 +505,7 @@ describe('useAppHandlers', () => {
             filename: 'hidden-control.png',
         };
         const activeImageState = {
-            getImage: (id: string) => id === directImage.id ? directImage : undefined,
+            getImage: (id: string) => (id === directImage.id ? directImage : undefined),
             updateImage: (id: string, updater: (image: AIImage) => AIImage) => {
                 if (id === directImage.id) directImage = updater(directImage);
             },
@@ -494,11 +520,13 @@ describe('useAppHandlers', () => {
         await act(async () => result.current.handleUpdateTool(directImage.id, GeneratorTool.INVOKEAI));
         await act(async () => result.current.handleUpdateNotes(directImage.id, 'Direct note'));
 
-        expect(directImage.metadata).toEqual(expect.objectContaining({
-            positivePrompt: 'Direct prompt',
-            overrideModel: 'Direct model',
-            tool: GeneratorTool.INVOKEAI,
-        }));
+        expect(directImage.metadata).toEqual(
+            expect.objectContaining({
+                positivePrompt: 'Direct prompt',
+                overrideModel: 'Direct model',
+                tool: GeneratorTool.INVOKEAI,
+            })
+        );
         expect(directImage.notes).toBe('Direct note');
         expect(mockSetImages).not.toHaveBeenCalled();
     });
@@ -508,9 +536,10 @@ describe('useAppHandlers', () => {
         dispatchedImages = [mockImages[0], duplicate];
         const queryKey = ['images', { scope: 'library' }] as const;
         queryClient.setQueryData(queryKey, {
-            pages: [{ images: [mockImages[0], duplicate], totalCount: 2, globalCount: 2 }],
+            pages: [{ images: [mockImages[0], duplicate] }],
             pageParams: [undefined],
         });
+        queryClient.setQueryData([...queryKey, 'counts'], { totalCount: 2, globalCount: 2 });
         const { result } = renderHandlers();
         act(() => result.current.handleGroupImages(['img1']));
         expect(dispatchedImages[0].groupId).toBeTruthy();
@@ -521,13 +550,14 @@ describe('useAppHandlers', () => {
         expect(mockResolveExactDuplicateGroups).toHaveBeenCalledWith(resolutions);
         expect(dispatchedImages).toHaveLength(1);
         expect(dispatchedImages[0]).toMatchObject({ id: 'img1', isFavorite: true, isPinned: true, userMasked: undefined });
-        expect(queryClient.getQueryData<{
-            pages: Array<{ images: AIImage[]; totalCount: number; globalCount: number }>;
-        }>(queryKey)?.pages[0]).toMatchObject({
+        expect(
+            queryClient.getQueryData<{
+                pages: Array<{ images: AIImage[]; totalCount: number; globalCount: number }>;
+            }>(queryKey)?.pages[0]
+        ).toMatchObject({
             images: [expect.objectContaining({ id: 'img1', isFavorite: true, isPinned: true, userMasked: undefined })],
-            totalCount: 1,
-            globalCount: 1,
         });
+        expect(queryClient.getQueryData([...queryKey, 'counts'])).toEqual({ totalCount: 1, globalCount: 1 });
         expect(mockAddToast).toHaveBeenCalledWith('Moved 1 duplicate to Removed', 'success');
         expect(mockRefreshMaintenanceCounts).toHaveBeenCalled();
     });
@@ -551,8 +581,7 @@ describe('useAppHandlers', () => {
         const { result } = renderHandlers();
 
         await act(async () => {
-            await expect(result.current.handleResolveDuplicate([{ keepId: 'img1', removeIds: ['img2'] }]))
-                .rejects.toThrow('stale group');
+            await expect(result.current.handleResolveDuplicate([{ keepId: 'img1', removeIds: ['img2'] }])).rejects.toThrow('stale group');
         });
 
         expect(dispatchedImages).toEqual(mockImages);
@@ -571,10 +600,7 @@ describe('useAppHandlers', () => {
 
         expect(dispatchedImages).toEqual([expect.objectContaining({ id: 'img1', isFavorite: true })]);
         expect(mockAddToast).toHaveBeenCalledWith('Moved 1 duplicate to Removed', 'success');
-        expect(error).toHaveBeenCalledWith(
-            'Failed to refresh image queries after resolving duplicates',
-            expect.any(Error)
-        );
+        expect(error).toHaveBeenCalledWith('Failed to refresh image queries after resolving duplicates', expect.any(Error));
         error.mockRestore();
     });
 
@@ -615,14 +641,8 @@ describe('useAppHandlers', () => {
             expect(mockAddToast).toHaveBeenCalledWith('Restored 1 item to the library', 'success');
             expect(mockRefreshMaintenanceCounts).toHaveBeenCalledOnce();
             expect(mockRefreshFacetCacheForResourcesStrict).toHaveBeenCalledOnce();
-            expect(errorSpy).toHaveBeenCalledWith(
-                '[Restore] Restored images, but failed to refresh dependent views',
-                refreshError
-            );
-            expect(mockAddToast).toHaveBeenCalledWith(
-                'Items were restored, but some views may need a refresh.',
-                'warning'
-            );
+            expect(errorSpy).toHaveBeenCalledWith('[Restore] Restored images, but failed to refresh dependent views', refreshError);
+            expect(mockAddToast).toHaveBeenCalledWith('Items were restored, but some views may need a refresh.', 'warning');
         } finally {
             errorSpy.mockRestore();
         }
@@ -641,10 +661,7 @@ describe('useAppHandlers', () => {
 
             expect(mockRefreshMaintenanceCounts).not.toHaveBeenCalled();
             expect(mockRefreshFacetCacheForResourcesStrict).not.toHaveBeenCalled();
-            expect(mockAddToast).toHaveBeenCalledWith(
-                'Could not restore the selected items. Their Removed entries were kept.',
-                'error'
-            );
+            expect(mockAddToast).toHaveBeenCalledWith('Could not restore the selected items. Their Removed entries were kept.', 'error');
         } finally {
             errorSpy.mockRestore();
         }
@@ -652,15 +669,39 @@ describe('useAppHandlers', () => {
 
     it('covers successful plural deletion, warning cleanup, and total failure', async () => {
         const { result } = renderHandlers();
-        mockDeleteRemovedImagesFromDisk.mockResolvedValueOnce({ clearedIds: ['a', 'b'], trashedIds: ['a', 'b'], alreadyMissingIds: [], failedIds: [], cleanupPendingIds: [], thumbnailWarningIds: [], notFoundIds: [] });
+        mockDeleteRemovedImagesFromDisk.mockResolvedValueOnce({
+            clearedIds: ['a', 'b'],
+            trashedIds: ['a', 'b'],
+            alreadyMissingIds: [],
+            failedIds: [],
+            cleanupPendingIds: [],
+            thumbnailWarningIds: [],
+            notFoundIds: [],
+        });
         await act(async () => result.current.handleDeleteFile(['a', 'b']));
         expect(mockAddToast).toHaveBeenCalledWith('Moved 2 files to OS trash and removed them from Ambit', 'success');
 
-        mockDeleteRemovedImagesFromDisk.mockResolvedValueOnce({ clearedIds: ['a'], trashedIds: ['a'], alreadyMissingIds: [], failedIds: [], cleanupPendingIds: [], thumbnailWarningIds: ['a'], notFoundIds: [] });
+        mockDeleteRemovedImagesFromDisk.mockResolvedValueOnce({
+            clearedIds: ['a'],
+            trashedIds: ['a'],
+            alreadyMissingIds: [],
+            failedIds: [],
+            cleanupPendingIds: [],
+            thumbnailWarningIds: ['a'],
+            notFoundIds: [],
+        });
         await act(async () => result.current.handleDeleteFile(['a']));
         expect(mockAddToast).toHaveBeenCalledWith(expect.stringContaining('thumbnail cleanup warnings'), 'warning');
 
-        mockDeleteRemovedImagesFromDisk.mockResolvedValueOnce({ clearedIds: [], trashedIds: [], alreadyMissingIds: [], failedIds: ['a'], cleanupPendingIds: [], thumbnailWarningIds: [], notFoundIds: [] });
+        mockDeleteRemovedImagesFromDisk.mockResolvedValueOnce({
+            clearedIds: [],
+            trashedIds: [],
+            alreadyMissingIds: [],
+            failedIds: ['a'],
+            cleanupPendingIds: [],
+            thumbnailWarningIds: [],
+            notFoundIds: [],
+        });
         await act(async () => result.current.handleDeleteFile(['a']));
         expect(mockAddToast).toHaveBeenCalledWith('Failed to move selected files to OS trash. The Removed entries were kept.', 'error');
     });
@@ -679,10 +720,7 @@ describe('useAppHandlers', () => {
 
         await act(async () => result.current.handleDeleteFile(['stale-entry']));
 
-        expect(mockAddToast).toHaveBeenCalledWith(
-            'Removed 0 entries from Ambit; 1 selected entry was already unavailable.',
-            'warning'
-        );
+        expect(mockAddToast).toHaveBeenCalledWith('Removed 0 entries from Ambit; 1 selected entry was already unavailable.', 'warning');
     });
 
     it('explains the Removed-tab trash workflow', async () => {
@@ -724,10 +762,69 @@ describe('useAppHandlers', () => {
 
     it('uses plural warning wording for partially deleted multiple files', async () => {
         mockDeleteRemovedImagesFromDisk.mockResolvedValueOnce({
-            clearedIds: ['a', 'b'], trashedIds: ['a', 'b'], alreadyMissingIds: [], failedIds: ['c'], cleanupPendingIds: [], thumbnailWarningIds: [], notFoundIds: []
+            clearedIds: ['a', 'b'],
+            trashedIds: ['a', 'b'],
+            alreadyMissingIds: [],
+            failedIds: ['c'],
+            cleanupPendingIds: [],
+            thumbnailWarningIds: [],
+            notFoundIds: [],
         });
         const { result } = renderHandlers();
         await act(async () => result.current.handleDeleteFile(['a', 'b', 'c']));
         expect(mockAddToast).toHaveBeenCalledWith(expect.stringContaining('Removed 2 entries from Ambit'), 'warning');
+    });
+    // #527: during a user owner switch the backend scope already belongs to the target owner, so an edit
+    // or a library change now would land in the wrong owner's view.
+    describe('while an InvokeAI owner switch is pending', () => {
+        beforeEach(startOwnerSwitchForTest);
+        afterEach(endOwnerSwitchForTest);
+
+        type Handlers = ReturnType<typeof useAppHandlers>;
+        const expectNoWrite = () => {
+            expect(mockAddToast).toHaveBeenCalledWith(OWNER_SWITCH_TOAST, 'info');
+            expect(mockSetImages).not.toHaveBeenCalled();
+            expect(mockUpdateImageMetadataFields).not.toHaveBeenCalled();
+            expect(mockUpdateImageNotesCol).not.toHaveBeenCalled();
+            expect(mockRevertImageMetadata).not.toHaveBeenCalled();
+            expect(mockRemoveImagesFromLibrary).not.toHaveBeenCalled();
+            expect(mockRestoreRemovedImages).not.toHaveBeenCalled();
+            expect(mockDeleteRemovedImagesFromDisk).not.toHaveBeenCalled();
+            expect(mockResolveExactDuplicateGroups).not.toHaveBeenCalled();
+        };
+
+        it.each([
+            ['handleUpdatePrompt', (h: Handlers) => h.handleUpdatePrompt('img1', 'A dog')],
+            ['handleUpdateNegativePrompt', (h: Handlers) => h.handleUpdateNegativePrompt('img1', 'blurry')],
+            ['handleUpdateModel', (h: Handlers) => h.handleUpdateModel('img1', 'Model B')],
+            ['handleUpdateTool', (h: Handlers) => h.handleUpdateTool('img1', GeneratorTool.COMFYUI)],
+            ['handleUpdateVideoGenerationMode', (h: Handlers) => h.handleUpdateVideoGenerationMode('img1', 'i2v')],
+            ['handleUpdateNotes', (h: Handlers) => h.handleUpdateNotes('img1', 'a note')],
+            ['handleRevertMetadata', (h: Handlers) => h.handleRevertMetadata('img1')],
+        ])('%s refuses with a notice and edits nothing', async (_name, run) => {
+            const { result } = renderHandlers();
+
+            await act(async () => {
+                await run(result.current);
+            });
+
+            expectNoWrite();
+        });
+
+        // These callers report a failure by catching a throw, so the refusal must throw rather than look like success.
+        it.each([
+            ['handleResolveDuplicate', (h: Handlers) => h.handleResolveDuplicate([{ keepId: 'img1', removeIds: ['img2'] }])],
+            ['handleRestoreImages', (h: Handlers) => h.handleRestoreImages(['img1'])],
+            ['handleRemoveFromLibrary', (h: Handlers) => h.handleRemoveFromLibrary(['img1'])],
+            ['handleDeleteFile', (h: Handlers) => h.handleDeleteFile(['img1'])],
+        ])('%s throws OwnerSwitchPendingError and changes nothing', async (_name, run) => {
+            const { result } = renderHandlers();
+
+            await act(async () => {
+                await expect(run(result.current)).rejects.toBeInstanceOf(OwnerSwitchPendingError);
+            });
+
+            expectNoWrite();
+        });
     });
 });

@@ -1,4 +1,12 @@
-import { commands, type StartupDiagnosticEvent, type StartupPhase, type StartupPhaseStatus, type StartupCacheAction, type StartupDatabaseRole, type StartupFailureKind } from '../bindings';
+import {
+    commands,
+    type StartupDiagnosticEvent,
+    type StartupPhase,
+    type StartupPhaseStatus,
+    type StartupCacheAction,
+    type StartupDatabaseRole,
+    type StartupFailureKind,
+} from '../bindings';
 import { isTauriRuntime } from '../services/runtime';
 import { createStartupHeartbeat, type StartupHeartbeat } from './startupHeartbeat';
 import type { StartupRepairDecision } from '../bindings';
@@ -81,12 +89,22 @@ const classifyFailure = (error: unknown): StartupFailureKind => {
     return 'other';
 };
 
+/** Ordinary events kept per launch; matches the native `MAX_EVENTS_PER_LAUNCH`. A cold owner switch logs several hundred (#552). */
+export const STARTUP_ORDINARY_EVENT_LIMIT = 2048;
+
 const terminalPhases = new Set<StartupPhase>([
-    'ready', 'splash', 'first-page', 'startup-failure', 'react-mount', 'frontend-entry', 'invoke-catch-up', 'renderer-stall',
+    'ready',
+    'splash',
+    'first-page',
+    'startup-failure',
+    'react-mount',
+    'frontend-entry',
+    'invoke-catch-up',
+    'renderer-stall',
 ]);
 
 const removeOldestNonTerminal = (events: PendingDiagnosticEvent[]): boolean => {
-    const index = events.findIndex(event => !terminalPhases.has(event.phase));
+    const index = events.findIndex((event) => !terminalPhases.has(event.phase));
     if (index < 0) return false;
     events.splice(index, 1);
     return true;
@@ -98,7 +116,7 @@ export function createStartupDiagnosticBridge({
     now,
     send,
     getLaunch,
-    maxBufferedEvents = 256,
+    maxBufferedEvents = STARTUP_ORDINARY_EVENT_LIMIT,
     originMs = 0,
     onMark,
 }: StartupDiagnosticBridgeOptions) {
@@ -115,12 +133,16 @@ export function createStartupDiagnosticBridge({
     const repairEvents = new Map<string, PendingDiagnosticEvent>();
     const deliveredRepairEvents = new Set<string>();
     let repairClaimed = false;
+    let runtimeReportDropLogged = false;
 
     const deliverRepair = (key: string, event: PendingDiagnosticEvent) => {
         if (!launchId || deliveredRepairEvents.has(key)) return;
         deliveredRepairEvents.add(key);
-        try { void Promise.resolve(send({ ...event, launchId })).catch(() => undefined); }
-        catch { /* Best effort; never retry a failed transport. */ }
+        try {
+            void Promise.resolve(send({ ...event, launchId })).catch(() => undefined);
+        } catch {
+            /* Best effort; never retry a failed transport. */
+        }
     };
 
     // Seven fixed records have their own allowance; never evict terminal milestones.
@@ -136,7 +158,7 @@ export function createStartupDiagnosticBridge({
             if (!isTerminal && sentNonTerminalEvents >= maxBufferedEvents) return;
             if (!isTerminal) sentNonTerminalEvents += 1;
             try {
-                send({ ...pendingEvent, launchId });
+                void Promise.resolve(send({ ...pendingEvent, launchId })).catch(() => undefined);
             } catch {
                 // Diagnostics must never interrupt startup.
             }
@@ -164,7 +186,7 @@ export function createStartupDiagnosticBridge({
         durationMs: number | null,
         cacheAction: StartupCacheAction | null,
         failureKind?: StartupFailureKind,
-        elapsedMs = Math.max(0, Math.round(now() - originMs)),
+        elapsedMs = Math.max(0, Math.round(now() - originMs))
     ): PendingDiagnosticEvent => ({
         phase,
         status,
@@ -177,7 +199,7 @@ export function createStartupDiagnosticBridge({
     const notifyFailure = (phase: StartupPhase) => {
         if (phase !== 'startup-failure') return;
         startupFailureObserved = true;
-        failureListeners.forEach(listener => {
+        failureListeners.forEach((listener) => {
             try {
                 listener(phase);
             } catch {
@@ -196,26 +218,28 @@ export function createStartupDiagnosticBridge({
                 } catch {
                     launchPromise = Promise.reject(new Error('Native startup diagnostics are unavailable'));
                 }
-                connecting = launchPromise.then(launch => {
-                    launchId = launch.launchId;
-                    launchIdListeners.forEach(listener => {
-                        try {
-                            listener(launch.launchId);
-                        } catch {
-                            // A UI listener must not strand buffered diagnostics.
+                connecting = launchPromise
+                    .then((launch) => {
+                        launchId = launch.launchId;
+                        launchIdListeners.forEach((listener) => {
+                            try {
+                                listener(launch.launchId);
+                            } catch {
+                                // A UI listener must not strand buffered diagnostics.
+                            }
+                        });
+                        if (typeof window !== 'undefined') {
+                            try {
+                                window.__AMBIT_STARTUP_BOOTSTRAP__?.setFailureLaunchId(launch.launchId);
+                            } catch {
+                                // The fallback UI is optional for diagnostics delivery.
+                            }
                         }
-                    });
-                    if (typeof window !== 'undefined') {
-                        try {
-                            window.__AMBIT_STARTUP_BOOTSTRAP__?.setFailureLaunchId(launch.launchId);
-                        } catch {
-                            // The fallback UI is optional for diagnostics delivery.
-                        }
-                    }
-                    const queued = buffered.splice(0);
-                    queued.forEach(deliver);
-                    repairEvents.forEach((event, key) => deliverRepair(key, event));
-                }).catch(() => undefined);
+                        const queued = buffered.splice(0);
+                        queued.forEach(deliver);
+                        repairEvents.forEach((event, key) => deliverRepair(key, event));
+                    })
+                    .catch(() => undefined);
             }
             await connecting;
         },
@@ -229,12 +253,58 @@ export function createStartupDiagnosticBridge({
             repairClaimed = true;
             return createStartupRepairCollector({
                 now,
-                stage: repairStage => sendRepair(`stage:${repairStage}`, {
-                    ...makeEvent('owner-repair-stage', 'completed', null, null), repairStage,
-                }),
-                report: repairReport => sendRepair('report', {
-                    ...makeEvent('owner-repair-report', repairReport.status, repairReport.durationMs, null), repairReport,
-                }),
+                stage: (repairStage) =>
+                    sendRepair(`stage:${repairStage}`, {
+                        ...makeEvent('owner-repair-stage', 'completed', null, null),
+                        repairStage,
+                    }),
+                report: (repairReport) =>
+                    sendRepair('report', {
+                        ...makeEvent('owner-repair-report', repairReport.status, repairReport.durationMs, null),
+                        repairReport,
+                    }),
+            });
+        },
+        /**
+         * A repair after `ready` (an owner switch) sends one report and no stage events; the native
+         * journal keeps at most 8 reports a launch and refuses the rest, which logs one console line.
+         */
+        claimRuntimeRepair() {
+            if (!marks.has('ready') || startupFailureObserved) return undefined;
+            return createStartupRepairCollector({
+                now,
+                stage: () => undefined,
+                report: (repairReport) => {
+                    console.info('[InvokeAI] Owner source repair report', repairReport);
+                    if (!launchId) return;
+                    const event = {
+                        ...makeEvent('owner-repair-report', repairReport.status, repairReport.durationMs, null),
+                        repairReport,
+                        launchId,
+                    };
+                    try {
+                        void Promise.resolve(send(event))
+                            .then((result) => {
+                                // Only the native cap ("Startup repair report limit reached"), not any other refusal.
+                                const capReached =
+                                    typeof result === 'object' &&
+                                    result !== null &&
+                                    'status' in result &&
+                                    result.status === 'error' &&
+                                    'error' in result &&
+                                    typeof result.error === 'string' &&
+                                    result.error.includes('report limit reached');
+                                if (!capReached || runtimeReportDropLogged) return;
+                                runtimeReportDropLogged = true;
+                                console.info(
+                                    '[Startup] An owner source repair report was not recorded: the startup journal keeps at most 8 per launch.'
+                                );
+                            })
+                            .catch(() => undefined);
+                    } catch {
+                        /* Best effort; never retry a failed transport. */
+                    }
+                },
             });
         },
         subscribe(listener: (resolvedLaunchId: string) => void) {
@@ -250,7 +320,7 @@ export function createStartupDiagnosticBridge({
         },
         subscribeMarks(listener: (phase: StartupPhase) => void) {
             markListeners.add(listener);
-            marks.forEach(phase => {
+            marks.forEach((phase) => {
                 try {
                     listener(phase);
                 } catch {
@@ -273,12 +343,21 @@ export function createStartupDiagnosticBridge({
         start(phase: StartupPhase, cacheAction: StartupCacheAction | null = null, attempt = 1): FinishPhase {
             const startedAt = now();
             let finished = false;
-            admit({ ...makeEvent(phase, 'started', null, cacheAction), ...(databaseRoles[phase] ? { databaseRole: databaseRoles[phase], attempt } : {}) });
+            admit({
+                ...makeEvent(phase, 'started', null, cacheAction),
+                ...(databaseRoles[phase] ? { databaseRole: databaseRoles[phase], attempt } : {}),
+            });
             return (status = 'completed', error) => {
                 if (finished) return;
                 finished = true;
                 admit({
-                    ...makeEvent(phase, status, Math.max(0, Math.round(now() - startedAt)), cacheAction, status === 'failed' ? classifyFailure(error) : undefined),
+                    ...makeEvent(
+                        phase,
+                        status,
+                        Math.max(0, Math.round(now() - startedAt)),
+                        cacheAction,
+                        status === 'failed' ? classifyFailure(error) : undefined
+                    ),
                     ...(databaseRoles[phase] ? { databaseRole: databaseRoles[phase], attempt } : {}),
                 });
             };
@@ -287,7 +366,7 @@ export function createStartupDiagnosticBridge({
             if (marks.has(phase)) return;
             marks.add(phase);
             admit(makeEvent(phase, 'completed', null, null));
-            markListeners.forEach(listener => {
+            markListeners.forEach((listener) => {
                 try {
                     listener(phase);
                 } catch {
@@ -305,15 +384,17 @@ export function createStartupDiagnosticBridge({
             notifyFailure(phase);
         },
         ingestBootstrapEvents(events: readonly BootstrapDiagnosticEvent[]) {
-            events.forEach(bootstrapEvent => {
-                admit(makeEvent(
-                    bootstrapEvent.phase,
-                    bootstrapEvent.status,
-                    bootstrapEvent.durationMs,
-                    bootstrapEvent.cacheAction,
-                    bootstrapEvent.failureKind,
-                    bootstrapEvent.elapsedMs,
-                ));
+            events.forEach((bootstrapEvent) => {
+                admit(
+                    makeEvent(
+                        bootstrapEvent.phase,
+                        bootstrapEvent.status,
+                        bootstrapEvent.durationMs,
+                        bootstrapEvent.cacheAction,
+                        bootstrapEvent.failureKind,
+                        bootstrapEvent.elapsedMs
+                    )
+                );
                 if (bootstrapEvent.status === 'failed') notifyFailure(bootstrapEvent.phase);
             });
         },
@@ -324,17 +405,31 @@ export function createStartupDiagnostics(send: DiagnosticSink, now: () => number
     const origin = now();
     let emittedNonTerminal = 0;
     const marks = new Set<StartupPhase>();
-    const emit = (phase: StartupPhase, status: StartupPhaseStatus, durationMs: number | null, cacheAction: StartupCacheAction | null, error?: unknown, attempt = 1) => {
+    const emit = (
+        phase: StartupPhase,
+        status: StartupPhaseStatus,
+        durationMs: number | null,
+        cacheAction: StartupCacheAction | null,
+        error?: unknown,
+        attempt = 1
+    ) => {
         const isTerminal = terminalPhases.has(phase);
-        if (!isTerminal && emittedNonTerminal >= 256) return;
+        if (!isTerminal && emittedNonTerminal >= STARTUP_ORDINARY_EVENT_LIMIT) return;
         if (!isTerminal) emittedNonTerminal += 1;
         try {
             const databaseRole = databaseRoles[phase];
-            send({
-                launchId, phase, status, elapsedMs: Math.max(0, Math.round(now() - origin)), durationMs, cacheAction,
-                ...(databaseRole ? { databaseRole, attempt } : {}),
-                ...(status === 'failed' ? { failureKind: classifyFailure(error) } : {}),
-            });
+            void Promise.resolve(
+                send({
+                    launchId,
+                    phase,
+                    status,
+                    elapsedMs: Math.max(0, Math.round(now() - origin)),
+                    durationMs,
+                    cacheAction,
+                    ...(databaseRole ? { databaseRole, attempt } : {}),
+                    ...(status === 'failed' ? { failureKind: classifyFailure(error) } : {}),
+                })
+            ).catch(() => undefined);
         } catch {
             // Diagnostics must never interrupt library preparation.
         }
@@ -359,9 +454,10 @@ export function createStartupDiagnostics(send: DiagnosticSink, now: () => number
 }
 
 export const startupDiagnostics = createStartupDiagnosticBridge({
-    send: event => {
+    send: (event) => {
         if (!isTauriRuntime()) return;
-        void commands.recordStartupDiagnostic(event).catch(() => undefined);
+        // The result is returned so a runtime repair report can tell when the journal refused it.
+        return commands.recordStartupDiagnostic(event).catch(() => undefined);
     },
     getLaunch: async () => {
         if (!isTauriRuntime()) throw new Error('Native startup diagnostics are unavailable');
@@ -369,7 +465,7 @@ export const startupDiagnostics = createStartupDiagnosticBridge({
     },
     now: () => performance.now(),
     originMs: 0,
-    onMark: phase => {
+    onMark: (phase) => {
         if (phase === 'ready') window.__AMBIT_STARTUP_BOOTSTRAP__?.markReady();
     },
 });
@@ -381,7 +477,7 @@ export const startStartupHeartbeat = () => {
 
     const heartbeat = createStartupHeartbeat({
         now: () => performance.now(),
-        transport: launchId => commands.recordStartupHeartbeat(launchId),
+        transport: (launchId) => commands.recordStartupHeartbeat(launchId),
         timers: {
             setTimeout: window.setTimeout.bind(window),
             clearTimeout: window.clearTimeout.bind(window),
@@ -389,7 +485,7 @@ export const startStartupHeartbeat = () => {
     });
     startupHeartbeat = heartbeat;
     startupDiagnostics.subscribe(heartbeat.connect);
-    startupDiagnostics.subscribeMarks(phase => {
+    startupDiagnostics.subscribeMarks((phase) => {
         if (phase === 'ready') heartbeat.stop();
     });
     startupDiagnostics.subscribeFailures(() => heartbeat.stop());
@@ -402,7 +498,7 @@ void startupDiagnostics.connect();
 const startupBootstrap = typeof window === 'undefined' ? undefined : window.__AMBIT_STARTUP_BOOTSTRAP__;
 if (startupBootstrap) {
     startupDiagnostics.ingestBootstrapEvents(startupBootstrap.takeEvents());
-    window.addEventListener('ambit-startup-diagnostic', event => {
+    window.addEventListener('ambit-startup-diagnostic', (event) => {
         startupDiagnostics.ingestBootstrapEvents([(event as CustomEvent<BootstrapDiagnosticEvent>).detail]);
     });
 }
@@ -412,14 +508,20 @@ export const markReactMounted = () => {
     startupBootstrap?.markReactMounted();
 };
 
-export async function measureStartupPhase<T>(phase: StartupPhase, work: () => Promise<T>, cacheAction: StartupCacheAction | null = null): Promise<T> {
+export async function measureStartupPhase<T>(
+    phase: StartupPhase,
+    work: () => Promise<T>,
+    cacheAction: StartupCacheAction | null = null,
+    signal?: AbortSignal
+): Promise<T> {
     const finish = startupDiagnostics.start(phase, cacheAction);
     try {
         const result = await work();
         finish();
         return result;
     } catch (error) {
-        finish('failed', error);
+        // A stop requested through the signal is expected, not a failure.
+        finish(signal?.aborted ? 'cancelled' : 'failed', error);
         throw error;
     }
 }

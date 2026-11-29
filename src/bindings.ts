@@ -85,6 +85,32 @@ async getMainDatabaseUrl() : Promise<Result<string, string>> {
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * How many registered schema migrations the SQL plugin will apply when the
+ * frontend next loads the library database. Startup uses it only to choose
+ * honest copy; it never decides whether migrations run.
+ */
+async getPendingMigrationCount() : Promise<Result<number, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_pending_migration_count") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Runs one read-only statement on the library database and returns its rows,
+ * keyed by column name. A page load or exit after the call started stops it
+ * with [`READ_STOPPED`].
+ */
+async selectReadonly(sql: string, params: SqlValue[]) : Promise<Result<(Partial<{ [key in string]: SqlValue }>)[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("select_readonly", { sql, params }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async getDbDiagnostics() : Promise<Result<DbDiagnostics, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("get_db_diagnostics") };
@@ -280,9 +306,9 @@ async backfillParameterColumns() : Promise<Result<number, string>> {
     else return { status: "error", error: e  as any };
 }
 },
-async rebuildFacetCache() : Promise<Result<number, string>> {
+async rebuildFacetCache(buildId: string | null) : Promise<Result<number, string>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("rebuild_facet_cache") };
+    return { status: "ok", data: await TAURI_INVOKE("rebuild_facet_cache", { buildId }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -296,21 +322,29 @@ async rebuildFacetCacheIncremental(facetType: string) : Promise<Result<number, s
     else return { status: "error", error: e  as any };
 }
 },
-async rebuildFacetCacheIncrementalBatch(facetTypes: string[]) : Promise<Result<number, string>> {
+async rebuildFacetCacheIncrementalBatch(facetTypes: string[], buildId: string | null) : Promise<Result<number, string>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("rebuild_facet_cache_incremental_batch", { facetTypes }) };
+    return { status: "ok", data: await TAURI_INVOKE("rebuild_facet_cache_incremental_batch", { facetTypes, buildId }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
 },
-async refreshFacetCacheForResources(touches: FacetResourceTouches) : Promise<Result<number, string>> {
+async refreshFacetCacheForResources(touches: FacetResourceTouches, buildId: string | null) : Promise<Result<number, string>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("refresh_facet_cache_for_resources", { touches }) };
+    return { status: "ok", data: await TAURI_INVOKE("refresh_facet_cache_for_resources", { touches, buildId }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
+},
+/**
+ * Stops the facet build started with `build_id`, or the one about to start with it.
+ * The page sends this only for a build it is still waiting for. The build rolls
+ * back, so the live facet cache keeps its last state.
+ */
+async stopFacetBuild(buildId: string) : Promise<void> {
+    await TAURI_INVOKE("stop_facet_build", { buildId });
 },
 /**
  * Get distinct facet names that exist in the current filtered result set.
@@ -374,6 +408,13 @@ async startReparseJob(forceReparse: boolean, filterRoot: string | null, filterTo
  */
 async cancelReparseJob() : Promise<void> {
     await TAURI_INVOKE("cancel_reparse_job");
+},
+/**
+ * Pause or resume metadata refresh between batches. The app pauses it while an InvokeAI owner
+ * switch or owner-cache repair runs, so its writes cannot get that cache's commit refused (#552).
+ */
+async setMetadataRefreshPaused(paused: boolean) : Promise<void> {
+    await TAURI_INVOKE("set_metadata_refresh_paused", { paused });
 },
 async getImagesNeedingReparse(limit: number | null) : Promise<Result<ImageToReparse[], string>> {
     try {
@@ -450,6 +491,21 @@ async recordStartupDiagnostic(event: StartupDiagnosticEvent) : Promise<Result<nu
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * Writes one webview-reported failure (an unhandled promise rejection) to the app log file.
+ * The text is capped so the webview cannot write unbounded data.
+ */
+async logFrontendError(message: string) : Promise<void> {
+    await TAURI_INVOKE("log_frontend_error", { message });
+},
+/**
+ * Writes one webview-reported warning (such as a Live Watch import that failed) to the app
+ * log file at WARN. The caller keeps file paths and prompts out of the text; it is capped
+ * like `log_frontend_error`.
+ */
+async logFrontendWarning(message: string) : Promise<void> {
+    await TAURI_INVOKE("log_frontend_warning", { message });
+},
 async recordStartupHeartbeat(launchId: string) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("record_startup_heartbeat", { launchId }) };
@@ -496,14 +552,6 @@ async scanImageWorkflow(path: string) : Promise<Result<string | null, string>> {
     else return { status: "error", error: e  as any };
 }
 },
-async readImageMetadata(path: string, defaultTool: string | null) : Promise<Result<ImageMetadata, string>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("read_image_metadata", { path, defaultTool }) };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
 async getFileSizesBulk(paths: string[]) : Promise<Result<number[], string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("get_file_sizes_bulk", { paths }) };
@@ -544,14 +592,6 @@ async listInvokeaiImages(path: string) : Promise<Result<string[], string>> {
     else return { status: "error", error: e  as any };
 }
 },
-async scanDirectoryRecursive(path: string) : Promise<Result<string[], string>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("scan_directory_recursive", { path }) };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
 async openFile(path: string) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("open_file", { path }) };
@@ -563,6 +603,14 @@ async openFile(path: string) : Promise<Result<null, string>> {
 async showInFolder(path: string) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("show_in_folder", { path }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async copyImageToClipboard(path: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("copy_image_to_clipboard", { path }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -654,14 +702,6 @@ async startNativeFolderWatcher(paths: string[]) : Promise<Result<null, string>> 
     else return { status: "error", error: e  as any };
 }
 },
-async importA1111Cache(cachePath: string) : Promise<Result<ImportResult, string>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("import_a1111_cache", { cachePath }) };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
 async resolveHashesOnline(skipHarvest: boolean) : Promise<Result<ResolutionResult, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("resolve_hashes_online", { skipHarvest }) };
@@ -681,6 +721,17 @@ async inspectComfyuiMetadataChunks(chunks: Partial<{ [key in string]: string }>)
 async inspectComfyuiWorkflowGraph(chunks: Partial<{ [key in string]: string }>) : Promise<Result<ComfyWorkflowGraphReport, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("inspect_comfyui_workflow_graph", { chunks }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Parsing a large file is CPU work, so it runs off the async runtime's workers.
+ */
+async inspectWorkflowCanvas(chunks: Partial<{ [key in string]: string }>) : Promise<Result<WorkflowCanvasReport, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("inspect_workflow_canvas", { chunks }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -820,9 +871,112 @@ async deleteThumbnail(path: string) : Promise<Result<null, string>> {
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * Makes a folder the webview names readable, but only when the user already
+ * granted it or a folder around it, and records nothing (#392). Any other
+ * folder is refused.
+ */
 async registerLibraryPath(path: string) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("register_library_path", { path }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Reads a library original for the webview, for ZIP export and prompt recovery.
+ * The webview cannot read library folders through the fs plugin (#415), so this
+ * reads a regular file only when the user granted it or a folder around it, and
+ * never one in AppLocalData, where no library file lives: what the asset protocol
+ * already shows. A granted folder may contain AppLocalData (a user folder), and
+ * the grant registry and the database must not reach the webview through it.
+ */
+async readLibraryFile(path: string) : Promise<Result<unknown, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("read_library_file", { path }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Whether each path exists, for the webview's checks on library files (video
+ * sidecars, InvokeAI's own thumbnails). A path outside the grants, or empty,
+ * reports `None`: unknown, so a caller does not treat it as missing and, for
+ * example, reset the thumbnail of every image in a folder it may not read.
+ */
+async libraryPathsExist(paths: string[]) : Promise<Result<(boolean | null)[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("library_paths_exist", { paths }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Opens a native folder picker and records the picked folder. Returns the
+ * folder as the dialog spells it, or `None` when the user cancels.
+ */
+async pickLibraryFolder(kind: LibraryGrantKind, title: string | null) : Promise<Result<string | null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("pick_library_folder", { kind, title }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Opens a native multi-file picker and records each picked file. Returns the
+ * files, or none when the user cancels.
+ */
+async pickLibraryFiles(filterName: string, extensions: string[]) : Promise<Result<string[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("pick_library_files", { filterName, extensions }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Records a folder the webview names, such as one typed in Settings. A folder
+ * already granted, or inside a granted folder or AppLocalData, is recorded
+ * without asking; any other folder needs the user's native confirmation, which
+ * shows its resolved path. The registry records that resolved path, never the
+ * spelling the webview sent. Returns whether the folder is now granted.
+ */
+async requestLibraryFolderGrant(path: string, kind: LibraryGrantKind) : Promise<Result<boolean, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("request_library_folder_grant", { path, kind }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Removes a folder grant of `kind`, for example when the user removes a
+ * monitored folder, or applies a new InvokeAI or A1111 root (`replacement`).
+ * Nothing is removed when `replacement` is the same folder as `path`. The folder
+ * stays readable until the next start, because a scope cannot be narrowed at
+ * runtime.
+ */
+async revokeLibraryGrant(path: string, kind: LibraryGrantKind, replacement: string | null) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("revoke_library_grant", { path, kind, replacement }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Resolves once the start has granted the recorded folders again, whether or not
+ * that succeeded; recorded files are granted just after. The webview awaits it
+ * before it shows the library, because it no longer registers settings folders
+ * itself.
+ */
+async waitForLibraryGrants() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("wait_for_library_grants") };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -835,6 +989,14 @@ async getInvokeDbSnapshot(rootPath: string) : Promise<Result<InvokeDbSnapshot, s
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
+},
+async selectInvokeSource(rootPath: string, sql: string, params: (InvokeSourceValue | null)[]) : Promise<Result<InvokeSourceRows, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("select_invoke_source", { rootPath, sql, params }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
 }
 }
 
@@ -843,10 +1005,12 @@ async getInvokeDbSnapshot(rootPath: string) : Promise<Result<InvokeDbSnapshot, s
 
 export const events = __makeEvents__<{
 folderChangeEvent: FolderChangeEvent,
+libraryDropResult: LibraryDropResult,
 thumbnailOptimizationComplete: ThumbnailOptimizationComplete,
 thumbnailOptimizationProgress: ThumbnailOptimizationProgress
 }>({
 folderChangeEvent: "folder-change-event",
+libraryDropResult: "library-drop-result",
 thumbnailOptimizationComplete: "thumbnail-optimization-complete",
 thumbnailOptimizationProgress: "thumbnail-optimization-progress"
 })
@@ -888,7 +1052,13 @@ export type FolderChange = { kind: FolderChangeKind; paths: string[] }
 export type FolderChangeEvent = FolderChange[]
 export type FolderChangeKind = "create" | "modify" | "rename" | "remove"
 export type FolderStats = { totalFiles: number; imageFiles: number; videoFiles: number; thumbnailFiles: number; otherFiles: number; directoryChecked: string; subfolders: Partial<{ [key in string]: number }> }
-export type ImageMetadata = { tool: string; model: string; rawParameters?: string | null; steps: number; cfg: number; seed?: number | null; sampler: string; positivePrompt: string; negativePrompt: string; loras: string[]; controlNets: string[]; ipAdapters: string[]; embeddings: string[]; hypernetworks: string[]; variationId?: string | null; isIntermediate?: boolean; isGrid?: boolean; workflowJson?: string | null; vae?: string | null; clipSkip?: number | null; denoisingStrength?: number | null; hiresUpscale?: number | null; hiresSteps?: number | null; hiresUpscaler?: string | null; modelHash?: string | null; generationType: string; isFavorite?: boolean; hasWorkflowHint?: boolean }
+export type ImageMetadata = { tool: string; model: string; rawParameters?: string | null; steps: number; cfg: number; seed?: number | null; sampler: string; positivePrompt: string; negativePrompt: string; 
+/**
+ * The positive prompt is the user's request typed into a prompt enhancer
+ * (for example ComfyUI `TextGenerate`), not the enhanced text the model
+ * used, because that text is not stored in the image.
+ */
+positivePromptBeforeEnhancer?: boolean; loras: string[]; controlNets: string[]; ipAdapters: string[]; embeddings: string[]; hypernetworks: string[]; variationId?: string | null; isIntermediate?: boolean; isGrid?: boolean; workflowJson?: string | null; vae?: string | null; clipSkip?: number | null; denoisingStrength?: number | null; hiresUpscale?: number | null; hiresSteps?: number | null; hiresUpscaler?: string | null; modelHash?: string | null; generationType: string; isFavorite?: boolean; hasWorkflowHint?: boolean }
 export type ImagePathIdentityMove = { oldId: string; newId: string; thumbnailPath: string | null; thumbnailSource: string | null }
 export type ImagePathIdentityMoveResult = { moved: number; skippedTargetExists: number; skippedSourceMissing: number }
 export type ImageRecord = { id: string; path: string; width: number; height: number; fileSize: number; fileHash: string | null; timestamp: number; metadataJson: string; thumbnailPath: string; 
@@ -901,10 +1071,9 @@ microThumbnail: string | null;
  */
 thumbnailSource: string | null; thumbnailVersion: number; detectedSourceKind: SourceKind; sourceKindOverride: SourceKind | null; photoMetadata: PhotoMetadata | null; photoMetadataError: string | null; captureWallTimeMs: number | null; isFavorite: boolean; isPinned: boolean; isDeleted: boolean; isMissing: boolean; isCorrupt: boolean; userMasked: boolean | null; groupId: string | null; boardId: string | null; notes: string | null; originalMetadataJson: string | null; originalStateJson: string | null; invokeImageName: string | null; invokeImageCategory: string | null; invokeImageOrigin: string | null; invokeOwnerId: string | null }
 export type ImageToReparse = { id: string; tool: string; originalMetadataJson: string }
-export type ImportResult = { added: number; totalFound: number; message: string }
 export type IntegrityResult = { missing: number; recovered: number; broken_thumbs: number }
 export type InvokeBoardSnapshotBoard = { id: string; name: string; createdAt: number; ownerId: string | null }
-export type InvokeBoardSnapshotInput = { dbPath: string; mode: InvokeOwnerScopeMode; ownerId: string | null; boards: InvokeBoardSnapshotBoard[]; memberships: InvokeBoardSnapshotMembership[]; reconcileMemberships: boolean; deleteMissingCollections: boolean }
+export type InvokeBoardSnapshotInput = { dbPath: string; mode: InvokeOwnerScopeMode; ownerId: string | null; boards: InvokeBoardSnapshotBoard[]; memberships: InvokeBoardSnapshotMembership[]; reconcileMemberships: boolean; deleteMissingCollections: boolean; ownershipOnly?: boolean }
 export type InvokeBoardSnapshotMembership = { imageName: string; boardId: string }
 export type InvokeBoardSnapshotResult = { collectionsUpdated: number; collectionsDeleted: number; imagesUpdated: number; membershipsDeleted: number; membershipsInserted: number }
 export type InvokeCollectionOwnershipAction = "suppress" | "restore" | "reset"
@@ -925,9 +1094,52 @@ export type InvokeScopeCacheAction = "restored" | "selective" | "full"
 export type InvokeScopeCacheBuildClaim = { scopeKey: string; generation: number; cacheStatus: FacetScopeCacheStatus; cacheRepair: InvokeScopeCacheRepairPlan }
 export type InvokeScopeCacheBuildTicket = { scopeKey: string; generation: number }
 export type InvokeScopeCacheRepairPlan = { action: InvokeScopeCacheAction; resources: FacetResourceTouches; facetTypes: string[]; collectionsDirty: boolean }
+export type InvokeSourceRows = { columns: string[]; rows: ((InvokeSourceValue | null)[])[] }
+/**
+ * A value read from, or bound into, an InvokeAI query.
+ */
+export type InvokeSourceValue = number | string
 export type LegacyCollectionMigrationInput = { importKey: string; collections: LegacyCollectionMigrationItem[] }
 export type LegacyCollectionMigrationItem = { id: string; name: string; color: string | null; isArchived: boolean; isPinned: boolean; createdAt: number; updatedAt: number | null; filterState: string | null; manualExclusions: string | null; customThumbnail: string | null; imageIds: string[] }
 export type LegacyCollectionMigrationResult = { alreadyApplied: boolean; collectionsUpserted: number; membershipsInserted: number }
+/**
+ * What a drop did, sent to the webview once Rust has granted what it could.
+ */
+export type LibraryDropResult = { 
+/**
+ * The id the webview sent with the drop.
+ */
+dropId: string; 
+/**
+ * Image and video files, granted and recorded, as WebView2 spells them.
+ */
+files: string[]; 
+/**
+ * Folders the user allowed, or that a grant already covered.
+ */
+folders: string[]; 
+/**
+ * Folders the user did not allow.
+ */
+declinedFolders: string[]; 
+/**
+ * Files of a type Ambit does not import.
+ */
+unsupported: string[]; 
+/**
+ * Files and folders Ambit could not read or grant.
+ */
+unreadable: string[]; 
+/**
+ * Positions, in the dropped list, of items with no file on disk, such as a
+ * file dragged from a browser.
+ */
+withoutPath: number[] }
+export type LibraryGrantKind = "monitoredFolder" | "resourceFolder" | "invokeAiRoot" | "a1111Root" | 
+/**
+ * The folder of an image or video imported on its own, before this registry.
+ */
+"importedFolder"
 export type MediaCandidateKind = "image" | "video"
 export type MetadataEvidenceSource = "user_override" | "trusted_sidecar" | "embedded" | "workflow_default" | "unknown"
 export type MetadataStats = { total: number; with_raw: number; with_pv: number; v0: number; v1: number }
@@ -955,15 +1167,24 @@ thumbnailSource: string | null; chunks: Partial<{ [key in string]: string }>; me
 /**
  * Error message if scan failed or resulted in a partial result
  */
-error: string | null; thumbnailVersion: number; detectedSourceKind: SourceKind; photoMetadata: PhotoMetadata | null; photoMetadataError: string | null; captureWallTimeMs: number | null }
+error: string | null; 
+/**
+ * Why a requested thumbnail was not made. The scan itself succeeded, so the
+ * image still imports and the healer retries the thumbnail later.
+ */
+thumbnailError: string | null; thumbnailVersion: number; detectedSourceKind: SourceKind; photoMetadata: PhotoMetadata | null; photoMetadataError: string | null; captureWallTimeMs: number | null }
 export type SourceKind = "generated" | "photograph" | "other"
+/**
+ * A bound parameter or a result value: the SQLite types the count reads use.
+ */
+export type SqlValue = null | boolean | number | string
 export type StartupCacheAction = "restored" | "selective" | "full"
 export type StartupDatabaseRole = "ambit" | "invoke-source" | "mixed"
 export type StartupDiagnosticEvent = { launchId: string; phase: StartupPhase; status: StartupPhaseStatus; elapsedMs: number; durationMs: number | null; cacheAction: StartupCacheAction | null; databaseRole?: StartupDatabaseRole | null; attempt?: number | null; failureKind?: StartupFailureKind | null; repairDecision?: StartupRepairDecision | null; repairStage?: StartupRepairStage | null; repairReport?: StartupRepairReport | null }
 export type StartupFailureKind = "script-load" | "uncaught-error" | "unhandled-rejection" | "render-error" | "database-busy" | "database-locked" | "other"
 export type StartupLaunch = { launchId: string; processElapsedMs: number }
 export type StartupLifecycleStage = "close-requested" | "settings-drain-started" | "settings-drain-completed" | "settings-drain-failed" | "settings-flush-started" | "settings-flush-completed" | "settings-flush-failed" | "exit-invoked" | "exit-failed"
-export type StartupPhase = "frontend-entry" | "react-mount" | "startup-failure" | "renderer-stall" | "maintenance-counts" | "invoke-catch-up" | "database" | "database-schema" | "database-optimization" | "database-pragmas" | "database-indexes" | "owner-discovery" | "owner-source-open" | "owner-source-schema" | "owner-source-images" | "owner-source-boards" | "owner-fingerprint" | "owner-source-repair" | "owner-board-read" | "owner-board-write" | "owner-visibility" | "owner-board-verification" | "owner-preparation" | "owner-cache" | "facets" | "collections" | "collection-rows" | "collection-counts" | "privacy" | "first-page" | "gallery-rows" | "gallery-count" | "gallery-global-count" | "statistics-media" | "statistics-steps" | "statistics-models" | "facet-counts" | "splash" | "ready" | "thumbnail-maintenance" | "metadata-maintenance" | "owner-repair-decision" | "owner-repair-stage" | "owner-repair-report"
+export type StartupPhase = "frontend-entry" | "react-mount" | "startup-failure" | "renderer-stall" | "maintenance-counts" | "invoke-catch-up" | "database" | "database-schema" | "database-optimization" | "database-pragmas" | "database-indexes" | "owner-discovery" | "owner-source-open" | "owner-source-schema" | "owner-source-images" | "owner-source-boards" | "owner-fingerprint" | "owner-source-repair" | "owner-board-read" | "owner-board-write" | "owner-visibility" | "owner-board-verification" | "owner-preparation" | "owner-cache" | "facets" | "collections" | "collection-rows" | "collection-counts" | "privacy" | "first-page" | "gallery-rows" | "gallery-count" | "gallery-global-count" | "statistics-media" | "statistics-steps" | "statistics-models" | "facet-counts" | "splash" | "ready" | "thumbnail-maintenance" | "metadata-maintenance" | "metadata-facet-refresh" | "owner-repair-decision" | "owner-repair-stage" | "owner-repair-report"
 export type StartupPhaseStatus = "started" | "completed" | "failed" | "cancelled"
 export type StartupRepairCountComparison = "unavailable" | "decreased" | "equal" | "increased"
 export type StartupRepairCounters = { identityRows: number; factRows: number; pathsChecked: number; inventorySubmitted: number; inventoryApplied: number; factsSubmitted: number; factsApplied: number; referenceSetsSubmitted: number; referenceSourcesReplaced: number }
@@ -1003,6 +1224,49 @@ export type VideoImportOutcome = { status: string; asset: VideoAssetRecord | nul
 export type VideoMetadataConflict = { field: string; selectedValue: string; ignoredValue: string; ignoredSource: MetadataEvidenceSource }
 export type VideoMetadataDiagnostic = { code: string; message: string }
 export type VideoPosterResult = { assetId: string; thumbnailPath: string; thumbnailSource: string }
+export type WorkflowCanvasGroup = { title: string; pos: WorkflowCanvasPoint; size: WorkflowCanvasSize; 
+/**
+ * The file's colour, only when it is a plain hex colour.
+ */
+color: string | null }
+export type WorkflowCanvasLevel = { nodes: WorkflowCanvasNode[]; links: WorkflowCanvasLink[]; groups: WorkflowCanvasGroup[] }
+export type WorkflowCanvasLink = { fromNode: string; fromSlot: number; toNode: string; toSlot: number; dataType: string; typeInferred: boolean }
+export type WorkflowCanvasNode = { 
+/**
+ * The id inside its level. A full path is the breadcrumb of subgraph
+ * instance ids followed by this id.
+ */
+id: string; nodeType: string; title: string; kind: WorkflowCanvasNodeKind; subgraphId: string | null; mode: WorkflowCanvasNodeMode; collapsed: boolean; pos: WorkflowCanvasPoint | null; size: WorkflowCanvasSize | null; inputs: WorkflowCanvasPort[]; outputs: WorkflowCanvasPort[]; widgets: WorkflowCanvasWidget[]; 
+/**
+ * The node as saved, for the side panel's copy; None past the byte caps.
+ */
+rawJson: string | null }
+export type WorkflowCanvasNodeKind = "node" | "reroute" | "note" | "subgraph" | "subgraph_input" | "subgraph_output"
+export type WorkflowCanvasNodeMode = "active" | "muted" | "bypassed"
+export type WorkflowCanvasPoint = { x: number; y: number }
+export type WorkflowCanvasPort = { 
+/**
+ * The index the file's links use for this port; below `MAX_NODE_PORTS`.
+ */
+slot: number; name: string; label: string; dataType: string; typeInferred: boolean; linked: boolean }
+export type WorkflowCanvasReport = { tool: string; source: WorkflowCanvasSource; hasSavedLayout: boolean; 
+/**
+ * A cap was reached, so part of the file is not shown.
+ */
+truncated: boolean; root: WorkflowCanvasLevel; subgraphs: WorkflowCanvasSubgraph[]; 
+/**
+ * Full paths (subgraph instance ids, then the node id). An API prompt has
+ * one level, so each of its paths is the single prompt id.
+ */
+selectedOutputPaths: string[][]; selectedBranchPaths: string[][]; outputAmbiguous: boolean }
+export type WorkflowCanvasSize = { width: number; height: number }
+export type WorkflowCanvasSource = "none" | "workflow" | "api_prompt"
+export type WorkflowCanvasSubgraph = { id: string; name: string; level: WorkflowCanvasLevel }
+export type WorkflowCanvasWidget = { 
+/**
+ * None when the file does not say which setting this value belongs to.
+ */
+name: string | null; value: string; isLongText: boolean }
 
 /** tauri-specta globals **/
 

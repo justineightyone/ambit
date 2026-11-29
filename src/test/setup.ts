@@ -1,5 +1,8 @@
+import { afterEach, vi } from 'vitest';
+import { resetImageFieldWritesForTests } from '../utils/imageFieldWrites';
 
-import { vi } from 'vitest';
+// Optimistic image writes a test leaves pending must not decide another test's rollbacks.
+afterEach(() => resetImageFieldWritesForTests());
 
 // Mock Tauri Core
 vi.mock('@tauri-apps/api/core', () => ({
@@ -13,13 +16,16 @@ vi.mock('@tauri-apps/api/app', () => ({
 
 // Mock Tauri Event
 vi.mock('@tauri-apps/api/event', () => ({
-    listen: vi.fn().mockResolvedValue(() => { }),
+    listen: vi.fn().mockResolvedValue(() => {}),
     emit: vi.fn(),
 }));
 
 // Mock Tauri SQL Plugin
 vi.mock('@tauri-apps/plugin-sql', () => ({
     default: {
+        get: vi.fn((path: string) => ({
+            select: vi.fn().mockRejectedValue(`database ${path} not loaded`),
+        })),
         load: vi.fn().mockResolvedValue({
             execute: vi.fn().mockResolvedValue({}),
             select: vi.fn().mockResolvedValue([]),
@@ -79,16 +85,16 @@ vi.mock('@tauri-apps/plugin-fs', () => ({
         LocalData: 11,
         Resource: 12,
         Runtime: 13,
-    }
+    },
 }));
 
 // Mock Worker
 class MockWorker {
     onmessage: ((ev: MessageEvent) => any) | null = null;
-    addEventListener(ev: string, handler: any) { }
-    removeEventListener(ev: string, handler: any) { }
-    postMessage(data: any) { }
-    terminate() { }
+    addEventListener(ev: string, handler: any) {}
+    removeEventListener(ev: string, handler: any) {}
+    postMessage(data: any) {}
+    terminate() {}
 }
 vi.spyOn(MockWorker.prototype, 'addEventListener');
 vi.spyOn(MockWorker.prototype, 'postMessage');

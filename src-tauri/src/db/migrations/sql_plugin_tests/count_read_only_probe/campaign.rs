@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-const DEV_PATH: &str = "C:/Users/Artemis/AppData/Roaming/com.ambit.dev/images.db";
+const DEV_DB_UNDER_APPDATA: &str = "/com.ambit.dev/images.db";
 const BUDGET: Duration = Duration::from_secs(15 * 60);
 const QUERY_LIMIT: Duration = Duration::from_secs(60);
 const REPORT_LIMIT: usize = 256 * 1024;
@@ -89,6 +89,30 @@ fn between<'a>(source: &'a str, prefix: &str, end: char) -> ProbeResult<&'a str>
         .ok_or(Failure::Drift)
 }
 
+/// Reads the value of `const NAME = <quoted literal>` regardless of the quote
+/// character or a line break after `=`, so formatting the TypeScript source does
+/// not register as drift while any change to the literal itself still does.
+fn string_constant<'a>(source: &'a str, name: &str) -> ProbeResult<&'a str> {
+    let value = source
+        .split_once(&format!("const {name} ="))
+        .ok_or(Failure::Drift)?
+        .1
+        .trim_start();
+    let quote = value
+        .chars()
+        .next()
+        .filter(|quote| matches!(quote, '\'' | '"' | '`'))
+        .ok_or(Failure::Drift)?;
+    value[1..]
+        .split_once(quote)
+        .map(|(literal, _)| literal)
+        .ok_or(Failure::Drift)
+}
+
+fn collapse_whitespace(source: &str) -> String {
+    source.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn queries() -> ProbeResult<[String; 4]> {
     let count_source = SEARCH
         .split_once("export const countImages =")
@@ -98,10 +122,12 @@ fn queries() -> ProbeResult<[String; 4]> {
                 .map(|(body, _)| body)
         })
         .ok_or(Failure::Drift)?;
-    let base = between(SEARCH, "const BASE_VISIBLE_WHERE = \"", '"')?;
-    let default = between(SEARCH, "const DEFAULT_VISIBLE_WHERE = `", '`')?;
+    let count_source = collapse_whitespace(count_source);
+    let base = string_constant(SEARCH, "BASE_VISIBLE_WHERE")?;
+    let default = string_constant(SEARCH, "DEFAULT_VISIBLE_WHERE")?;
     if default.matches("${BASE_VISIBLE_WHERE}").count() != 1
-        || !count_source.contains("const fromClause = 'FROM scoped_images AS images';")
+        || !count_source
+            .contains("const fromClause = `FROM ${countSourceFor(finalWhere)} AS images`;")
         || !count_source
             .contains("const query = `SELECT count(*) as count ${fromClause} ${finalWhere}`;")
         || !count_source
@@ -129,7 +155,8 @@ fn queries() -> ProbeResult<[String; 4]> {
     Ok([
         collection.to_owned(),
         maintenance.to_owned(),
-        format!("SELECT count(*) as count FROM scoped_images AS images {predicate}"),
+        // Every default term is a count-index term, so countSourceFor picks the m86 view.
+        format!("SELECT count(*) as count FROM scoped_count_images AS images {predicate}"),
         global.to_owned(),
     ])
 }
@@ -157,9 +184,21 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(value)
 }
 
+/// The regular-dev database of the current Windows user: `%APPDATA%/com.ambit.dev/images.db`.
+fn dev_path() -> Option<String> {
+    let appdata = std::env::var("APPDATA").ok()?;
+    Some(format!(
+        "{}{DEV_DB_UNDER_APPDATA}",
+        appdata.replace('\\', "/")
+    ))
+}
+
 fn lexical_target(path: &Path) -> bool {
+    let Some(dev) = dev_path() else {
+        return false;
+    };
     path.to_str()
-        .is_some_and(|value| value.replace('\\', "/").eq_ignore_ascii_case(DEV_PATH))
+        .is_some_and(|value| value.replace('\\', "/").eq_ignore_ascii_case(&dev))
 }
 
 fn validate_target(path: &Path) -> ProbeResult<PathBuf> {
@@ -731,9 +770,9 @@ fn campaign_work(
             json!({"kind":"query-plan","query":LABELS[index],"classifications":plan_classes(plan)}),
             false,
         )?;
-        for arm in 0..2 {
-            timings[arm][index].sort_by(f64::total_cmp);
-            report.write(json!({"kind":"summary","query":LABELS[index],"arm":if arm == 0 {"sequential"} else {"concurrent"},"reads":3,"median_ms":timings[arm][index][1],"slowest_ms":timings[arm][index][2]}), false)?;
+        for (arm, arm_timings) in timings.iter_mut().enumerate() {
+            arm_timings[index].sort_by(f64::total_cmp);
+            report.write(json!({"kind":"summary","query":LABELS[index],"arm":if arm == 0 {"sequential"} else {"concurrent"},"reads":3,"median_ms":arm_timings[index][1],"slowest_ms":arm_timings[index][2]}), false)?;
         }
     }
     unchanged(path, &before_open, &connections, &versions)?;
@@ -812,16 +851,20 @@ fn four_queries_follow_shipping_definitions_and_keep_distinct_visibility() {
 
 #[test]
 fn unexpected_and_production_paths_fail_before_access() {
+    // Near misses of the real dev path, so the check stays exact on any machine.
+    let appdata = std::env::var("APPDATA")
+        .map(|value| value.replace('\\', "/"))
+        .unwrap_or_else(|_| "C:/Users/example/AppData/Roaming".to_string());
     for path in [
-        "C:/Users/Artemis/AppData/Roaming/com.ambit.app/images.db",
-        "D:/images.db",
-        "images.db",
-        "C:/Users/Artemis/AppData/Roaming/com.ambit.dev/../com.ambit.dev/images.db",
-        "C:/Users/Artemis/AppData/Roaming/com.ambit.dev/images.db:stream",
+        format!("{appdata}/com.ambit.app/images.db"),
+        "D:/images.db".to_string(),
+        "images.db".to_string(),
+        format!("{appdata}/com.ambit.dev/../com.ambit.dev/images.db"),
+        format!("{appdata}/com.ambit.dev/images.db:stream"),
     ] {
-        assert!(!lexical_target(Path::new(path)));
+        assert!(!lexical_target(Path::new(&path)));
         assert_eq!(
-            validate_target(Path::new(path)),
+            validate_target(Path::new(&path)),
             Err(Failure::InvalidTarget)
         );
     }

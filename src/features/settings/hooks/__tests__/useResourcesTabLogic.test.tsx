@@ -1,16 +1,19 @@
 import React from 'react';
 import { act, renderHook } from '../../../../test/testUtils';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppSettings } from '../../../../types';
 import { commands, type ResolutionResult, type ThumbnailScanResult } from '../../../../bindings';
 import { useLibraryStore, type SyncProgress } from '../../../../stores/libraryStore';
+import { useResourceRemovalStore } from '../../../../stores/resourceRemovalStore';
 import { useResourcesTabLogic } from '../useResourcesTabLogic';
+import { endOwnerSwitchForTest, OWNER_SWITCH_TOAST, startOwnerSwitchForTest } from '../../../../test/ownerSwitch';
 
 const addToastMock = vi.hoisted(() => vi.fn());
 const scanResourceThumbnailsMock = vi.hoisted(() => vi.fn());
 const refreshFacetCacheForResourcesStrictMock = vi.hoisted(() => vi.fn());
 const rebuildFacetCacheIncrementalMock = vi.hoisted(() => vi.fn());
 const openMock = vi.hoisted(() => vi.fn());
+const requestGrantMock = vi.hoisted(() => vi.fn());
 const runtimeMock = vi.hoisted(() => ({ browserMode: false }));
 const libraryContextState = vi.hoisted(() => ({
     isResolvingModels: false,
@@ -36,12 +39,15 @@ vi.mock('../../../../services/importService', () => ({
 }));
 
 vi.mock('../../../../services/db/imageRepo', () => ({
-    refreshFacetCacheForResourcesStrict: (...args: Parameters<typeof refreshFacetCacheForResourcesStrictMock>) => refreshFacetCacheForResourcesStrictMock(...args),
-    rebuildFacetCacheIncremental: (...args: Parameters<typeof rebuildFacetCacheIncrementalMock>) => rebuildFacetCacheIncrementalMock(...args),
+    refreshFacetCacheForResourcesStrict: (...args: Parameters<typeof refreshFacetCacheForResourcesStrictMock>) =>
+        refreshFacetCacheForResourcesStrictMock(...args),
+    rebuildFacetCacheIncremental: (...args: Parameters<typeof rebuildFacetCacheIncrementalMock>) =>
+        rebuildFacetCacheIncrementalMock(...args),
 }));
 
-vi.mock('@tauri-apps/plugin-dialog', () => ({
-    open: (...args: Parameters<typeof openMock>) => openMock(...args),
+vi.mock('../../../../services/assetScope', () => ({
+    pickLibraryFolder: (...args: Parameters<typeof openMock>) => openMock(...args),
+    requestLibraryFolderGrant: (...args: Parameters<typeof requestGrantMock>) => requestGrantMock(...args),
 }));
 
 vi.mock('../../../../services/runtime', () => ({
@@ -63,7 +69,7 @@ const emptyResources = {
     hypernetworks: [],
     controlNets: [],
     ipAdapters: [],
-    tools: []
+    tools: [],
 };
 
 const baseSettings: AppSettings = {
@@ -87,8 +93,8 @@ const scanResult: ThumbnailScanResult = {
     registeredModels: 1,
     resources: {
         ...emptyResources,
-        loras: ['CinematicDetail']
-    }
+        loras: ['CinematicDetail'],
+    },
 };
 
 const resolutionResult: ResolutionResult = {
@@ -96,15 +102,17 @@ const resolutionResult: ResolutionResult = {
     harvestedCount: 0,
     failedCount: 0,
     namedFallbackCount: 0,
-    unknownCount: 0
+    unknownCount: 0,
 };
 
 const renderResourcesHook = (settings: AppSettings = baseSettings) => {
     const setSettings = vi.fn();
-    const rendered = renderHook(() => useResourcesTabLogic({
-        settings,
-        setSettings,
-    }));
+    const rendered = renderHook(() =>
+        useResourcesTabLogic({
+            settings,
+            setSettings,
+        })
+    );
 
     return { ...rendered, setSettings };
 };
@@ -116,7 +124,7 @@ const finishResourceScanTimer = async (promise: Promise<void>) => {
 
 const createDeferred = <T,>() => {
     let resolve!: (value: T) => void;
-    const promise = new Promise<T>(promiseResolve => {
+    const promise = new Promise<T>((promiseResolve) => {
         resolve = promiseResolve;
     });
     return { promise, resolve };
@@ -125,8 +133,10 @@ const createDeferred = <T,>() => {
 describe('useResourcesTabLogic', () => {
     beforeEach(() => {
         vi.clearAllMocks();
+        useResourceRemovalStore.setState({ removingResourcePath: null });
         addToastMock.mockReset();
         scanResourceThumbnailsMock.mockResolvedValue(scanResult);
+        requestGrantMock.mockResolvedValue(true);
         refreshFacetCacheForResourcesStrictMock.mockResolvedValue(2);
         rebuildFacetCacheIncrementalMock.mockResolvedValue(2);
         vi.mocked(commands.resolveHashesOnline).mockResolvedValue({ status: 'ok', data: resolutionResult });
@@ -137,8 +147,8 @@ describe('useResourcesTabLogic', () => {
                 preservedModels: 0,
                 removedScannedFiles: 0,
                 refreshedFacets: 0,
-                resources: emptyResources
-            }
+                resources: emptyResources,
+            },
         });
         libraryContextState.isResolvingModels = false;
         libraryContextState.modelResolutionProgress = null;
@@ -169,6 +179,23 @@ describe('useResourcesTabLogic', () => {
         });
 
         expect(result.current.newResourcePath).toBe('D:/AmbitFixtures/Models');
+        expect(openMock).toHaveBeenCalledWith('resourceFolder');
+    });
+
+    it('adds a typed resource folder only after Rust grants it', async () => {
+        const { result, setSettings } = renderResourcesHook();
+        act(() => result.current.setNewResourcePath('D:\\Typed\\Models'));
+
+        requestGrantMock.mockResolvedValueOnce(false);
+        await act(async () => result.current.handleAddResourceFolder({ preventDefault: vi.fn() } as unknown as React.FormEvent));
+        expect(requestGrantMock).toHaveBeenCalledWith('D:/Typed/Models', 'resourceFolder');
+
+        requestGrantMock.mockRejectedValueOnce(new Error('Failed to resolve library path'));
+        await act(async () => result.current.handleAddResourceFolder({ preventDefault: vi.fn() } as unknown as React.FormEvent));
+        expect(addToastMock).toHaveBeenCalledWith('Could not add resource folder: Failed to resolve library path', 'error');
+
+        expect(setSettings).not.toHaveBeenCalled();
+        expect(scanResourceThumbnailsMock).not.toHaveBeenCalled();
     });
 
     it('scans resources, refreshes touched resource facets, and increments the facet cache version', async () => {
@@ -202,7 +229,7 @@ describe('useResourcesTabLogic', () => {
             expect(scanResourceThumbnailsMock).toHaveBeenCalledWith(['D:/AmbitFixtures/Models']);
             expect(refreshFacetCacheForResourcesStrictMock).toHaveBeenCalledWith({
                 ...emptyResources,
-                loras: ['CinematicDetail']
+                loras: ['CinematicDetail'],
             });
             expect(useLibraryStore.getState().facetCacheVersion).toBe(1);
             expect(addToastMock).toHaveBeenCalledWith('Resource scan complete: 2 LoRA files found, 2 indexed', 'success');
@@ -230,7 +257,7 @@ describe('useResourcesTabLogic', () => {
             expect(scanResourceThumbnailsMock).toHaveBeenCalledWith(['D:/AmbitFixtures/Checkpoints', 'D:/AmbitFixtures/Loras']);
             expect(refreshFacetCacheForResourcesStrictMock).toHaveBeenCalledWith({
                 ...emptyResources,
-                loras: ['CinematicDetail']
+                loras: ['CinematicDetail'],
             });
             expect(useLibraryStore.getState().discoveryScanProgress).toBeNull();
         } finally {
@@ -247,7 +274,7 @@ describe('useResourcesTabLogic', () => {
                 cachedFiles: 0,
                 newOrChangedFiles: 2,
                 registeredModels: 0,
-                resources: emptyResources
+                resources: emptyResources,
             } satisfies ThumbnailScanResult);
             const { result } = renderResourcesHook();
 
@@ -307,9 +334,9 @@ describe('useResourcesTabLogic', () => {
                 refreshedFacets: 2,
                 resources: {
                     ...emptyResources,
-                    checkpoints: ['FalsePositive']
-                }
-            }
+                    checkpoints: ['FalsePositive'],
+                },
+            },
         });
         const { result, setSettings } = renderResourcesHook(settings);
 
@@ -317,10 +344,7 @@ describe('useResourcesTabLogic', () => {
             await result.current.handleRemoveResourceFolder('D:/AmbitFixtures/Models');
         });
 
-        expect(commands.purgeResourceFolderAssets).toHaveBeenCalledWith(
-            'D:/AmbitFixtures/Models',
-            ['D:/AmbitFixtures/Models/loras']
-        );
+        expect(commands.purgeResourceFolderAssets).toHaveBeenCalledWith('D:/AmbitFixtures/Models', ['D:/AmbitFixtures/Models/loras']);
         expect(refreshFacetCacheForResourcesStrictMock).not.toHaveBeenCalled();
         const updateSettings = setSettings.mock.calls[0][0] as (previous: AppSettings) => AppSettings;
         expect(updateSettings(settings).resourceFolders).toEqual(['D:/AmbitFixtures/Models/loras']);
@@ -338,7 +362,7 @@ describe('useResourcesTabLogic', () => {
         };
         vi.mocked(commands.purgeResourceFolderAssets).mockResolvedValueOnce({
             status: 'error',
-            error: 'facet refresh failed'
+            error: 'facet refresh failed',
         });
         const { result, setSettings } = renderResourcesHook(settings);
 
@@ -349,7 +373,46 @@ describe('useResourcesTabLogic', () => {
         expect(setSettings).not.toHaveBeenCalled();
         expect(useLibraryStore.getState().facetCacheVersion).toBe(0);
         expect(result.current.removingResourcePath).toBeNull();
+        expect(addToastMock).toHaveBeenCalledWith('facet refresh failed', 'error');
+    });
+
+    it('falls back to the generic failure text when the backend gives no message', async () => {
+        vi.mocked(commands.purgeResourceFolderAssets).mockResolvedValueOnce({ status: 'error', error: '' });
+        const { result } = renderResourcesHook({ ...baseSettings, resourceFolders: ['D:/AmbitFixtures/Models'] });
+
+        await act(async () => {
+            await result.current.handleRemoveResourceFolder('D:/AmbitFixtures/Models');
+        });
+
         expect(addToastMock).toHaveBeenCalledWith('Failed to remove resource folder', 'error');
+    });
+
+    it('keeps showing a running removal after the Resources tab closes and reopens', async () => {
+        const settings = { ...baseSettings, resourceFolders: ['D:/AmbitFixtures/Models'] };
+        const purge = createDeferred<Awaited<ReturnType<typeof commands.purgeResourceFolderAssets>>>();
+        vi.mocked(commands.purgeResourceFolderAssets).mockReturnValueOnce(purge.promise);
+        const first = renderResourcesHook(settings);
+
+        let removalPromise!: Promise<void>;
+        await act(async () => {
+            removalPromise = first.result.current.handleRemoveResourceFolder('D:/AmbitFixtures/Models');
+            await Promise.resolve();
+        });
+        first.unmount();
+
+        const second = renderResourcesHook(settings);
+        expect(second.result.current.removingResourcePath).toBe('D:/AmbitFixtures/Models');
+
+        await act(async () => {
+            await second.result.current.handleRemoveResourceFolder('D:/AmbitFixtures/Models');
+        });
+        expect(commands.purgeResourceFolderAssets).toHaveBeenCalledTimes(1);
+
+        await act(async () => {
+            purge.resolve({ status: 'error', error: 'done' });
+            await removalPromise;
+        });
+        expect(second.result.current.removingResourcePath).toBeNull();
     });
 
     it('serializes resource cleanup and blocks discovery actions until purge completes', async () => {
@@ -395,8 +458,8 @@ describe('useResourcesTabLogic', () => {
                     preservedModels: 0,
                     removedScannedFiles: 1,
                     refreshedFacets: 1,
-                    resources: emptyResources
-                }
+                    resources: emptyResources,
+                },
             });
             await removalPromise;
         });
@@ -438,10 +501,12 @@ describe('useResourcesTabLogic', () => {
 
         expect(commands.resolveHashesOnline).toHaveBeenCalledWith(false);
         expect(rebuildFacetCacheIncrementalMock).toHaveBeenCalledWith('checkpoints');
-        expect(libraryContextState.setLastModelResolutionResult).toHaveBeenCalledWith(expect.objectContaining({
-            success: true,
-            message: expect.stringContaining('2 verified online')
-        }));
+        expect(libraryContextState.setLastModelResolutionResult).toHaveBeenCalledWith(
+            expect.objectContaining({
+                success: true,
+                message: expect.stringContaining('2 verified online'),
+            })
+        );
     });
 
     it('blocks Resolve Online while library tasks are busy', () => {
@@ -504,7 +569,7 @@ describe('useResourcesTabLogic', () => {
                 ...scanResult,
                 cachedFiles: 0,
                 newOrChangedFiles: 0,
-                resources: { ...emptyResources, checkpoints: ['one'], loras: ['two'] }
+                resources: { ...emptyResources, checkpoints: ['one'], loras: ['two'] },
             });
             refreshFacetCacheForResourcesStrictMock.mockResolvedValueOnce(0);
             const { result } = renderResourcesHook({ ...baseSettings, resourceFolders: ['D:/Models'] });
@@ -545,10 +610,7 @@ describe('useResourcesTabLogic', () => {
     it('formats a native purge with no indexed cleanup', async () => {
         const { result } = renderResourcesHook({ ...baseSettings, resourceFolders: ['D:/Models'] });
         await act(async () => result.current.handleRemoveResourceFolder('D:/Models'));
-        expect(addToastMock).toHaveBeenCalledWith(
-            'Removed resource folder; no indexed local assets needed cleanup',
-            'success'
-        );
+        expect(addToastMock).toHaveBeenCalledWith('Removed resource folder; no indexed local assets needed cleanup', 'success');
     });
 
     it('removes safely when current and previous settings omit resource folders', async () => {
@@ -565,7 +627,7 @@ describe('useResourcesTabLogic', () => {
     ])('formats resource purge result counts', async (counts, expected) => {
         vi.mocked(commands.purgeResourceFolderAssets).mockResolvedValueOnce({
             status: 'ok',
-            data: { ...counts, removedScannedFiles: 0, refreshedFacets: 0, resources: emptyResources }
+            data: { ...counts, removedScannedFiles: 0, refreshedFacets: 0, resources: emptyResources },
         });
         const { result } = renderResourcesHook({ ...baseSettings, resourceFolders: ['D:/Models'] });
         await act(async () => result.current.handleRemoveResourceFolder('D:/Models'));
@@ -613,7 +675,7 @@ describe('useResourcesTabLogic', () => {
     it('reports partial hash resolution', async () => {
         vi.mocked(commands.resolveHashesOnline).mockResolvedValueOnce({
             status: 'ok',
-            data: { ...resolutionResult, failedCount: 2, unknownCount: 1 }
+            data: { ...resolutionResult, failedCount: 2, unknownCount: 1 },
         });
         const { result } = renderResourcesHook();
         await act(async () => result.current.confirmResolveOnline());
@@ -629,9 +691,11 @@ describe('useResourcesTabLogic', () => {
         const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
         const { result } = renderResourcesHook();
         await act(async () => result.current.confirmResolveOnline());
-        expect(libraryContextState.setLastModelResolutionResult).toHaveBeenCalledWith(expect.objectContaining({
-            message: expect.stringContaining(expected)
-        }));
+        expect(libraryContextState.setLastModelResolutionResult).toHaveBeenCalledWith(
+            expect.objectContaining({
+                message: expect.stringContaining(expected),
+            })
+        );
         expect(addToastMock).toHaveBeenCalledWith('Lookup finished, but the UI refresh needs another pass', 'warning');
         consoleError.mockRestore();
     });
@@ -658,5 +722,33 @@ describe('useResourcesTabLogic', () => {
         await act(async () => result.current.cancelResolveOnline());
         expect(consoleError).toHaveBeenCalled();
         consoleError.mockRestore();
+    });
+    // #527: user-started library, maintenance and network work waits for an owner switch.
+    describe('while an InvokeAI owner switch is pending', () => {
+        afterEach(endOwnerSwitchForTest);
+
+        it('refuses to remove a resource folder, purging and saving nothing', async () => {
+            const settings = { ...baseSettings, resourceFolders: ['D:/AmbitFixtures/Models'] };
+            const { result, setSettings } = renderResourcesHook(settings);
+            startOwnerSwitchForTest();
+
+            await act(async () => result.current.handleRemoveResourceFolder('D:/AmbitFixtures/Models'));
+
+            expect(addToastMock).toHaveBeenCalledWith(OWNER_SWITCH_TOAST, 'info');
+            expect(commands.purgeResourceFolderAssets).not.toHaveBeenCalled();
+            expect(setSettings).not.toHaveBeenCalled();
+        });
+
+        it('refuses a confirmed Resolve Online without calling CivitAI', async () => {
+            const { result } = renderResourcesHook();
+            act(() => result.current.requestResolveOnline());
+            startOwnerSwitchForTest();
+
+            await act(async () => result.current.confirmResolveOnline());
+
+            expect(addToastMock).toHaveBeenCalledWith(OWNER_SWITCH_TOAST, 'info');
+            expect(commands.resolveHashesOnline).not.toHaveBeenCalled();
+            expect(result.current.isResolveConfirmOpen).toBe(false);
+        });
     });
 });

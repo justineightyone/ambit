@@ -1,0 +1,1868 @@
+/* Workflow graph: ported from the vault piece UX-L267 (Full canvas). Always a dark canvas. */
+
+.wg-layer {
+    --wg-out: cubic-bezier(0.22, 1, 0.36, 1);
+    --wg-spring: cubic-bezier(0.16, 1, 0.3, 1);
+    --wg-pop: cubic-bezier(0.34, 1.56, 0.64, 1);
+    --wg-ww: 2.2px;
+    --wg-frost-blur: blur(14px) saturate(1.2);
+
+    position: fixed;
+    inset: 0;
+    z-index: 200;
+    display: flex;
+    flex-direction: column;
+    background-color: var(--graph-canvas);
+    color: var(--graph-text);
+    font-size: 13px;
+    line-height: 1.45;
+    outline: none;
+    -webkit-font-smoothing: antialiased;
+}
+
+.wg-layer *,
+.wg-layer *::before,
+.wg-layer *::after {
+    box-sizing: border-box;
+}
+
+.wg-layer button {
+    font: inherit;
+    color: inherit;
+    cursor: pointer;
+}
+
+/* App bar */
+.wg-appbar {
+    height: 46px;
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 0 12px;
+    background-color: var(--graph-surface);
+    border-bottom: 1px solid var(--graph-line);
+}
+
+/* The path from the image to the level shown, set off from Back by a rule. */
+.wg-appbar .wg-crumbs {
+    flex: 0 1 auto;
+    height: 22px;
+    padding-left: 12px;
+    border-left: 1px solid var(--graph-line);
+}
+
+/* The file name is the path's first step, at the bar's title size. */
+.wg-crumb.root {
+    max-width: 360px;
+    font-size: 13px;
+}
+
+/* The source, the counts and Partly shown, together and quiet on the right. */
+.wg-facts {
+    margin-left: auto;
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+.wg-badge {
+    flex: none;
+    padding: 1px 8px;
+    border-radius: 99px;
+    border: 1px solid var(--graph-line-hi);
+    color: var(--graph-muted);
+    font-size: 11px;
+    font-weight: 600;
+}
+
+.wg-appbar .wg-count {
+    color: var(--graph-muted);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+}
+
+/* Canvas */
+.wg-canvas {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    /* clip, not hidden: a hidden box still scrolls when focus lands on an off-screen button. */
+    overflow: clip;
+    cursor: default;
+    touch-action: none;
+    user-select: none;
+}
+
+/* Over a group's title pill on the far canvas: a click zooms to the group. */
+.wg-canvas.on-pill {
+    cursor: pointer;
+}
+
+.wg-canvas.panning {
+    cursor: grabbing;
+}
+
+.wg-dots {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background-image: radial-gradient(circle, var(--graph-dot) 1px, transparent 1.2px);
+}
+
+.wg-world {
+    position: absolute;
+    left: 0;
+    top: 0;
+    transform-origin: 0 0;
+    transition: opacity 160ms var(--wg-out);
+}
+
+.wg-wires {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 1px;
+    height: 1px;
+    overflow: visible;
+    pointer-events: none;
+    transition: opacity 200ms var(--wg-out);
+}
+
+.wg-world.moving .wg-wires {
+    opacity: 0;
+}
+
+.wg-wire {
+    fill: none;
+    stroke-width: var(--wg-ww);
+    stroke-linecap: round;
+}
+
+/* A fold moves only the wires it touches, in step with the box: a rerouted wire eases to its new ports, one whose
+   new route has another shape fades in on it, and one tucked into the folded box fades out with the members. */
+.wg-wire.morph {
+    transition: d 220ms var(--wg-out);
+}
+
+.wg-wire.arriving {
+    animation: wg-wire-in 220ms var(--wg-out);
+}
+
+@keyframes wg-wire-in {
+    from {
+        opacity: 0;
+    }
+}
+
+.wg-wire.leaving {
+    opacity: 0;
+    transition: opacity 220ms var(--wg-out);
+}
+
+.wg-wire.bypassed {
+    stroke-dasharray: 6 5;
+}
+
+/* Wire width, from the Wires menu. */
+.wg-layer[data-wire-width='thin'] {
+    --wg-ww: 1.4px;
+}
+
+.wg-layer[data-wire-width='thick'] {
+    --wg-ww: 3.4px;
+}
+
+/* Hidden: every wire but the picked node's is drawn clear; it stays in the DOM, so its colour can still be read. */
+.wg-wire.gone {
+    opacity: 0;
+}
+
+/* A picked node's wires lead and the rest step back (the owner judges the levels in the smoke). */
+.wg-wire.lit {
+    stroke-width: calc(var(--wg-ww) * 1.6);
+}
+
+/* The picked node's wires are drawn again in their own layer, over the focus veil. The rest fade with their layer,
+   under the veil, to 0.2 in all, as on the far canvas; a fold's move still hides them. */
+.wg-wires.wg-lit {
+    z-index: 2;
+}
+
+.wg-world[data-focus]:not(.moving) .wg-wires:not(.wg-lit) {
+    opacity: calc(0.2 / 0.35);
+}
+
+/* A new wire shape fades in over the old. */
+.wg-wires.swap {
+    animation: wg-wire-swap 260ms var(--wg-out);
+}
+
+@keyframes wg-wire-swap {
+    from {
+        opacity: 0.15;
+    }
+}
+
+/* Moving dots along the picked node's wires, from output to input. */
+.wg-flow {
+    fill: none;
+    stroke: var(--graph-flow);
+    stroke-width: 1.4;
+    stroke-dasharray: 2 16;
+    stroke-linecap: round;
+    animation: wg-flow 1.6s linear infinite;
+}
+
+@keyframes wg-flow {
+    to {
+        stroke-dashoffset: -36;
+    }
+}
+
+/* The dots belong to the near view: in far mode the world is unpainted, and they stop. */
+.wg-world.far .wg-flow {
+    display: none;
+    animation: none;
+}
+
+.t-model {
+    --pc: var(--wire-model);
+}
+
+.t-clip {
+    --pc: var(--wire-clip);
+}
+
+.t-vae {
+    --pc: var(--wire-vae);
+}
+
+.t-cond {
+    --pc: var(--wire-cond);
+}
+
+.t-latent {
+    --pc: var(--wire-latent);
+}
+
+.t-noise {
+    --pc: var(--wire-noise);
+}
+
+.t-image {
+    --pc: var(--wire-image);
+}
+
+.t-upscale {
+    --pc: var(--wire-upscale);
+}
+
+.t-mask {
+    --pc: var(--wire-mask);
+}
+
+.t-control {
+    --pc: var(--wire-control);
+}
+
+.t-meta {
+    --pc: var(--wire-meta);
+}
+
+.t-any {
+    --pc: var(--wire-any);
+}
+
+.wg-wire {
+    stroke: var(--pc);
+}
+
+/* Groups */
+.wg-group {
+    position: absolute;
+    left: 0;
+    top: 0;
+    pointer-events: none;
+    border-radius: 10px;
+    border: 1px solid color-mix(in srgb, var(--gc) 42%, transparent);
+    background: color-mix(in srgb, var(--gc) 9%, transparent);
+    transition:
+        width 220ms var(--wg-out),
+        height 220ms var(--wg-out);
+}
+
+/* An open group's title: a pill just above its top-left edge, clear of its nodes. Its tint is a step stronger than the group's own
+   fill so the pills lead the far view; the dimmest title keeps 5.3:1 against it (black #000 in Familiar). */
+.wg-gtitle {
+    position: absolute;
+    left: 0;
+    top: 0;
+    height: 24px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 4px 0 8px;
+    white-space: nowrap;
+    background: color-mix(in srgb, var(--gc) 18%, var(--graph-frost));
+    border: 1px solid color-mix(in srgb, var(--gc) 55%, transparent);
+    border-radius: 7px;
+    box-shadow: 0 4px 12px var(--graph-shadow);
+    cursor: pointer;
+}
+
+/* A click on the pill zooms to its group; the far canvas strokes a hovered pill in the same title colour. */
+.wg-gtitle:hover {
+    border-color: color-mix(in srgb, var(--gc), var(--graph-text) 55%);
+}
+
+/* The title is a button, so Tab and Enter reach the zoom too. */
+.wg-gtitle .wg-gt {
+    font-size: 13px;
+    font-family: inherit;
+    line-height: inherit;
+    background: none;
+    border: 0;
+    padding: 0;
+    cursor: pointer;
+}
+
+.wg-gtitle .wg-cb {
+    width: 20px;
+    height: 20px;
+}
+
+.wg-group .wg-gh {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 0;
+    height: 38px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 12px;
+    pointer-events: auto;
+}
+
+.wg-gt {
+    font-size: 15px;
+    font-weight: 700;
+    color: color-mix(in srgb, var(--gc), var(--graph-text) 55%);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+}
+
+.wg-gn {
+    font-size: 11px;
+    color: var(--graph-muted);
+    white-space: nowrap;
+}
+
+.wg-group.shut {
+    pointer-events: auto;
+    background: color-mix(in srgb, var(--gc) 16%, var(--graph-surface));
+    box-shadow: 0 8px 22px var(--graph-shadow);
+}
+
+.wg-group.shut .wg-gh {
+    height: 100%;
+}
+
+.wg-gport {
+    position: absolute;
+    top: 50%;
+    width: 9px;
+    height: 9px;
+    margin-top: -4.5px;
+    border-radius: 50%;
+    background: var(--graph-muted);
+    border: 2px solid var(--graph-surface);
+}
+
+/* Fold buttons */
+.wg-cb {
+    margin-left: auto;
+    flex: none;
+    width: 22px;
+    height: 22px;
+    display: grid;
+    place-items: center;
+    border-radius: 5px;
+    border: 1px solid transparent;
+    background: none;
+    color: var(--graph-muted);
+    padding: 0;
+}
+
+.wg-cb:hover {
+    color: var(--graph-text);
+    border-color: var(--graph-line-hi);
+    background: var(--graph-hover);
+}
+
+.wg-cb svg {
+    transition: transform 260ms var(--wg-spring);
+}
+
+.shut > .wg-gh .wg-cb svg,
+.wg-node.shut .wg-cb svg {
+    transform: rotate(-90deg);
+}
+
+/* Nodes */
+.wg-node {
+    position: absolute;
+    left: 0;
+    top: 0;
+    border-radius: 8px;
+    background: var(--graph-surface);
+    border: 1px solid var(--graph-line-hi);
+    border-top-color: var(--graph-line-top);
+    box-shadow: 0 6px 18px var(--graph-shadow);
+    /* Folding eases the height between the title bar and the full node. The clip margin keeps the ports. */
+    interpolate-size: allow-keywords;
+    overflow: clip;
+    overflow-clip-margin: 8px;
+    transition: height 220ms var(--wg-out);
+}
+
+.wg-node.shut {
+    height: 32px;
+}
+
+.wg-world.moving .wg-node {
+    transition:
+        transform 620ms var(--wg-spring),
+        height 220ms var(--wg-out);
+}
+
+/* Members of a group being folded fade and shrink toward it; those of one being unfolded come back the same way. */
+.wg-node.leaving {
+    opacity: 0;
+    scale: 0.92;
+    pointer-events: none;
+    transition:
+        opacity 220ms var(--wg-out),
+        scale 220ms var(--wg-out);
+}
+
+.wg-node.arriving {
+    animation: wg-arrive 220ms var(--wg-out);
+}
+
+@keyframes wg-arrive {
+    from {
+        opacity: 0;
+        scale: 0.92;
+    }
+}
+
+.wg-node.bypass {
+    border-style: dashed;
+    border-color: color-mix(in srgb, var(--graph-ember) 55%, transparent);
+    background: color-mix(in srgb, var(--graph-ember-deep) 30%, var(--graph-surface));
+}
+
+.wg-node.bypass .wg-nb {
+    opacity: 0.55;
+}
+
+/* A muted node's own fade, which the focus fade multiplies, as the far canvas does. */
+.wg-node.mute {
+    --wg-node-alpha: 0.45;
+    opacity: var(--wg-node-alpha);
+}
+
+.wg-nh {
+    height: 30px;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 0 6px 0 9px;
+    border-bottom: 1px solid var(--graph-line);
+    border-radius: 8px 8px 0 0;
+    background: linear-gradient(180deg, var(--graph-wash), transparent);
+}
+
+.wg-node.shut .wg-nh {
+    border-bottom-color: transparent;
+    border-radius: 8px;
+}
+
+.wg-cat {
+    width: 18px;
+    height: 18px;
+    border-radius: 5px;
+    display: grid;
+    place-items: center;
+    flex: none;
+    background: var(--graph-hover);
+    color: var(--graph-muted);
+}
+
+.wg-nt {
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+}
+
+.wg-mark {
+    flex: none;
+    margin-left: auto;
+    padding: 0 6px;
+    border-radius: 4px;
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 16px;
+    color: var(--graph-ember);
+    border: 1px solid color-mix(in srgb, var(--graph-ember) 40%, transparent);
+}
+
+.wg-mark.mute {
+    color: var(--graph-muted);
+    border-color: var(--graph-line-hi);
+}
+
+.wg-mark + .wg-cb {
+    margin-left: 2px;
+}
+
+/* A node's body fades out as the view zooms toward far mode (data-detail, the step the view sets out of
+   DETAIL_STEPS), so only the titles are left when the canvas takes over. A bypassed body keeps its dimming. */
+.wg-nb {
+    padding: 5px 0 8px;
+    transition: opacity 120ms var(--wg-out);
+}
+
+.wg-world[data-detail='2'] .wg-nb {
+    opacity: 0.667;
+}
+
+.wg-world[data-detail='2'] .wg-node.bypass .wg-nb {
+    opacity: 0.367;
+}
+
+.wg-world[data-detail='1'] .wg-nb {
+    opacity: 0.333;
+}
+
+.wg-world[data-detail='1'] .wg-node.bypass .wg-nb {
+    opacity: 0.183;
+}
+
+.wg-world[data-detail='0'] .wg-nb {
+    opacity: 0;
+}
+
+.wg-slots {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+}
+
+.wg-slot {
+    position: relative;
+    height: 20px;
+    display: flex;
+    align-items: center;
+    font-size: 11px;
+    color: var(--graph-muted);
+    padding: 0 12px;
+    white-space: nowrap;
+    min-width: 0;
+}
+
+.wg-slot span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.wg-slot.i {
+    grid-column: 1;
+}
+
+.wg-slot.o {
+    grid-column: 2;
+    justify-content: flex-end;
+}
+
+.wg-port {
+    position: absolute;
+    top: 50%;
+    width: 10px;
+    height: 10px;
+    margin-top: -5px;
+    border-radius: 50%;
+    border: 2px solid var(--pc);
+    background: var(--graph-surface);
+}
+
+.wg-port.on {
+    background: var(--pc);
+}
+
+.wg-slot.i .wg-port {
+    left: -5.5px;
+}
+
+.wg-slot.o .wg-port {
+    right: -5.5px;
+}
+
+.wg-wg {
+    margin: 3px 8px 0;
+    min-height: 22px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 8px;
+    border-radius: 5px;
+    background: var(--graph-wash);
+    border: 1px solid var(--graph-wash);
+    font-size: 11px;
+}
+
+.wg-wg .k {
+    color: var(--graph-muted);
+    white-space: nowrap;
+    flex: none;
+    max-width: 50%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.wg-wg .v {
+    margin-left: auto;
+    color: var(--graph-body);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+}
+
+.wg-wg.txt {
+    display: block;
+    padding: 6px 8px;
+}
+
+.wg-wg.txt .v {
+    display: -webkit-box;
+    -webkit-line-clamp: 5;
+    -webkit-box-orient: vertical;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    text-align: left;
+    line-height: 1.45;
+}
+
+.wg-node.note {
+    background: color-mix(in srgb, var(--graph-harbor-deep) 60%, var(--graph-surface));
+    border-color: color-mix(in srgb, var(--graph-harbor) 45%, transparent);
+}
+
+.wg-node.note .wg-nb {
+    padding: 8px 11px 10px;
+    color: var(--graph-body);
+    font-size: 12px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    overflow: hidden;
+}
+
+.wg-node.reroute {
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    padding: 0;
+    background: var(--graph-raised);
+}
+
+.wg-node.reroute .wg-port {
+    top: 50%;
+}
+
+/* Far mode: the canvas paints the graph. The two views cross-fade; then the world stays laid out but unpainted,
+   so a pan never re-rasters it. */
+.wg-world.far {
+    opacity: 0;
+    visibility: hidden;
+    transition:
+        opacity 160ms var(--wg-out),
+        visibility 0s linear 160ms;
+}
+
+.wg-farcanvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transition:
+        opacity 160ms var(--wg-out),
+        visibility 0s linear 160ms;
+}
+
+.wg-world.far ~ .wg-farcanvas {
+    opacity: 1;
+    visibility: visible;
+    transition: opacity 160ms var(--wg-out);
+}
+
+/* Floating controls */
+.wg-frost {
+    background: var(--graph-frost);
+    backdrop-filter: var(--wg-frost-blur);
+    border: 1px solid var(--graph-line-hi);
+    box-shadow: 0 10px 30px var(--graph-shadow);
+}
+
+.wg-tb {
+    position: absolute;
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px;
+    border-radius: 10px;
+}
+
+/* A toolbar holds frosted popovers: the search results and the wire menus. A backdrop-filter on the toolbar itself
+   makes it their backdrop root, so their own blur would reach nothing past it and the graph would show through. The
+   toolbar's blur is drawn on a layer behind its content instead. */
+.wg-tb.wg-frost {
+    backdrop-filter: none;
+}
+
+.wg-tb.wg-frost::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    backdrop-filter: var(--wg-frost-blur);
+}
+
+.wg-tb.bottom-left {
+    left: 14px;
+    bottom: 14px;
+}
+
+.wg-sep {
+    width: 1px;
+    height: 20px;
+    background: var(--graph-line-hi);
+    margin: 0 2px;
+}
+
+.wg-tbtn {
+    height: 28px;
+    min-width: 28px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: none;
+    color: var(--graph-body);
+    padding: 0 8px;
+    font-size: 12px;
+    font-weight: 500;
+    white-space: nowrap;
+    transition:
+        background 150ms,
+        color 150ms,
+        border-color 150ms;
+}
+
+.wg-tbtn:hover {
+    background: var(--graph-hover);
+    color: var(--graph-text);
+}
+
+.wg-tbtn:focus-visible,
+.wg-seg button:focus-visible,
+.wg-cb:focus-visible,
+.wg-gtitle .wg-gt:focus-visible {
+    outline: 2px solid var(--graph-sage);
+    outline-offset: 1px;
+}
+
+.wg-zoomv {
+    min-width: 44px;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+    color: var(--graph-muted);
+    font-size: 12px;
+}
+
+.wg-kbd {
+    display: inline-block;
+    min-width: 17px;
+    padding: 0 4px;
+    border-radius: 4px;
+    border: 1px solid var(--graph-line-hi);
+    color: var(--graph-hint);
+    font-size: 10px;
+    line-height: 15px;
+    text-align: center;
+}
+
+.wg-seg {
+    position: relative;
+    display: flex;
+    padding: 2px;
+    border-radius: 8px;
+    background: var(--graph-shade);
+    border: 1px solid var(--graph-line);
+}
+
+.wg-seg button {
+    position: relative;
+    height: 24px;
+    border: 1px solid transparent;
+    background: none;
+    color: var(--graph-muted);
+    font-size: 12px;
+    font-weight: 500;
+    padding: 0 10px;
+    border-radius: 6px;
+    white-space: nowrap;
+    transition:
+        color 180ms,
+        background 320ms var(--wg-spring);
+}
+
+.wg-seg button[aria-pressed='true'] {
+    color: var(--graph-text);
+    background: var(--graph-raised);
+    border-color: var(--graph-line-hi);
+}
+
+.wg-seg button:disabled {
+    opacity: 0.4;
+    cursor: default;
+}
+
+.wg-hint {
+    position: absolute;
+    z-index: 20;
+    left: 50%;
+    top: 14px;
+    translate: -50% 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 12px;
+    border-radius: 99px;
+    font-size: 12px;
+    color: var(--graph-body);
+    white-space: nowrap;
+    pointer-events: none;
+}
+
+/* The canvas and the side panel share the space under the app bar; the panel lies over the canvas's right edge. */
+.wg-stage {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+}
+
+/* The canvas is the arrow keys' Tab stop: the node it is on shows the ring, not the canvas. */
+.wg-canvas:focus {
+    outline: none;
+}
+
+.wg-sr {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+}
+
+/* Reading the graph: the picked node, the arrow keys' node and a search's hits (from the piece). */
+.wg-node.sel {
+    border-color: var(--graph-sage);
+    box-shadow:
+        0 0 0 1px var(--graph-sage),
+        0 0 0 5px color-mix(in srgb, var(--graph-sage-deep) 22%, transparent),
+        0 10px 28px var(--graph-shadow);
+}
+
+.wg-node.kf {
+    outline: 2px dashed var(--graph-sage);
+    outline-offset: 5px;
+}
+
+.wg-node.hit {
+    box-shadow:
+        0 0 0 2px var(--graph-sage),
+        0 0 22px color-mix(in srgb, var(--graph-sage) 45%, transparent);
+}
+
+.wg-node.miss {
+    opacity: 0.22;
+}
+
+/* What the picked node does not touch steps back under one veil of the canvas colour, which the world shows while it
+   marks a focus; the related nodes (rel), a folded group in the focus, and the lit wires' layer rise above it. One
+   element fades, so a pick re-renders only the nodes whose part changes and restyles only them: per-element opacity
+   on a 500-node graph cost a pick twice main's time. Over the plain canvas the veil reads as opacity 0.35. */
+.wg-world::after {
+    content: '';
+    position: absolute;
+    left: -50000px;
+    top: -50000px;
+    width: 100000px;
+    height: 100000px;
+    z-index: 1;
+    pointer-events: none;
+    background: var(--graph-canvas);
+    opacity: 0;
+}
+
+/* Only the fade in eases. A deselect drops the related nodes and the lit wires back under the veil at once, so a
+   veil still fading out would flash them dark; it goes at once too. */
+.wg-world[data-focus]::after {
+    opacity: 0.65;
+    transition: opacity 160ms var(--wg-out);
+}
+
+/* A focus that takes over from a search's or the picture's fade: that fade switched at once, so the veil does too. */
+.wg-world[data-focus='now']::after {
+    transition: none;
+}
+
+.wg-world[data-focus] .wg-node.rel,
+.wg-world[data-focus] .wg-group.rel {
+    z-index: 2;
+}
+
+/* The arrow keys' ring stays in full on a node the focus or a search fades, as on the far canvas: the outline fades
+   with its node, so the node rises over the veil and keeps its own opacity. */
+.wg-world[data-focus] .wg-node.kf {
+    z-index: 2;
+}
+
+.wg-node.kf.miss {
+    opacity: var(--wg-node-alpha, 1);
+}
+
+.wg-world[data-searching] .wg-wire {
+    opacity: 0.15;
+}
+
+.wg-world[data-searching] .wg-group,
+.wg-world[data-searching] .wg-gtitle {
+    opacity: 0.5;
+}
+
+/* A folded group holding the node the floating image points at. */
+.wg-world[data-searching] .wg-group.hit {
+    opacity: 1;
+    box-shadow:
+        0 0 0 2px var(--graph-sage),
+        0 0 22px color-mix(in srgb, var(--graph-sage) 45%, transparent);
+}
+
+/* A subgraph instance opens from a full-width row under its body: the whole row is the button. Its height is DOOR_H. */
+.wg-node.door:not(.shut) {
+    display: flex;
+    flex-direction: column;
+}
+
+.wg-door {
+    margin-top: auto;
+    height: 28px;
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 12px;
+    border: 0;
+    border-top: 1px solid color-mix(in srgb, var(--graph-sage) 28%, transparent);
+    background: color-mix(in srgb, var(--graph-sage) 10%, transparent);
+    color: var(--graph-sage);
+    font-size: 11.5px;
+    font-weight: 600;
+    text-align: left;
+    transition: background-color 140ms var(--wg-out);
+}
+
+.wg-door:hover {
+    background: color-mix(in srgb, var(--graph-sage) 20%, transparent);
+}
+
+.wg-door-label {
+    flex: 1;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.wg-door-count {
+    color: var(--graph-muted);
+    font-weight: 500;
+}
+
+/* A value the file does not name stands alone; its tooltip says why. */
+.wg-wg.bare .v {
+    margin-left: 0;
+    text-align: left;
+}
+
+/* A MarkdownNote's text, read as markdown. */
+.wg-md {
+    white-space: normal;
+}
+
+.wg-md > * {
+    margin: 0 0 6px;
+}
+
+.wg-md > :last-child {
+    margin-bottom: 0;
+}
+
+.wg-md .wg-md-h {
+    font-weight: 700;
+    color: var(--graph-text);
+}
+
+.wg-md ul,
+.wg-md ol {
+    padding-left: 18px;
+}
+
+.wg-md ul {
+    list-style: disc;
+}
+
+.wg-md ol {
+    list-style: decimal;
+}
+
+.wg-md code {
+    padding: 0 3px;
+    border-radius: 4px;
+    background: var(--graph-shade);
+    font-size: 0.92em;
+}
+
+.wg-md pre {
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: var(--graph-shade);
+    white-space: pre-wrap;
+}
+
+.wg-md pre code {
+    padding: 0;
+    background: none;
+}
+
+.wg-md blockquote {
+    padding-left: 8px;
+    border-left: 2px solid var(--graph-line-hi);
+    color: var(--graph-muted);
+}
+
+.wg-md hr {
+    border: 0;
+    border-top: 1px solid var(--graph-line-hi);
+}
+
+/* Breadcrumb of subgraph levels */
+.wg-crumbs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    color: var(--graph-hint);
+}
+
+.wg-crumb {
+    max-width: 200px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12px;
+    font-weight: 500;
+}
+
+button.wg-crumb {
+    padding: 2px 6px;
+    border: 0;
+    border-radius: 6px;
+    background: none;
+    color: var(--graph-muted);
+}
+
+button.wg-crumb:hover {
+    background: var(--graph-hover);
+    color: var(--graph-text);
+}
+
+.wg-crumb.here {
+    color: var(--graph-text);
+    font-weight: 600;
+}
+
+.wg-tb.top-left {
+    left: 14px;
+    top: 12px;
+}
+
+/* Search */
+.wg-search {
+    position: relative;
+}
+
+.wg-search .ic {
+    position: absolute;
+    left: 9px;
+    top: 7px;
+    color: var(--graph-hint);
+    pointer-events: none;
+}
+
+.wg-search input {
+    width: 210px;
+    height: 28px;
+    padding: 0 28px;
+    border-radius: 7px;
+    border: 1px solid var(--graph-line-hi);
+    background: var(--graph-shade);
+    color: var(--graph-text);
+    font: inherit;
+    font-size: 12.5px;
+    outline: none;
+}
+
+.wg-search input::placeholder {
+    color: var(--graph-hint);
+}
+
+.wg-search input:focus {
+    border-color: var(--graph-sage-deep);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--graph-sage-deep) 30%, transparent);
+}
+
+.wg-search .wg-kbd {
+    position: absolute;
+    right: 7px;
+    top: 6px;
+}
+
+.wg-results {
+    position: absolute;
+    left: -5px;
+    top: calc(100% + 10px);
+    width: 320px;
+    max-height: 60vh;
+    overflow: auto;
+    padding: 5px;
+    border-radius: 10px;
+    /* scrollbar-width makes the browser ignore the app's ::-webkit-scrollbar thumbs, so the colour is set here. */
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb-dark) transparent;
+}
+
+.wg-res {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    padding: 6px 9px;
+    border-radius: 7px;
+    cursor: pointer;
+}
+
+.wg-res.on,
+.wg-res:hover {
+    background: var(--graph-hover);
+}
+
+.wg-res .t {
+    color: var(--graph-text);
+    font-size: 12.5px;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.wg-res .d {
+    color: var(--graph-muted);
+    font-size: 11.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.wg-more {
+    padding: 6px 9px 4px;
+    color: var(--graph-hint);
+    font-size: 11.5px;
+}
+
+.wg-empty {
+    margin: 0;
+    padding: 6px 0;
+    color: var(--graph-hint);
+    font-size: 12px;
+}
+
+.wg-results .wg-empty {
+    padding: 6px 9px;
+}
+
+/* Side panel: the selected node's settings, wires and saved JSON. */
+.wg-panel {
+    position: absolute;
+    z-index: 30;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 340px;
+    display: flex;
+    flex-direction: column;
+    background: color-mix(in srgb, var(--graph-surface) 97%, transparent);
+    border-left: 1px solid var(--graph-line);
+    box-shadow: -12px 0 30px var(--graph-shadow);
+    animation: wg-panel-in 260ms var(--wg-out);
+    user-select: text;
+}
+
+@keyframes wg-panel-in {
+    from {
+        opacity: 0;
+        translate: 24px 0;
+    }
+}
+
+/* UX-L267's edge: a thin sage line down the panel's left border, fading out along its length, drawn down as the
+   panel arrives. */
+.wg-panel::before {
+    content: '';
+    position: absolute;
+    left: -1px;
+    top: 0;
+    width: 1px;
+    height: 100%;
+    background: linear-gradient(180deg, var(--graph-sage), transparent 55%);
+    transform-origin: top;
+    animation: wg-edge-in 420ms var(--wg-out) 120ms backwards;
+    pointer-events: none;
+}
+
+@keyframes wg-edge-in {
+    from {
+        transform: scaleY(0);
+    }
+}
+
+.wg-ph {
+    padding: 14px 14px 12px;
+    border-bottom: 1px solid var(--graph-line);
+}
+
+/* One row that never wraps: at a narrow panel the node's class gives way, never the buttons. */
+.wg-ph .row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+/* The node's class takes the room, so the mark, Open, Fold and Close sit at the right end. */
+.wg-ph .cls {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--graph-hint);
+    font-size: 11px;
+}
+
+.wg-ph .row .wg-tbtn + .wg-tbtn {
+    margin-left: -6px;
+}
+
+.wg-ph .wg-mark {
+    margin-left: 0;
+}
+
+/* Open, in the sage of the node's own Open row. */
+.wg-po {
+    flex: none;
+    height: 24px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 0 8px;
+    border-radius: 6px;
+    border: 1px solid color-mix(in srgb, var(--graph-sage) 28%, transparent);
+    background: color-mix(in srgb, var(--graph-sage) 10%, transparent);
+    color: var(--graph-sage);
+    font-size: 11.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    transition: background-color 140ms var(--wg-out);
+}
+
+.wg-po:hover {
+    background: color-mix(in srgb, var(--graph-sage) 20%, transparent);
+}
+
+.wg-ph h3 {
+    margin: 6px 0 0;
+    font-size: 15px;
+    font-weight: 700;
+    overflow-wrap: anywhere;
+}
+
+.wg-pb {
+    flex: 1;
+    overflow: auto;
+    padding: 4px 14px 24px;
+    scrollbar-width: thin;
+}
+
+.wg-ps {
+    padding: 12px 0 4px;
+}
+
+.wg-ps + .wg-ps {
+    border-top: 1px solid var(--graph-line);
+}
+
+.wg-cap {
+    margin: 0 0 7px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--graph-hint);
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+}
+
+.wg-kv {
+    display: grid;
+    grid-template-columns: minmax(90px, auto) 1fr;
+    align-items: baseline;
+    gap: 4px 10px;
+    padding: 5px 0;
+    border-bottom: 1px dashed var(--graph-wash);
+}
+
+.wg-kv:last-child {
+    border-bottom: 0;
+}
+
+.wg-kv .k {
+    color: var(--graph-muted);
+    font-size: 11.5px;
+    overflow-wrap: anywhere;
+}
+
+.wg-kv .v {
+    color: var(--graph-text);
+    font-size: 12px;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+    font-variant-numeric: tabular-nums;
+}
+
+.wg-kv.bare,
+.wg-kv.txt {
+    grid-template-columns: 1fr;
+}
+
+.wg-kv.txt .v,
+.wg-kv.txt .wg-md {
+    padding: 7px 9px;
+    border-radius: 6px;
+    background: var(--graph-wash);
+    border: 1px solid var(--graph-line);
+    line-height: 1.5;
+    color: var(--graph-body);
+}
+
+.wg-lk {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px;
+    margin: 0 0 4px;
+    border-radius: 7px;
+    border: 1px solid var(--graph-line);
+    background: var(--graph-wash);
+    text-align: left;
+    font-size: 12px;
+    color: var(--graph-body);
+}
+
+.wg-lk:hover {
+    border-color: var(--graph-sage-deep);
+    color: var(--graph-text);
+}
+
+.wg-lk .f {
+    color: var(--graph-muted);
+    white-space: nowrap;
+}
+
+.wg-lk .to {
+    margin-left: auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--graph-text);
+}
+
+.wg-sw {
+    width: 10px;
+    height: 10px;
+    flex: none;
+    border-radius: 50%;
+    background: var(--pc, var(--graph-muted));
+}
+
+.wg-cp {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 0 2px;
+    border: 0;
+    background: none;
+    color: var(--graph-hint);
+    font-size: 11px;
+    font-weight: 500;
+    letter-spacing: 0;
+    text-transform: none;
+}
+
+.wg-cp:hover {
+    color: var(--graph-sage);
+}
+
+.wg-json {
+    margin: 0;
+    padding: 9px 10px;
+    max-height: 260px;
+    overflow: auto;
+    border-radius: 7px;
+    background: var(--graph-shade);
+    border: 1px solid var(--graph-line);
+    color: var(--graph-muted);
+    font-size: 11px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-all;
+}
+
+.wg-door:focus-visible,
+.wg-po:focus-visible,
+.wg-crumb:focus-visible,
+.wg-lk:focus-visible,
+.wg-cp:focus-visible {
+    outline: 2px solid var(--graph-sage);
+    outline-offset: 1px;
+}
+
+/* Wires and Types, top right; they and the map move aside for the side panel. */
+.wg-tb.top-right {
+    right: 14px;
+    top: 12px;
+    transition: right 320ms var(--wg-spring);
+}
+
+.wg-stage[data-panel] .wg-tb.top-right,
+.wg-stage[data-panel] .wg-map {
+    right: 354px;
+}
+
+.wg-dd {
+    position: relative;
+}
+
+.wg-menu {
+    position: absolute;
+    z-index: 40;
+    right: -5px;
+    top: calc(100% + 10px);
+    min-width: 260px;
+    padding: 5px;
+    border-radius: 10px;
+    /* Inside the toolbar's own backdrop blur, the menu's blur cannot reach the canvas: it takes the solid surface. */
+    background: var(--graph-surface);
+}
+
+.wg-mh {
+    margin: 0;
+    padding: 6px 9px 4px;
+}
+
+.wg-mi {
+    width: 100%;
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    text-align: left;
+    border: 0;
+    background: none;
+    border-radius: 7px;
+    padding: 7px 9px;
+    color: var(--graph-body);
+}
+
+.wg-mi:hover {
+    background: var(--graph-hover);
+    color: var(--graph-text);
+}
+
+.wg-mi.on {
+    color: var(--graph-sage);
+}
+
+.wg-mi .ml {
+    display: block;
+    font-size: 12.5px;
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.wg-mi .ms {
+    display: block;
+    font-size: 11.5px;
+    color: var(--graph-muted);
+}
+
+.wg-mi .chk {
+    width: 14px;
+    flex: none;
+    margin-top: 2px;
+    color: var(--graph-sage);
+}
+
+.wg-mi .shp {
+    width: 34px;
+    height: 18px;
+    flex: none;
+    margin-top: 1px;
+    fill: none;
+    stroke: var(--graph-muted);
+    stroke-width: 1.6;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+
+.wg-mi.on .shp {
+    stroke: var(--graph-sage);
+}
+
+.wg-mi:focus-visible,
+.wg-map-fold:focus-visible {
+    outline: 2px solid var(--graph-sage);
+    outline-offset: -2px;
+}
+
+.wg-mseg {
+    margin: 2px 9px 6px;
+}
+
+/* In a menu the switch spans the menu, so its buttons share the track evenly instead of leaving it empty at the end. */
+.wg-mseg button {
+    flex: 1;
+}
+
+.wg-mdiv {
+    height: 1px;
+    background: var(--graph-line);
+    margin: 5px 4px;
+}
+
+.wg-mlist {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.wg-mrow {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 4px 9px;
+    border-radius: 6px;
+    font-size: 12px;
+    color: var(--graph-body);
+}
+
+.wg-mrow .wg-bar {
+    width: 22px;
+    height: 4px;
+    flex: none;
+    border-radius: 2px;
+    background: var(--pc);
+}
+
+.wg-mrow .n {
+    margin-left: auto;
+    color: var(--graph-hint);
+    font-variant-numeric: tabular-nums;
+}
+
+/* The map, bottom right. */
+.wg-map {
+    position: absolute;
+    z-index: 20;
+    right: 14px;
+    bottom: 14px;
+    width: 212px;
+    border-radius: 10px;
+    overflow: hidden;
+    transition: right 320ms var(--wg-spring);
+}
+
+.wg-map-h {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 6px 4px 10px;
+    border-bottom: 1px solid var(--graph-line);
+}
+
+.wg-map-h .wg-cap {
+    margin: 0;
+}
+
+.wg-map.shut .wg-map-h {
+    border-bottom: 0;
+}
+
+.wg-map-fold {
+    height: 22px;
+    min-width: 22px;
+    padding: 0;
+}
+
+.wg-map.shut .wg-map-fold svg {
+    rotate: 180deg;
+}
+
+.wg-map-c {
+    position: relative;
+    width: 212px;
+    height: 132px;
+}
+
+.wg-map-c canvas {
+    position: absolute;
+    inset: 0;
+    display: block;
+    width: 212px;
+    height: 132px;
+}
+
+.wg-map-c canvas:last-child {
+    cursor: pointer;
+}
+
+/* The floating image: the saved picture over the graph, moved by its bar and resized from its corner. Its left, top
+   and width are set inline, kept on the canvas by floatBounds.ts. */
+.wg-float {
+    position: absolute;
+    z-index: 25;
+    display: flex;
+    flex-direction: column;
+    border-radius: 10px;
+    overflow: hidden;
+    transform-origin: 0 0;
+}
+
+.wg-fh {
+    height: 32px;
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 0 5px 0 10px;
+    color: var(--graph-muted);
+    border-bottom: 1px solid var(--graph-line);
+    cursor: grab;
+    touch-action: none;
+    user-select: none;
+}
+
+.wg-fh:active {
+    cursor: grabbing;
+}
+
+.wg-fh .wg-cap {
+    margin: 0 auto 0 0;
+}
+
+.wg-fbtn {
+    height: 22px;
+    min-width: 22px;
+    padding: 0;
+}
+
+.wg-float.shut .wg-fh {
+    border-bottom: 0;
+}
+
+.wg-float.shut .wg-fh .wg-fbtn:first-of-type svg {
+    rotate: -90deg;
+}
+
+.wg-float.shut .wg-fpic,
+.wg-float.shut .wg-fcap,
+.wg-float.shut .wg-fnote,
+.wg-float.shut .wg-grip {
+    display: none;
+}
+
+.wg-fpic {
+    position: relative;
+    display: block;
+    width: 100%;
+    padding: 0;
+    border: 0;
+    background: var(--graph-canvas);
+    cursor: pointer;
+}
+
+.wg-fpic[aria-disabled='true'] {
+    cursor: default;
+}
+
+.wg-fpic .wg-fimg {
+    width: 100%;
+    height: 100%;
+}
+
+/* Pointing at the picture rings it, as its node lights up. */
+.wg-fpic::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    box-shadow: inset 0 0 0 2px var(--graph-sage);
+    opacity: 0;
+    transition: opacity 160ms;
+    pointer-events: none;
+}
+
+.wg-fpic:not([aria-disabled='true']):hover::after,
+.wg-fpic:not([aria-disabled='true']):focus-visible::after {
+    opacity: 1;
+}
+
+.wg-fpic:focus-visible {
+    outline: none;
+}
+
+.wg-fcap {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 10px 7px;
+    font-size: 11px;
+    color: var(--graph-muted);
+    border-top: 1px solid var(--graph-line);
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+}
+
+.wg-fn {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--graph-body);
+}
+
+/* Why pointing lights nothing: the output's node is not on this level. */
+.wg-fnote {
+    margin: 0;
+    padding: 0 10px 7px;
+    font-size: 11px;
+    line-height: 1.35;
+    color: var(--graph-muted);
+}
+
+.wg-grip {
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    width: 16px;
+    height: 16px;
+    cursor: nwse-resize;
+    touch-action: none;
+}
+
+.wg-grip::before {
+    content: '';
+    position: absolute;
+    right: 4px;
+    bottom: 4px;
+    width: 7px;
+    height: 7px;
+    border-right: 1.5px solid var(--graph-hint);
+    border-bottom: 1.5px solid var(--graph-hint);
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .wg-world,
+    .wg-world.far,
+    .wg-farcanvas,
+    .wg-world.far ~ .wg-farcanvas,
+    .wg-group,
+    .wg-node,
+    .wg-world.moving .wg-node,
+    .wg-node.leaving,
+    .wg-nb,
+    .wg-wires,
+    .wg-world[data-focus]::after,
+    .wg-wire.morph,
+    .wg-wire.leaving,
+    .wg-cb svg,
+    .wg-door,
+    .wg-po,
+    .wg-tb.top-right,
+    .wg-map,
+    .wg-fpic::after {
+        transition: none;
+    }
+
+    .wg-flow {
+        animation: none;
+        display: none;
+    }
+
+    .wg-node.arriving,
+    .wg-wire.arriving,
+    .wg-wires.swap,
+    .wg-panel,
+    .wg-panel::before {
+        animation: none;
+    }
+}

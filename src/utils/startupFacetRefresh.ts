@@ -1,23 +1,15 @@
 import { FacetType } from '../types';
-import {
-    hasTouchedFacetResources,
-    orderFacetTypes,
-    TouchedFacetResources,
-    touchedFacetResourcesToTypes
-} from './touchedFacetTypes';
+import { hasTouchedFacetResources, orderFacetTypes, TouchedFacetResources, touchedFacetResourcesToTypes } from './touchedFacetTypes';
 import { elapsedMs, liveWatchNow } from './liveWatchPerf';
 import { rebuildFacetCacheStrict, refreshFacetCacheForResourcesStrict } from '../services/db/imageRepo';
+import { throwIfInvokeAborted } from '../services/invoke/abort';
 
 export const STARTUP_INCREMENTAL_MAX_PROCESSED = 500;
 export const STARTUP_INCREMENTAL_MAX_TOUCHED_RESOURCES = 64;
 
 export type StartupFacetRefreshSource = 'invoke' | 'folder';
 
-export type StartupFacetRefreshStrategy =
-    | 'skipped'
-    | 'resource-incremental'
-    | 'full'
-    | 'fallback-full';
+export type StartupFacetRefreshStrategy = 'skipped' | 'resource-incremental' | 'full' | 'fallback-full';
 
 export interface StartupFacetRefreshOptions {
     source: StartupFacetRefreshSource;
@@ -27,6 +19,8 @@ export interface StartupFacetRefreshOptions {
     orphanScanEnabled?: boolean;
     maxProcessed?: number;
     maxTouchedResources?: number;
+    /** Aborting stops the native facet build in progress (#533) and skips the full-rebuild fallback. */
+    signal?: AbortSignal;
     onRefreshApplied: () => void | Promise<void>;
 }
 
@@ -42,7 +36,7 @@ export interface StartupFacetRefreshResult {
 
 export const countTouchedFacetResources = (resources?: TouchedFacetResources): number => {
     if (!resources) return 0;
-    return Object.values(resources).reduce((total, values) => total + values.length, 0);
+    return (Object.values(resources) as string[][]).reduce((total, values) => total + values.length, 0);
 };
 
 const formatErrorMessage = (error: unknown): string => {
@@ -52,14 +46,8 @@ const formatErrorMessage = (error: unknown): string => {
     return String(error);
 };
 
-const resolveFacetTypes = (
-    touchedFacetTypes: FacetType[],
-    touchedFacetResources?: TouchedFacetResources
-): FacetType[] => {
-    return orderFacetTypes([
-        ...touchedFacetTypes,
-        ...(touchedFacetResources ? touchedFacetResourcesToTypes(touchedFacetResources) : [])
-    ]);
+const resolveFacetTypes = (touchedFacetTypes: FacetType[], touchedFacetResources?: TouchedFacetResources): FacetType[] => {
+    return orderFacetTypes([...touchedFacetTypes, ...(touchedFacetResources ? touchedFacetResourcesToTypes(touchedFacetResources) : [])]);
 };
 
 const logDecision = (
@@ -78,7 +66,7 @@ const logDecision = (
         touchedFacetTypes,
         touchedResourceCount,
         maxProcessed: options.maxProcessed ?? STARTUP_INCREMENTAL_MAX_PROCESSED,
-        maxTouchedResources: options.maxTouchedResources ?? STARTUP_INCREMENTAL_MAX_TOUCHED_RESOURCES
+        maxTouchedResources: options.maxTouchedResources ?? STARTUP_INCREMENTAL_MAX_TOUCHED_RESOURCES,
     });
 };
 
@@ -91,7 +79,7 @@ const runFullRefresh = async (
     incrementalMs?: number
 ): Promise<StartupFacetRefreshResult> => {
     const fullRefreshStartedAt = liveWatchNow();
-    const entryCount = await rebuildFacetCacheStrict();
+    const entryCount = await rebuildFacetCacheStrict({ signal: options.signal });
     const fullRefreshMs = elapsedMs(fullRefreshStartedAt);
     await options.onRefreshApplied();
 
@@ -104,7 +92,7 @@ const runFullRefresh = async (
         touchedFacetTypes,
         touchedResourceCount,
         incrementalMs,
-        fullRefreshMs
+        fullRefreshMs,
     });
 
     return {
@@ -114,13 +102,11 @@ const runFullRefresh = async (
         touchedFacetTypes,
         touchedResourceCount,
         incrementalMs,
-        fullRefreshMs
+        fullRefreshMs,
     };
 };
 
-export const refreshStartupFacetCache = async (
-    options: StartupFacetRefreshOptions
-): Promise<StartupFacetRefreshResult> => {
+export const refreshStartupFacetCache = async (options: StartupFacetRefreshOptions): Promise<StartupFacetRefreshResult> => {
     const maxProcessed = options.maxProcessed ?? STARTUP_INCREMENTAL_MAX_PROCESSED;
     const maxTouchedResources = options.maxTouchedResources ?? STARTUP_INCREMENTAL_MAX_TOUCHED_RESOURCES;
     const touchedResourceCount = countTouchedFacetResources(options.touchedFacetResources);
@@ -134,7 +120,7 @@ export const refreshStartupFacetCache = async (
             reason,
             entryCount: 0,
             touchedFacetTypes,
-            touchedResourceCount
+            touchedResourceCount,
         };
     }
 
@@ -167,7 +153,7 @@ export const refreshStartupFacetCache = async (
     const incrementalStartedAt = liveWatchNow();
 
     try {
-        const entryCount = await refreshFacetCacheForResourcesStrict(options.touchedFacetResources);
+        const entryCount = await refreshFacetCacheForResourcesStrict(options.touchedFacetResources, { signal: options.signal });
         const incrementalMs = elapsedMs(incrementalStartedAt);
         await options.onRefreshApplied();
 
@@ -179,7 +165,7 @@ export const refreshStartupFacetCache = async (
             totalProcessed: options.totalProcessed,
             touchedFacetTypes,
             touchedResourceCount,
-            incrementalMs
+            incrementalMs,
         });
 
         return {
@@ -188,9 +174,10 @@ export const refreshStartupFacetCache = async (
             entryCount,
             touchedFacetTypes,
             touchedResourceCount,
-            incrementalMs
+            incrementalMs,
         };
     } catch (incrementalError) {
+        throwIfInvokeAborted(options.signal);
         const incrementalMs = elapsedMs(incrementalStartedAt);
         const fallbackReason = 'incremental-failure';
         console.warn('[Startup Facets] Incremental refresh failed; falling back to full rebuild.', {
@@ -200,15 +187,8 @@ export const refreshStartupFacetCache = async (
             touchedFacetTypes,
             touchedResourceCount,
             incrementalMs,
-            error: formatErrorMessage(incrementalError)
+            error: formatErrorMessage(incrementalError),
         });
-        return runFullRefresh(
-            options,
-            fallbackReason,
-            touchedFacetTypes,
-            touchedResourceCount,
-            'fallback-full',
-            incrementalMs
-        );
+        return runFullRefresh(options, fallbackReason, touchedFacetTypes, touchedResourceCount, 'fallback-full', incrementalMs);
     }
 };

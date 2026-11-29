@@ -20,7 +20,7 @@ export const createStartupLifecycleDiagnostics = ({
     const recordedStages = new Set<StartupLifecycleStage>();
 
     try {
-        subscribe(resolvedLaunchId => {
+        subscribe((resolvedLaunchId) => {
             launchId = resolvedLaunchId;
         });
     } catch {
@@ -28,7 +28,7 @@ export const createStartupLifecycleDiagnostics = ({
     }
 
     return {
-        record: stage => {
+        record: (stage) => {
             if (!launchId || recordedStages.has(stage) || recordedStages.size >= MAX_LIFECYCLE_STAGES) return;
             recordedStages.add(stage);
             try {
@@ -41,6 +41,7 @@ export const createStartupLifecycleDiagnostics = ({
 };
 
 export const startupLifecycle = createStartupLifecycleDiagnostics({
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- subscribe is an object-literal method that does not use this
     subscribe: startupDiagnostics.subscribe,
     transport: (launchId, stage) => commands.recordStartupLifecycle(launchId, stage),
 });

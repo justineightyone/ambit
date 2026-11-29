@@ -10,17 +10,12 @@ import { usePalette } from '../../../hooks/usePalette';
 import { useImageAI } from '../../../hooks/useImageAI';
 import { useSettingsStore } from '../../../stores/settingsStore';
 import { useCollectionStore } from '../../../stores/collectionStore';
-import { ensureAssetPathAccessible } from '../../../services/assetScope';
-import { getFilename } from '../../../utils/pathUtils';
 import { getImageWithFullMetadata } from '../../../services/db/imageRepo';
 import { useToast } from '../../../hooks/useToast';
 import type { PromptHighlightSpec } from '../utils/searchHighlights';
 import { isOsOpenUnavailable, openFileInDefaultApp } from '../../../services/osOpen';
-import {
-    getEffectiveAiModel,
-    getEffectiveAiThinkingMode,
-    getEffectiveSystemPrompts
-} from '../../../utils/settingsUtils';
+import { copyImageToClipboard } from '../../../services/imageClipboard';
+import { getEffectiveAiModel, getEffectiveAiThinkingMode, getEffectiveSystemPrompts } from '../../../utils/settingsUtils';
 import { MaskedViewerGate } from './MaskedViewerGate';
 import { useViewerKeyboard } from '../hooks/useViewerKeyboard';
 import { useMetadataDisclosureState } from '../hooks/useMetadataDisclosureState';
@@ -63,6 +58,7 @@ interface ImageViewerProps {
 import { AIResultModal } from './AIResultModal';
 import { ViewerToolbar } from './ViewerToolbar';
 import { VersionSelector } from './VersionSelector';
+import { isOwnerSwitchPending, useInvokeOwnerScopeStore } from '../../../stores/invokeOwnerScopeStore';
 
 interface ViewerStatusHudProps {
     isFavorite: boolean;
@@ -92,10 +88,7 @@ const ViewerStatusHud: React.FC<ViewerStatusHudProps> = ({ isFavorite, isPinned,
 
     if (!isVisible && !isFavorite && !isPinned) return null;
 
-    const label = [
-        isFavorite ? 'liked' : 'not liked',
-        isPinned ? 'pinned' : 'not pinned',
-    ].join(', ');
+    const label = [isFavorite ? 'liked' : 'not liked', isPinned ? 'pinned' : 'not pinned'].join(', ');
 
     return (
         <div
@@ -146,67 +139,98 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
     isSidebarOpen = true,
     onToggleSidebar,
     searchHighlights,
-    onOpenReferencedImage
+    onOpenReferencedImage,
 }) => {
     const metadataDisclosure = useMetadataDisclosureState();
-    const settings = useSettingsStore(s => s.settings);
-    const privacyExposureBlocked = useSettingsStore(state => (
-        state.privacyEnabled && state.privacyMaskIndexStatus !== 'ready'
-    ));
-    const [revealedImageId, setRevealedImageId] = useState<string | null>(
-        initiallyRevealed ? image.id : null
-    );
-    const itemExposureBlocked = isMasked
-        && !initiallyRevealed
-        && revealedImageId !== image.id;
+    const settings = useSettingsStore((s) => s.settings);
+    // During an owner switch the scoped views follow the target owner, so no full record is read (#527).
+    const ownerSwitchPending = useInvokeOwnerScopeStore(isOwnerSwitchPending);
+    // The mask index is rebuilt for the target owner during a switch. The kept gallery follows the retained
+    // view's privacy rule instead, which App applies before it opens the viewer, as AppLayout does for the grid.
+    const privacyIndexPending = useSettingsStore((state) => state.privacyEnabled && state.privacyMaskIndexStatus !== 'ready');
+    const privacyExposureBlocked = privacyIndexPending && !ownerSwitchPending;
+    const [revealedImageId, setRevealedImageId] = useState<string | null>(initiallyRevealed ? image.id : null);
+    const [handledReveal, setHandledReveal] = useState({ imageId: image.id, initiallyRevealed });
+    if (handledReveal.imageId !== image.id || handledReveal.initiallyRevealed !== initiallyRevealed) {
+        setHandledReveal({ imageId: image.id, initiallyRevealed });
+        setRevealedImageId(initiallyRevealed ? image.id : null);
+    }
+    const itemExposureBlocked = isMasked && !initiallyRevealed && revealedImageId !== image.id;
     const mediaExposureBlocked = privacyExposureBlocked || itemExposureBlocked;
-    const collections = useCollectionStore(s => s.collections);
+    const collections = useCollectionStore((s) => s.collections);
     const [fullImage, setFullImage] = useState<AIImage | null>(null);
-    const [isLoadingFull, setIsLoadingFull] = useState(false);
-    const [settledMetadataId, setSettledMetadataId] = useState<string | null>(null);
+    // On mount the metadata state starts where the reset below would put it.
+    const [isLoadingFull, setIsLoadingFull] = useState(() => !mediaExposureBlocked && !ownerSwitchPending);
+    const [settledMetadataId, setSettledMetadataId] = useState<string | null>(() =>
+        !mediaExposureBlocked && ownerSwitchPending ? image.id : null
+    );
 
     // --- Stack / Version Logic ---
     const [activeVersionId, setActiveVersionId] = useState<string | null>(null);
 
     // Reset local version when navigating to a new parent image
-    useEffect(() => {
+    const [handledImageId, setHandledImageId] = useState(image.id);
+    if (handledImageId !== image.id) {
+        setHandledImageId(image.id);
         setActiveVersionId(null);
-    }, [image.id]);
+    }
 
-    // Reset local version and/or fetch full metadata when image or version changes
-    useEffect(() => {
+    // Reset the full metadata when the image, version, exposure or owner switch changes; the effect below fetches it.
+    const [handledMetadataRequest, setHandledMetadataRequest] = useState({
+        imageId: image.id,
+        activeVersionId,
+        mediaExposureBlocked,
+        ownerSwitchPending,
+    });
+    if (
+        handledMetadataRequest.imageId !== image.id ||
+        handledMetadataRequest.activeVersionId !== activeVersionId ||
+        handledMetadataRequest.mediaExposureBlocked !== mediaExposureBlocked ||
+        handledMetadataRequest.ownerSwitchPending !== ownerSwitchPending
+    ) {
+        setHandledMetadataRequest({ imageId: image.id, activeVersionId, mediaExposureBlocked, ownerSwitchPending });
         if (mediaExposureBlocked) {
             setFullImage(null);
             setSettledMetadataId(null);
             setIsLoadingFull(false);
-            return;
+        } else if (ownerSwitchPending) {
+            // A full record already loaded for this image stays; the panel shows the gallery row otherwise.
+            setSettledMetadataId(activeVersionId || image.id);
+            setIsLoadingFull(false);
+        } else {
+            // Clear to avoid confusing metadata flicker.
+            setFullImage(null);
+            setSettledMetadataId(null);
+            setIsLoadingFull(true);
         }
+    }
+
+    useEffect(() => {
+        if (mediaExposureBlocked || ownerSwitchPending) return;
         const targetId = activeVersionId || image.id;
         let cancelled = false;
-        // Optimization: Only clear if it's a completely different image, 
-        // keep old one as placeholder if it's just a version switch? 
-        // No, let's clear to avoid confusing metadata flicker.
-        setFullImage(null);
-        setSettledMetadataId(null);
-        setIsLoadingFull(true);
 
-        getImageWithFullMetadata(targetId).then(res => {
-            if (cancelled) return;
-            if (res) setFullImage(res);
-            setSettledMetadataId(targetId);
-            setIsLoadingFull(false);
-        }).catch(() => {
-            if (cancelled) return;
-            setSettledMetadataId(targetId);
-            setIsLoadingFull(false);
-        });
-        return () => { cancelled = true; };
-    }, [image.id, activeVersionId, mediaExposureBlocked]);
+        getImageWithFullMetadata(targetId)
+            .then((res) => {
+                if (cancelled) return;
+                if (res) setFullImage(res);
+                setSettledMetadataId(targetId);
+                setIsLoadingFull(false);
+            })
+            .catch(() => {
+                if (cancelled) return;
+                setSettledMetadataId(targetId);
+                setIsLoadingFull(false);
+            });
+        return () => {
+            cancelled = true;
+        };
+    }, [image.id, activeVersionId, mediaExposureBlocked, ownerSwitchPending]);
 
     const versions = useMemo(() => {
         if (!image.stack || image.stack.length === 0) return [];
         // Sort: Smallest resolution (base) first, largest/newest last
-        return [...image.stack].sort((a, b) => (a.width * a.height) - (b.width * b.height));
+        return [...image.stack].sort((a, b) => a.width * a.height - b.width * b.height);
     }, [image]);
 
     const displayImage = useMemo(() => {
@@ -216,36 +240,34 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
         const targetId = activeVersionId || image.id;
         const isCorrectImage = fullImage && fullImage.id === targetId;
 
-        const base = isCorrectImage ? {
-            ...fullImage,
-            ...image, // Prioritize reactive props (isFavorite, notes, etc)
-            metadata: {
-                ...fullImage.metadata,
-                positivePrompt: image.metadata.positivePrompt,
-                negativePrompt: image.metadata.negativePrompt,
-                tool: image.metadata.tool,
-                ...(image.metadata.overrideModel !== undefined
-                    ? { overrideModel: image.metadata.overrideModel }
-                    : {})
-            },
-            originalMetadata: image.originalMetadata ?? fullImage.originalMetadata,
-            originalChunks: image.originalChunks ?? fullImage.originalChunks,
-            originalState: image.originalState ?? fullImage.originalState,
-            photoMetadata: image.photoMetadata ?? fullImage.photoMetadata,
-            captureWallTimeMs: image.captureWallTimeMs ?? fullImage.captureWallTimeMs,
-            // These scalar fields are present in current lightweight rows.
-            // Preserve legacy callers that omit them, while keeping an own
-            // undefined override authoritative after Automatic is restored.
-            sourceKindOverride: 'sourceKindOverride' in image
-                ? image.sourceKindOverride
-                : fullImage.sourceKindOverride,
-            detectedSourceKind: image.detectedSourceKind ?? fullImage.detectedSourceKind,
-            sourceKind: image.sourceKind ?? fullImage.sourceKind,
-            displayTimestamp: image.displayTimestamp ?? fullImage.displayTimestamp,
-        } : image;
+        const base = isCorrectImage
+            ? {
+                  ...fullImage,
+                  ...image, // Prioritize reactive props (isFavorite, notes, etc)
+                  metadata: {
+                      ...fullImage.metadata,
+                      positivePrompt: image.metadata.positivePrompt,
+                      negativePrompt: image.metadata.negativePrompt,
+                      tool: image.metadata.tool,
+                      ...(image.metadata.overrideModel !== undefined ? { overrideModel: image.metadata.overrideModel } : {}),
+                  },
+                  originalMetadata: image.originalMetadata ?? fullImage.originalMetadata,
+                  originalChunks: image.originalChunks ?? fullImage.originalChunks,
+                  originalState: image.originalState ?? fullImage.originalState,
+                  photoMetadata: image.photoMetadata ?? fullImage.photoMetadata,
+                  captureWallTimeMs: image.captureWallTimeMs ?? fullImage.captureWallTimeMs,
+                  // These scalar fields are present in current lightweight rows.
+                  // Preserve legacy callers that omit them, while keeping an own
+                  // undefined override authoritative after Automatic is restored.
+                  sourceKindOverride: 'sourceKindOverride' in image ? image.sourceKindOverride : fullImage.sourceKindOverride,
+                  detectedSourceKind: image.detectedSourceKind ?? fullImage.detectedSourceKind,
+                  sourceKind: image.sourceKind ?? fullImage.sourceKind,
+                  displayTimestamp: image.displayTimestamp ?? fullImage.displayTimestamp,
+              }
+            : image;
 
         if (!activeVersionId) return base;
-        return versions.find(v => v.id === activeVersionId) || base;
+        return versions.find((v) => v.id === activeVersionId) || base;
     }, [image, fullImage, versions, activeVersionId]);
 
     // Derive loading state synchronously to avoid flash
@@ -253,23 +275,18 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
 
     // --- Hooks ---
     const { scale, position, isDragging, resetZoom, zoomIn, zoomOut, handlers } = useZoomPan();
-    const { palette, isLoading: isPaletteLoading } = usePalette(
-        mediaExposureBlocked ? null : displayImage.url
-    );
+    const { palette, isLoading: isPaletteLoading } = usePalette(mediaExposureBlocked ? null : displayImage.url);
     const { addToast } = useToast();
     const ai = useImageAI({
         aiModel: getEffectiveAiModel(settings),
         aiThinkingMode: getEffectiveAiThinkingMode(settings),
         enableAI: settings.enableAI,
         prompts: getEffectiveSystemPrompts(settings),
-        onError: (msg) => addToast(msg, 'error')
+        onError: (msg) => addToast(msg, 'error'),
     });
 
     // --- UI State ---
-    const availableViewerTabs = useMemo(
-        () => getImageViewerTabs(displayImage).map(tab => tab.id),
-        [displayImage]
-    );
+    const availableViewerTabs = useMemo(() => getImageViewerTabs(displayImage).map((tab) => tab.id), [displayImage]);
     const { activeTab, onExplicitTabChange } = useViewerPreferredTab(availableViewerTabs);
     const [isTheaterMode, setIsTheaterMode] = useState(false);
     const [showControls, setShowControls] = useState(true);
@@ -282,45 +299,73 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
     const [promptValue, setPromptValue] = useState(displayImage.metadata.positivePrompt || '');
     const [negativePromptValue, setNegativePromptValue] = useState(displayImage.metadata.negativePrompt || '');
 
-    // Sync state when display image changes (version switch or nav)
-    useEffect(() => {
+    // Sync the buffers during render when the display image changes (version switch or nav)
+    const [handledBuffers, setHandledBuffers] = useState({
+        id: displayImage.id,
+        notes: displayImage.notes,
+        positivePrompt: displayImage.metadata.positivePrompt,
+        negativePrompt: displayImage.metadata.negativePrompt,
+        originalMetadata: displayImage.originalMetadata,
+    });
+    if (
+        handledBuffers.id !== displayImage.id ||
+        handledBuffers.notes !== displayImage.notes ||
+        handledBuffers.positivePrompt !== displayImage.metadata.positivePrompt ||
+        handledBuffers.negativePrompt !== displayImage.metadata.negativePrompt ||
+        handledBuffers.originalMetadata !== displayImage.originalMetadata
+    ) {
+        setHandledBuffers({
+            id: displayImage.id,
+            notes: displayImage.notes,
+            positivePrompt: displayImage.metadata.positivePrompt,
+            negativePrompt: displayImage.metadata.negativePrompt,
+            originalMetadata: displayImage.originalMetadata,
+        });
         setNotes(displayImage.notes || '');
         setPromptValue(displayImage.metadata.positivePrompt || '');
         setNegativePromptValue(displayImage.metadata.negativePrompt || '');
+    }
+
+    // Reset zoom and the AI result when the display image changes
+    useEffect(() => {
         resetZoom();
         ai.closeModal();
+        // eslint-disable-next-line react-hooks/exhaustive-deps -- resets the viewer only when the displayed image changes; the ai object is new every render
     }, [
         displayImage.id,
         displayImage.notes,
         displayImage.metadata.positivePrompt,
         displayImage.metadata.negativePrompt,
         displayImage.originalMetadata,
-        resetZoom
+        resetZoom,
     ]);
 
-    useEffect(() => {
-        setRevealedImageId(initiallyRevealed ? image.id : null);
-    }, [image.id, initiallyRevealed]);
-
-    useEffect(() => {
-        if (mediaExposureBlocked) return;
-        void ensureAssetPathAccessible(displayImage.url).catch((error) => {
-            console.warn('[ImageViewer] Failed to register image path for viewer', error);
-        });
-    }, [displayImage.url, mediaExposureBlocked]);
-
-    const revealStatusHud = useCallback((duration = 1600) => {
-        setShowStatusHud(true);
+    const armStatusHudTimeout = useCallback((duration = 1600) => {
         if (statusHudTimeoutRef.current) clearTimeout(statusHudTimeoutRef.current);
         statusHudTimeoutRef.current = setTimeout(() => setShowStatusHud(false), duration);
     }, []);
 
+    const revealStatusHud = useCallback(
+        (duration = 1600) => {
+            setShowStatusHud(true);
+            armStatusHudTimeout(duration);
+        },
+        [armStatusHudTimeout]
+    );
+
+    // A new display image shows the HUD during render; the effect below starts the hide timer.
+    const [handledHudImageId, setHandledHudImageId] = useState(displayImage.id);
+    if (handledHudImageId !== displayImage.id) {
+        setHandledHudImageId(displayImage.id);
+        setShowStatusHud(true);
+    }
+
     useEffect(() => {
-        revealStatusHud();
+        armStatusHudTimeout();
         return () => {
             clearTimeout(statusHudTimeoutRef.current as ReturnType<typeof setTimeout>);
         };
-    }, [displayImage.id, revealStatusHud]);
+    }, [displayImage.id, armStatusHudTimeout]);
 
     const handleToggleFavorite = useCallback(() => {
         if (!onToggleFavorite) return;
@@ -333,18 +378,30 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
         revealStatusHud(2000);
     }, [displayImage.id, displayImage.isPinned, onTogglePin, revealStatusHud]);
 
-    // Theater Mode Controls Auto-Hide
+    // Theater Mode Controls Auto-Hide: show the controls during render, keep the timer in the effect
+    const [handledControls, setHandledControls] = useState({ isSidebarOpen, isTheaterMode, scale });
+    if (
+        handledControls.isSidebarOpen !== isSidebarOpen ||
+        handledControls.isTheaterMode !== isTheaterMode ||
+        handledControls.scale !== scale
+    ) {
+        setHandledControls({ isSidebarOpen, isTheaterMode, scale });
+        if (isSidebarOpen && !isTheaterMode) setShowControls(true);
+    }
+
     useEffect(() => {
         if (isSidebarOpen && !isTheaterMode) {
-            setShowControls(true);
             if (controlsTimeoutRef.current) clearTimeout(controlsTimeoutRef.current);
         } else {
             controlsTimeoutRef.current = setTimeout(() => setShowControls(false), 3000);
         }
-        return () => { if (controlsTimeoutRef.current) clearTimeout(controlsTimeoutRef.current); };
+        return () => {
+            if (controlsTimeoutRef.current) clearTimeout(controlsTimeoutRef.current);
+        };
     }, [isSidebarOpen, isTheaterMode, scale]);
 
-    const handleViewerKeyDown = useCallback((e: KeyboardEvent) => {
+    const handleViewerKeyDown = useCallback(
+        (e: KeyboardEvent) => {
             if (ai.modalOpen) {
                 if (e.key === 'Escape') {
                     e.preventDefault();
@@ -356,6 +413,9 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
             const key = e.key.toLowerCase();
 
             if (e.key === ' ') {
+                // A focused button on the owner-switch dock above the viewer owns Space. Only the dock's: the grid
+                // card that opened the viewer keeps focus, and Space must still close the viewer then.
+                if (e.target instanceof Element && e.target.closest('[data-activity-dock] button')) return;
                 e.preventDefault();
                 onClose();
                 return;
@@ -380,8 +440,27 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
                 if (isTheaterMode) setIsTheaterMode(false);
                 else onClose();
             }
-            if (key === 'z') setIsTheaterMode(p => !p);
-    }, [ai.modalOpen, ai.closeModal, isTheaterMode, displayImage.id, onNext, onPrev, canNavigateNext, canNavigatePrevious, handleToggleFavorite, handleTogglePin, onToggleFavorite, onTogglePin, onToggleSidebar, onDelete, onClose]);
+            if (key === 'z') setIsTheaterMode((p) => !p);
+        },
+        // eslint-disable-next-line react-hooks/exhaustive-deps -- lists ai.modalOpen and ai.closeModal, the members used; the ai object is new every render
+        [
+            ai.modalOpen,
+            ai.closeModal,
+            isTheaterMode,
+            displayImage.id,
+            onNext,
+            onPrev,
+            canNavigateNext,
+            canNavigatePrevious,
+            handleToggleFavorite,
+            handleTogglePin,
+            onToggleFavorite,
+            onTogglePin,
+            onToggleSidebar,
+            onDelete,
+            onClose,
+        ]
+    );
 
     useViewerKeyboard({
         enabled: isOpen,
@@ -405,11 +484,7 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
                 animate={{ opacity: 1 }}
                 className="fixed inset-0 z-[100] flex bg-gray-950/95 backdrop-blur-md"
             >
-                <MaskedViewerGate
-                    mediaLabel="image"
-                    onReveal={() => setRevealedImageId(image.id)}
-                    onClose={onClose}
-                />
+                <MaskedViewerGate mediaLabel="image" onReveal={() => setRevealedImageId(image.id)} onClose={onClose} />
             </motion.div>
         );
     }
@@ -417,14 +492,11 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
     const isSidebarVisible = isSidebarOpen && !isTheaterMode;
 
     const handleCopyImage = async () => {
-        try {
-            const response = await fetch(displayImage.url);
-            const blob = await response.blob();
-            await navigator.clipboard.write([
-                new ClipboardItem({ [blob.type]: blob })
-            ]);
-        } catch (e) {
-            console.error("Copy failed", e);
+        const result = await copyImageToClipboard(displayImage.id);
+        if (result.status === 'ok') {
+            addToast('Image copied to clipboard', 'success');
+        } else if (result.status === 'error') {
+            addToast(`Couldn't copy the image: ${result.error}`, 'error');
         }
     };
 
@@ -437,7 +509,10 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
 
     const handleShare = () => {
         if (navigator.share) {
-            navigator.share({ title: displayImage.filename, url: displayImage.url });
+            navigator.share({ title: displayImage.filename, url: displayImage.url }).catch((error: unknown) => {
+                if (error instanceof DOMException && error.name === 'AbortError') return;
+                console.error('[Share] Failed to share image', error);
+            });
         }
     };
 
@@ -451,7 +526,6 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
             exit={{ opacity: 0, transition: { duration: 0.2 } }}
             className={`fixed inset-0 z-[100] flex bg-gray-950/95 ${isTheaterMode ? 'bg-black' : 'backdrop-blur-md'}`}
         >
-
             {/* Left Area: Canvas */}
             <div
                 className="flex-1 relative flex flex-col h-full overflow-hidden"
@@ -464,7 +538,7 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
                 <ViewerToolbar
                     image={displayImage}
                     versionsCount={versions.length}
-                    activeVersionIndex={versions.findIndex(v => v.id === displayImage.id)}
+                    activeVersionIndex={versions.findIndex((v) => v.id === displayImage.id)}
                     showControls={showControls}
                     isTheaterMode={isTheaterMode}
                     isSidebarOpen={isSidebarOpen}
@@ -510,7 +584,6 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
                     onVersionSelect={setActiveVersionId}
                     showControls={showControls}
                 />
-
             </div>
 
             {/* Right Area: Sidebar */}
@@ -551,6 +624,11 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
                     palette={palette}
                     isPaletteLoading={isPaletteLoading}
                     isLoading={isReallyLoading}
+                    detailsNotice={
+                        ownerSwitchPending && fullImage?.id !== (activeVersionId || image.id)
+                            ? 'Full details return after the switch.'
+                            : undefined
+                    }
                     searchHighlights={searchHighlights}
                     onOpenReferencedImage={onOpenReferencedImage}
                 />

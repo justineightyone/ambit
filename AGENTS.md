@@ -3,6 +3,8 @@
 ## Purpose
 Ambit is a local-first desktop manager for large AI-generated image libraries with video import, playback, and metadata support. The repo is a Tauri v2 app with a React/TypeScript frontend and a Rust/SQLite backend. Most agent tasks here touch feature UI, Tauri commands, metadata parsing, or library/query performance.
 
+This file holds Ambit-specific facts and rules. The maintainer's shared agent standards, kept outside this repository, take precedence where they conflict.
+
 ## Delivery Posture
 Use **Assure** by default. Ambit is public open-source desktop software distributed through signed installers and an auto-updater, and changes can affect existing local libraries, filesystem scope, migrations, privacy behavior, or release compatibility. Keep ceremony proportional for low-risk work, but use explicit regression coverage and release-aware verification for those boundaries.
 
@@ -45,15 +47,18 @@ Start here for common tasks:
 - Desktop dev app: `pnpm run app:dev`
 - Frontend build: `pnpm run build`
 - Desktop build: `pnpm run app:build`
-- Lint: `pnpm run lint`
+- Lint (ESLint, Stylelint and the Prettier check; warnings and unformatted files fail): `pnpm run lint`
+- Format TypeScript, JavaScript, CSS and root JSON with Prettier: `pnpm run format`
 - TypeScript check: `pnpm run typecheck`
 - Frontend tests: `pnpm run test` for watch mode, `pnpm run test:run` for CI-style one-shot runs
 - Coverage: `pnpm run coverage`
 - Rust tests: `pnpm run test:rust`
+- Rust lint (`cargo fmt --check`, then Clippy with warnings failing): `pnpm run lint:rust`
 - Generate Specta bindings: `pnpm run bindings:generate`
 - Check generated binding drift: `pnpm run bindings:check`
 - Tauri compatibility build without packaging: `pnpm run tauri:check`
 - Release verification gate: `pnpm run verify:release`
+- Health report (unused code and dependencies, duplication, size and branch hot spots): `pnpm run health`. It is a report for milestone boundaries, never a gate; keep it out of `verify:release` and CI, and file significant findings as grouped `refactor` issues.
 
 Production app builds run `verify:release` before `tauri build --ci`.
 
@@ -64,10 +69,11 @@ Production app builds run `verify:release` before `tauri build --ci`.
 - Keep business logic in hooks or feature modules rather than growing component bodies when practical.
 - Preserve virtualization for large library views; do not replace `VirtualGrid`-style flows with eager full renders.
 - Keep the product local-first. Preserve only the documented network paths: enabled updater checks, user-triggered Gemini actions/key verification, confirmed CivitAI hash resolution, and user-clicked external links. New network behavior requires an explicit product decision.
+- Committed fixtures and test data are synthetic or come from a documented upstream example, never data from a real image library (prompts, seeds, file names, paths, user names, screenshots). Private support bundles stay out of the repository. See `docs/comfyui-support-workflow.md`.
 - Respect Tauri filesystem scope registration and `APPLOCALDATA` or resource-safe access patterns.
 - For SQLite filters and sorts, prefer equality-friendly predicates when semantics allow.
-- Use feature branches (`feat/` or `fix/`) and conventional commits; release automation depends on that history.
-- If you discover recurring structural debt that should survive the current task, record it in `docs/refactor.md`.
+- Use branches with a conventional type prefix (`feat/`, `fix/`, `docs/`, `chore/`, `refactor/`) and conventional commits; release automation depends on the commit history.
+- Deferred structural work lives in GitHub issues labelled `refactor`. File debt found outside the current task there, naming the files and the problem, instead of folding it into the change.
 
 ## Verification
 - Run the narrowest relevant script from `package.json` for the area you touched.
@@ -90,7 +96,7 @@ Use this file as the entry point. Do not bulk-read `docs/` unless one of the rou
 - For active work, constraints, and maintainer-review notes, read `docs/progress.md`.
 - For release automation details, read `docs/WORKFLOW_SETUP.md`.
 - For private ComfyUI support bundles and fixture intake, read `docs/comfyui-support-workflow.md`.
-- For deferred structural cleanup, read `docs/refactor.md` if present.
+- For deferred structural cleanup, read the open issues labelled `refactor` (`gh issue list --label refactor`).
 - For UI color roles and light/dark theme conventions, read `docs/design-system.md`.
 - For user-facing manual coverage, start at `docs/manual/index.md`.
 

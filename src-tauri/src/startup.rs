@@ -10,7 +10,10 @@ use std::{
 };
 
 const MAX_LAUNCH_IDS: usize = 8;
-const MAX_EVENTS_PER_LAUNCH: usize = 256;
+/// Ordinary startup events kept per launch. A cold owner switch logs several hundred (#552).
+pub(crate) const MAX_EVENTS_PER_LAUNCH: usize = 2048;
+/// Repair reports kept per launch: the startup repair and later owner switches, in arrival order.
+pub(crate) const MAX_REPAIR_REPORTS: usize = 8;
 const MAX_DIAGNOSTIC_TIME_MS: u64 = 24 * 60 * 60 * 1_000;
 const MAX_REPAIR_COUNT: u64 = 1_000_000_000;
 
@@ -58,6 +61,9 @@ pub enum StartupPhase {
     Ready,
     ThumbnailMaintenance,
     MetadataMaintenance,
+    // The facet cache refresh after a metadata refresh updated images. It holds the facet
+    // build lock, so an owner switch can queue behind it (#578).
+    MetadataFacetRefresh,
     OwnerRepairDecision,
     OwnerRepairStage,
     OwnerRepairReport,
@@ -372,8 +378,16 @@ impl StartupState {
                 StartupPhase::OwnerRepairStage => {
                     format!("{:?}:{:?}", event.phase, event.repair_stage)
                 }
-                StartupPhase::OwnerRepairDecision | StartupPhase::OwnerRepairReport => {
-                    format!("{:?}", event.phase)
+                StartupPhase::OwnerRepairDecision => format!("{:?}", event.phase),
+                StartupPhase::OwnerRepairReport => {
+                    let taken = repair_events
+                        .iter()
+                        .filter(|key| key.starts_with("OwnerRepairReport"))
+                        .count();
+                    if taken >= MAX_REPAIR_REPORTS {
+                        return Err("Startup repair report limit reached".to_string());
+                    }
+                    format!("OwnerRepairReport:{taken}")
                 }
                 _ => unreachable!("repair phase was checked"),
             };
@@ -418,6 +432,39 @@ impl StartupState {
         *event_count += 1;
         Ok(())
     }
+}
+
+const FRONTEND_ERROR_MAX_CHARS: usize = 4096;
+
+fn truncate_frontend_message(message: &str) -> &str {
+    match message.char_indices().nth(FRONTEND_ERROR_MAX_CHARS) {
+        Some((end, _)) => &message[..end],
+        None => message,
+    }
+}
+
+/// Writes one webview-reported failure (an unhandled promise rejection) to the app log file.
+/// The text is capped so the webview cannot write unbounded data.
+#[tauri::command(rename_all = "camelCase")]
+#[specta::specta]
+pub fn log_frontend_error(message: String) {
+    log::error!(
+        "frontend: unhandled promise rejection: {}",
+        truncate_frontend_message(&message)
+    );
+}
+
+fn frontend_warning_line(message: &str) -> String {
+    format!("frontend: {}", truncate_frontend_message(message))
+}
+
+/// Writes one webview-reported warning (such as a Live Watch import that failed) to the app
+/// log file at WARN. The caller keeps file paths and prompts out of the text; it is capped
+/// like `log_frontend_error`.
+#[tauri::command(rename_all = "camelCase")]
+#[specta::specta]
+pub fn log_frontend_warning(message: String) {
+    log::warn!("{}", frontend_warning_line(&message));
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -630,29 +677,147 @@ fn validate_diagnostic_time(field: &str, value: u64) -> Result<(), String> {
     Ok(())
 }
 
-fn schedule_automatic_backup(app: tauri::AppHandle, process_started: Instant) {
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(120)).await;
-        let backup_started = Instant::now();
-        log_backup_event("start", "started", Duration::ZERO, process_started);
+const AUTOMATIC_BACKUP_DELAY: Duration = Duration::from_secs(120);
+/// The longest the automatic backup waits for owner-cache work, so a pause flag that never
+/// clears cannot turn automatic backups off. Builds take minutes (#584).
+const AUTOMATIC_BACKUP_HOLD_CAP: Duration = Duration::from_secs(30 * 60);
+const AUTOMATIC_BACKUP_HOLD_POLL: Duration = Duration::from_secs(1);
 
-        let outcome = match crate::db::backup::check_and_run_autobackup(app).await {
-            Ok(Some(_)) => "created",
-            Ok(None) => "skipped",
-            Err(_) => "failed",
-        };
-        log_backup_event("end", outcome, backup_started.elapsed(), process_started);
+fn schedule_automatic_backup(app: tauri::AppHandle, process_started: Instant) {
+    use tauri::Manager;
+    // Set while an InvokeAI owner-cache build or repair runs; the backup's full database copy
+    // slowed a cold build several-fold when the two overlapped (#584).
+    let owner_cache_busy = app
+        .state::<crate::db::reparse::ReparseState>()
+        .is_paused
+        .clone();
+    tauri::async_runtime::spawn(async move {
+        hold_then_run_backup(
+            AUTOMATIC_BACKUP_DELAY,
+            &owner_cache_busy,
+            AUTOMATIC_BACKUP_HOLD_CAP,
+            AUTOMATIC_BACKUP_HOLD_POLL,
+            process_started,
+            |attempt, stoppable| {
+                let app = app.clone();
+                let stop = stoppable.then(|| owner_cache_busy.clone());
+                async move {
+                    let backup_started = Instant::now();
+                    let phase = if attempt == 1 { "start" } else { "resumed" };
+                    log_backup_event(phase, "started", Duration::ZERO, process_started, attempt);
+
+                    use crate::db::backup::{run_automatic_backup, AutoBackupOutcome};
+                    let outcome = match run_automatic_backup(app, stop).await {
+                        Ok(AutoBackupOutcome::Stopped) => {
+                            log_backup_event(
+                                "interrupted",
+                                "paused",
+                                backup_started.elapsed(),
+                                process_started,
+                                attempt,
+                            );
+                            return BackupRun::Stopped;
+                        }
+                        Ok(AutoBackupOutcome::Created(_)) => "created",
+                        Ok(AutoBackupOutcome::NotDue) => "skipped",
+                        Err(_) => "failed",
+                    };
+                    log_backup_event(
+                        "end",
+                        outcome,
+                        backup_started.elapsed(),
+                        process_started,
+                        attempt,
+                    );
+                    BackupRun::Finished
+                }
+            },
+        )
+        .await;
     });
 }
 
-fn log_backup_event(phase: &str, outcome: &str, duration: Duration, process_started: Instant) {
-    let event = serde_json::json!({
+/// How one attempt of the automatic backup ended.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BackupRun {
+    /// Created, not due, or failed: the automatic backup is over for this process.
+    Finished,
+    /// A pause stopped the copy and its partial file was deleted: try again once it clears.
+    Stopped,
+}
+
+/// Waits `delay`, then holds while `hold` is set, then runs `backup(attempt, stoppable)`. An
+/// attempt stopped by a later hold goes back to holding and starts again from the beginning
+/// once the hold clears (#587). Holding ends at a deadline `cap` after the first hold or stop;
+/// from then on attempts are not stoppable, so a hold that never clears, or keeps coming back,
+/// cannot turn automatic backups off. The hold opens nothing and a stopped copy deletes its
+/// partial file, so an exit leaves no backup and the next launch's 24 h check runs it.
+async fn hold_then_run_backup<F, Fut>(
+    delay: Duration,
+    hold: &AtomicBool,
+    cap: Duration,
+    poll: Duration,
+    process_started: Instant,
+    mut backup: F,
+) where
+    F: FnMut(u32, bool) -> Fut,
+    Fut: std::future::Future<Output = BackupRun>,
+{
+    tokio::time::sleep(delay).await;
+    let mut deadline: Option<Instant> = None;
+    let mut attempt = 0;
+    loop {
+        if hold.load(Ordering::SeqCst) {
+            let held_since = Instant::now();
+            let until = *deadline.get_or_insert(held_since + cap);
+            log_backup_event("held", "waiting", Duration::ZERO, process_started, attempt);
+            let reason = loop {
+                if !hold.load(Ordering::SeqCst) {
+                    break "cleared";
+                }
+                let now = Instant::now();
+                if now >= until {
+                    break "cap";
+                }
+                tokio::time::sleep(poll.min(until - now)).await;
+            };
+            log_backup_event(
+                "released",
+                reason,
+                held_since.elapsed(),
+                process_started,
+                attempt,
+            );
+        }
+        attempt += 1;
+        let stoppable = deadline.is_none_or(|until| Instant::now() < until);
+        match backup(attempt, stoppable).await {
+            BackupRun::Finished => return,
+            BackupRun::Stopped => {
+                deadline.get_or_insert(Instant::now() + cap);
+            }
+        }
+    }
+}
+
+fn log_backup_event(
+    phase: &str,
+    outcome: &str,
+    duration: Duration,
+    process_started: Instant,
+    attempt: u32,
+) {
+    let mut event = serde_json::json!({
         "event": "startup_backup",
         "phase": phase,
         "outcome": outcome,
         "durationMs": duration_ms(duration),
         "processElapsedMs": elapsed_ms(process_started),
     });
+    // Attempts are counted from 1; a hold before the first attempt has none.
+    if attempt > 0 {
+        event["attempt"] = attempt.into();
+    }
     log::info!("[Backup] {event}");
 }
 
@@ -666,8 +831,35 @@ fn duration_ms(duration: Duration) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{validate_diagnostic, StartupDiagnosticEvent, StartupState};
-    use std::time::Instant;
+    use super::{
+        frontend_warning_line, hold_then_run_backup, truncate_frontend_message,
+        validate_diagnostic, BackupRun, StartupDiagnosticEvent, StartupState,
+        AUTOMATIC_BACKUP_DELAY, AUTOMATIC_BACKUP_HOLD_CAP, FRONTEND_ERROR_MAX_CHARS,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn frontend_error_message_is_capped_on_a_char_boundary() {
+        let short = "short";
+        assert_eq!(truncate_frontend_message(short), short);
+        let long = "é".repeat(FRONTEND_ERROR_MAX_CHARS + 10);
+        let capped = truncate_frontend_message(&long);
+        assert_eq!(capped.chars().count(), FRONTEND_ERROR_MAX_CHARS);
+        assert!(long.starts_with(capped));
+    }
+
+    #[test]
+    fn frontend_warning_line_is_prefixed_and_capped() {
+        assert_eq!(frontend_warning_line("Live Watch"), "frontend: Live Watch");
+        let long = "é".repeat(FRONTEND_ERROR_MAX_CHARS + 10);
+        let line = frontend_warning_line(&long);
+        assert_eq!(
+            line.chars().count(),
+            "frontend: ".len() + FRONTEND_ERROR_MAX_CHARS
+        );
+    }
 
     fn repair_decision() -> serde_json::Value {
         serde_json::json!({
@@ -810,8 +1002,12 @@ mod tests {
         let event: StartupDiagnosticEvent = serde_json::from_value(overflow).unwrap();
         assert!(validate_diagnostic(&event).is_err());
 
+        // Each repair (the startup one, then owner switches after ready) reports once, in arrival
+        // order; the ninth report of a launch is refused so a long session cannot grow the journal.
         let state = StartupState::new(Instant::now());
-        state.record_diagnostic(&event_from(&payload)).unwrap();
+        for _ in 0..super::MAX_REPAIR_REPORTS {
+            state.record_diagnostic(&event_from(&payload)).unwrap();
+        }
         let mut failed = payload;
         failed["status"] = serde_json::json!("failed");
         failed["repairReport"]["status"] = serde_json::json!("failed");
@@ -887,5 +1083,259 @@ mod tests {
 
         assert!(!state.complete_and_claim_backup(true));
         assert!(!state.is_backup_scheduled());
+    }
+
+    /// Runs the automatic-backup schedule on its own thread and returns when the backup started.
+    fn spawn_backup_schedule(
+        delay: Duration,
+        hold: Arc<AtomicBool>,
+        cap: Duration,
+    ) -> (Arc<Mutex<Option<Instant>>>, std::thread::JoinHandle<()>) {
+        let (attempts, handle) =
+            spawn_backup_attempts(delay, hold, cap, |_, _, _| BackupRun::Finished);
+        let started_at = Arc::new(Mutex::new(None));
+        let record = started_at.clone();
+        let handle = std::thread::spawn(move || {
+            handle.join().unwrap();
+            *record.lock().unwrap() = attempts.lock().unwrap().first().map(|a| a.started);
+        });
+        (started_at, handle)
+    }
+
+    struct Attempt {
+        started: Instant,
+        number: u32,
+        stoppable: bool,
+    }
+
+    /// Runs the schedule on its own thread with a fake copy, `run(attempt, stoppable, hold)`,
+    /// and records every attempt.
+    fn spawn_backup_attempts(
+        delay: Duration,
+        hold: Arc<AtomicBool>,
+        cap: Duration,
+        mut run: impl FnMut(u32, bool, &AtomicBool) -> BackupRun + Send + 'static,
+    ) -> (Arc<Mutex<Vec<Attempt>>>, std::thread::JoinHandle<()>) {
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let record = attempts.clone();
+        let handle = std::thread::spawn(move || {
+            let copy_hold = hold.clone();
+            tauri::async_runtime::block_on(hold_then_run_backup(
+                delay,
+                &hold,
+                cap,
+                Duration::from_millis(10),
+                Instant::now(),
+                |number, stoppable| {
+                    record.lock().unwrap().push(Attempt {
+                        started: Instant::now(),
+                        number,
+                        stoppable,
+                    });
+                    let outcome = run(number, stoppable, &copy_hold);
+                    async move { outcome }
+                },
+            ));
+        });
+        (attempts, handle)
+    }
+
+    /// A fake copy that an owner-cache build starts during: the first attempt sets the pause
+    /// flag mid-copy, and like the real copy, any stoppable attempt ends while the flag is set.
+    fn copy_interrupted_by_a_build(number: u32, stoppable: bool, hold: &AtomicBool) -> BackupRun {
+        if number == 1 {
+            hold.store(true, Ordering::SeqCst);
+        }
+        if stoppable && hold.load(Ordering::SeqCst) {
+            BackupRun::Stopped
+        } else {
+            BackupRun::Finished
+        }
+    }
+
+    // An owner-cache build that started during the copy ran several times slower (#587): the
+    // copy stops, waits while the build runs, then starts again and finishes once.
+    #[test]
+    fn a_backup_stopped_by_a_build_waits_for_it_and_then_runs_once_more() {
+        let hold = Arc::new(AtomicBool::new(false));
+        let (attempts, schedule) = spawn_backup_attempts(
+            Duration::from_millis(20),
+            hold.clone(),
+            Duration::from_secs(60),
+            copy_interrupted_by_a_build,
+        );
+
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            attempts.lock().unwrap().len(),
+            1,
+            "the backup tried again while the build was running"
+        );
+
+        let cleared = Instant::now();
+        hold.store(false, Ordering::SeqCst);
+        schedule.join().unwrap();
+        let attempts = attempts.lock().unwrap();
+        assert_eq!(attempts.len(), 2, "exactly one retry");
+        assert_eq!(attempts[1].number, 2);
+        assert!(attempts[1].started >= cleared);
+        assert!(attempts.iter().all(|a| a.stoppable));
+    }
+
+    // A pause that never clears must not turn automatic backups off: the hold after a stop ends
+    // at the cap, and the attempt after it cannot be stopped again, so it finishes.
+    #[test]
+    fn after_a_stop_a_pause_that_never_clears_releases_at_the_cap_and_the_copy_finishes() {
+        let cap = Duration::from_millis(300);
+        let scheduled = Instant::now();
+        let (attempts, schedule) = spawn_backup_attempts(
+            Duration::from_millis(20),
+            Arc::new(AtomicBool::new(false)),
+            cap,
+            copy_interrupted_by_a_build,
+        );
+        let deadline = scheduled + cap + Duration::from_secs(5);
+        while !schedule.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "the cap did not release the backup"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        schedule.join().unwrap();
+
+        let attempts = attempts.lock().unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert!(attempts[0].stoppable);
+        assert!(
+            !attempts[1].stoppable,
+            "the attempt after the cap was stoppable"
+        );
+        let held = attempts[1].started - attempts[0].started;
+        assert!(held >= cap, "released before the cap: {held:?}");
+        assert!(
+            held < cap + Duration::from_secs(2),
+            "held past the cap: {held:?}"
+        );
+    }
+
+    // The cap counts from the first hold, not from each one: a pause that keeps coming back
+    // after every retry still ends with a finished backup within the cap.
+    #[test]
+    fn the_cap_counts_from_the_first_hold_across_retries() {
+        let cap = Duration::from_millis(400);
+        let hold = Arc::new(AtomicBool::new(true));
+        let flapping = hold.clone();
+        // Clears the pause shortly after each hold starts, and sets it again on every copy.
+        std::thread::spawn(move || {
+            for _ in 0..200 {
+                std::thread::sleep(Duration::from_millis(30));
+                flapping.store(false, Ordering::SeqCst);
+            }
+        });
+        let (attempts, schedule) =
+            spawn_backup_attempts(Duration::ZERO, hold, cap, |_, stoppable, hold| {
+                hold.store(true, Ordering::SeqCst);
+                if stoppable {
+                    BackupRun::Stopped
+                } else {
+                    BackupRun::Finished
+                }
+            });
+        let deadline = Instant::now() + cap + Duration::from_secs(5);
+        while !schedule.is_finished() {
+            assert!(Instant::now() < deadline, "the retries never ended");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        schedule.join().unwrap();
+        let attempts = attempts.lock().unwrap();
+        assert!(attempts.len() >= 2);
+        assert!(!attempts.last().unwrap().stoppable);
+        assert_eq!(attempts.iter().filter(|a| !a.stoppable).count(), 1);
+    }
+
+    // The backup copies the whole library database. Started during a cold owner-cache build, it
+    // made the build take 219 s instead of about 35 s (#584), so a due backup waits for it.
+    #[test]
+    fn a_due_backup_waits_while_owner_cache_work_runs_and_starts_once_it_clears() {
+        let hold = Arc::new(AtomicBool::new(true));
+        let (started_at, schedule) = spawn_backup_schedule(
+            Duration::from_millis(20),
+            hold.clone(),
+            Duration::from_secs(60),
+        );
+
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            started_at.lock().unwrap().is_none(),
+            "the backup started during the hold"
+        );
+
+        let cleared = Instant::now();
+        hold.store(false, Ordering::SeqCst);
+        schedule.join().unwrap();
+        let started = started_at
+            .lock()
+            .unwrap()
+            .expect("the backup ran once the hold cleared");
+        assert!(started >= cleared);
+    }
+
+    // With no owner-cache work, the backup keeps its timing: it starts after the startup delay.
+    #[test]
+    fn with_no_hold_the_backup_starts_right_after_the_startup_delay() {
+        assert_eq!(AUTOMATIC_BACKUP_DELAY, Duration::from_secs(120));
+        let delay = Duration::from_millis(200);
+        let scheduled = Instant::now();
+        let (started_at, schedule) = spawn_backup_schedule(
+            delay,
+            Arc::new(AtomicBool::new(false)),
+            Duration::from_secs(60),
+        );
+        schedule.join().unwrap();
+        let waited = started_at.lock().unwrap().expect("the backup ran") - scheduled;
+        assert!(
+            waited >= delay,
+            "the backup started before the delay: {waited:?}"
+        );
+        assert!(
+            waited < delay + Duration::from_secs(2),
+            "the backup was held: {waited:?}"
+        );
+    }
+
+    // A pause flag that never clears must not turn automatic backups off: they are the user's
+    // recovery copy, so the hold gives up at its cap.
+    #[test]
+    fn a_hold_that_never_clears_releases_the_backup_at_the_cap() {
+        assert_eq!(AUTOMATIC_BACKUP_HOLD_CAP, Duration::from_secs(30 * 60));
+        // The cap counts from the start of the hold, after the startup delay.
+        let delay = Duration::from_millis(200);
+        let cap = Duration::from_millis(300);
+        let scheduled = Instant::now();
+        let (started_at, schedule) =
+            spawn_backup_schedule(delay, Arc::new(AtomicBool::new(true)), cap);
+        let deadline = scheduled + delay + cap + Duration::from_secs(5);
+        while !schedule.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "the cap did not release the backup"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        schedule.join().unwrap();
+        let waited = started_at
+            .lock()
+            .unwrap()
+            .expect("the backup ran at the cap")
+            - scheduled;
+        assert!(
+            waited >= delay + cap,
+            "the backup started before the delay plus the cap: {waited:?}"
+        );
+        assert!(
+            waited < delay + cap + Duration::from_secs(2),
+            "the cap did not release it: {waited:?}"
+        );
     }
 }

@@ -5,26 +5,27 @@ import { fireEvent, render, screen } from '../../../../test/testUtils';
 import type { AIImage } from '../../../../types';
 import { MetadataRawInspector } from './MetadataRawInspector';
 
-const imageFixture = (metadata: Record<string, unknown>): AIImage => ({
-    id: 'image',
-    filename: 'image.png',
-    url: '',
-    thumbnailUrl: '',
-    timestamp: 1,
-    width: 100,
-    height: 100,
-    isFavorite: false,
-    metadata: {
-        tool: 'Unknown',
-        model: 'Model',
-        steps: 20,
-        cfg: 7,
-        sampler: 'Euler',
-        positivePrompt: 'portrait',
-        negativePrompt: '',
-        ...metadata
-    }
-} as AIImage);
+const imageFixture = (metadata: Record<string, unknown>): AIImage =>
+    ({
+        id: 'image',
+        filename: 'image.png',
+        url: '',
+        thumbnailUrl: '',
+        timestamp: 1,
+        width: 100,
+        height: 100,
+        isFavorite: false,
+        metadata: {
+            tool: 'Unknown',
+            model: 'Model',
+            steps: 20,
+            cfg: 7,
+            sampler: 'Euler',
+            positivePrompt: 'portrait',
+            negativePrompt: '',
+            ...metadata,
+        },
+    }) as AIImage;
 
 describe('MetadataRawInspector', () => {
     beforeEach(() => {
@@ -49,10 +50,14 @@ describe('MetadataRawInspector', () => {
     });
 
     it('switches between raw source and valid formatted workflow JSON', () => {
-        render(<MetadataRawInspector image={imageFixture({
-            rawParameters: 'steps=20',
-            workflowJson: '{"nodes":[1,2]}'
-        })} />);
+        render(
+            <MetadataRawInspector
+                image={imageFixture({
+                    rawParameters: 'steps=20',
+                    workflowJson: '{"nodes":[1,2]}',
+                })}
+            />
+        );
         fireEvent.click(screen.getByRole('button', { name: /view internal metadata/i }));
 
         fireEvent.click(screen.getByRole('button', { name: 'Text' }));
@@ -79,6 +84,34 @@ describe('MetadataRawInspector', () => {
         expect(screen.getByText('{broken json')).toBeTruthy();
         fireEvent.click(screen.getByRole('button', { name: 'Copy workflow JSON' }));
         expect(navigator.clipboard.writeText).toHaveBeenCalledWith('{broken json');
+    });
+
+    it('falls back to the parsed view, never committing the raw source, when the next image has no workflow JSON', () => {
+        const withWorkflow = imageFixture({ rawParameters: 'steps=20', workflowJson: '{"nodes":[1,2]}' });
+        const withoutWorkflow = imageFixture({ rawParameters: 'steps=20' });
+        const copyLabelPerCommit: (string | null | undefined)[] = [];
+        const ui = (value: AIImage) => (
+            <React.Profiler
+                id="raw-inspector"
+                onRender={() => copyLabelPerCommit.push(document.querySelector('button[aria-label^="Copy "]')?.getAttribute('aria-label'))}
+            >
+                <MetadataRawInspector image={value} />
+            </React.Profiler>
+        );
+        const { rerender } = render(ui(withWorkflow));
+        fireEvent.click(screen.getByRole('button', { name: /view internal metadata/i }));
+        fireEvent.click(screen.getByRole('button', { name: 'JSON' }));
+        expect(screen.getByText(/"nodes": \[/)).toBeTruthy();
+
+        copyLabelPerCommit.length = 0;
+        rerender(ui(withoutWorkflow));
+
+        expect(screen.queryByRole('button', { name: 'JSON' })).toBeNull();
+        expect(screen.getByRole('button', { name: 'Parsed' }).className).toContain('bg-sage-100');
+        expect(screen.getByText(/"model": "Model"/)).toBeTruthy();
+        expect(screen.getByRole('button', { name: 'Copy parsed metadata' })).toBeTruthy();
+        expect(copyLabelPerCommit.length).toBeGreaterThan(0);
+        expect(copyLabelPerCommit.every((label) => label === 'Copy parsed metadata')).toBe(true);
     });
 
     it('falls back when raw source and workflow JSON are absent', () => {

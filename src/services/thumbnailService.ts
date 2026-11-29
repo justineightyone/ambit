@@ -7,7 +7,8 @@ import { getDb } from './db/connection';
 import { getUnoptimizedImagesCount, getUnoptimizedImageEntries } from './db/maintenanceRepo';
 import type { UnoptimizedImageCursor } from './db/maintenanceRepo';
 import { updateThumbnailPathsBatch } from './db/imageRepo';
-import { normalizePath } from '../utils/pathUtils';
+import { isPathWithinDirectory, normalizePath } from '../utils/pathUtils';
+import { libraryPathsExist } from './assetScope';
 import { commands, type ThumbnailRepairBatchResult } from '../bindings';
 import { unwrap } from '../utils/spectaUtils';
 import { useSettingsStore } from '../stores/settingsStore';
@@ -25,30 +26,30 @@ const repairThumbnailBatch = async (
     operationId: number,
     ids: string[],
     thumbnailDir: string,
-    force: boolean,
+    force: boolean
 ): Promise<ThumbnailRepairBatchResult | null> => {
     if (ids.length === 0) return null;
 
-    const sourceRoots = useSettingsStore.getState().settings.monitoredFolders
-        .filter(folder => folder.isActive)
-        .map(folder => folder.path);
-    return await unwrap(commands.repairThumbnailBatch({
-        operationId,
-        ids,
-        thumbnailDir,
-        sourceRoots,
-        force,
-        respectBackoff: false,
-    }));
+    const sourceRoots = useSettingsStore
+        .getState()
+        .settings.monitoredFolders.filter((folder) => folder.isActive)
+        .map((folder) => folder.path);
+    return await unwrap(
+        commands.repairThumbnailBatch({
+            operationId,
+            ids,
+            thumbnailDir,
+            sourceRoots,
+            force,
+            respectBackoff: false,
+        })
+    );
 };
 
-const withThumbnailRepairOperation = async <T>(
-    signal: AbortSignal | undefined,
-    work: (operationId: number) => Promise<T>
-): Promise<T> => {
+const withThumbnailRepairOperation = async <T>(signal: AbortSignal | undefined, work: (operationId: number) => Promise<T>): Promise<T> => {
     const operationId = await unwrap(commands.beginThumbnailRepairOperation(thumbnailRepairOwnerId));
     const requestCancellation = () => {
-        void commands.cancelThumbnailOptimizationJob(operationId).catch(error => {
+        void commands.cancelThumbnailOptimizationJob(operationId).catch((error) => {
             console.error('[Thumb] Failed to request thumbnail repair cancellation', error);
         });
     };
@@ -64,6 +65,7 @@ const withThumbnailRepairOperation = async <T>(
         try {
             await unwrap(commands.finishThumbnailRepairOperation(operationId));
         } catch (finishError) {
+            // eslint-disable-next-line no-unsafe-finally -- when work succeeded, a failed release must surface to the caller; when work failed, the original error is kept and this one is only logged
             if (operationError === undefined) throw finishError;
             console.error('[Thumb] Failed to release thumbnail repair operation', finishError);
         }
@@ -78,7 +80,7 @@ export const getThumbnailDir = async (): Promise<string | undefined> => {
         cachedThumbnailDir = thumbPath;
         return thumbPath;
     } catch (e) {
-        console.error("Failed to resolve thumbnail dir", e);
+        console.error('Failed to resolve thumbnail dir', e);
         return undefined;
     }
 };
@@ -104,7 +106,7 @@ export const generateSingleThumbnail = async (imagePath: string): Promise<string
     try {
         const thumbDir = await getThumbnailDir();
         if (!thumbDir) {
-            console.warn("[Thumb] No thumbnail dir resolved");
+            console.warn('[Thumb] No thumbnail dir resolved');
             return null;
         }
 
@@ -132,12 +134,12 @@ export const regenerateThumbnailsForImages = async (
     if (!thumbDir || candidates.length === 0) return [];
     if (signal?.aborted) return [];
 
-    return withThumbnailRepairOperation(signal, async operationId => {
+    return withThumbnailRepairOperation(signal, async (operationId) => {
         let processed = 0;
         const total = candidates.length;
         const updates: AIImage[] = [];
         const BATCH_SIZE = 100;
-        const candidatesById = new Map(candidates.map(candidate => [candidate.id, candidate]));
+        const candidatesById = new Map(candidates.map((candidate) => [candidate.id, candidate]));
 
         // Process in batches
         for (let i = 0; i < total; i += BATCH_SIZE) {
@@ -148,11 +150,11 @@ export const regenerateThumbnailsForImages = async (
             }
 
             const batch = candidates.slice(i, i + BATCH_SIZE);
-            const ids = batch.map(img => img.id);
+            const ids = batch.map((img) => img.id);
 
             const result = await repairThumbnailBatch(operationId, ids, thumbDir, true);
             if (!result) break;
-            result.updates.forEach(update => {
+            result.updates.forEach((update) => {
                 const candidate = candidatesById.get(update.id);
                 if (candidate) {
                     updates.push({ ...candidate, thumbnailUrl: update.thumbnailPath });
@@ -186,7 +188,7 @@ export const regenerateAllUnoptimized = async (
     if (!thumbDir) return 0;
     if (signal?.aborted) return 0;
 
-    return withThumbnailRepairOperation(signal, async operationId => {
+    return withThumbnailRepairOperation(signal, async (operationId) => {
         // Count and page while one native owner excludes Smart repairs.
         const total = await getUnoptimizedImagesCount(whereClause, params, includeUpgradeable);
         if (total === 0) return 0;
@@ -216,7 +218,7 @@ export const regenerateAllUnoptimized = async (
                 if (signal?.aborted) break;
 
                 const batchEntries = entries.slice(i, i + BATCH_SIZE);
-                const batchIds = batchEntries.map(e => e.id);
+                const batchIds = batchEntries.map((e) => e.id);
 
                 const result = await repairThumbnailBatch(operationId, batchIds, thumbDir, false);
                 if (!result) break;
@@ -295,9 +297,7 @@ export const cleanupOrphanThumbnails = async (): Promise<number> => {
  * @param onProgress Optional progress callback
  * @returns Number of thumbnails synced
  */
-export const syncExistingThumbnailsToDB = async (
-    onProgress?: (current: number, total: number) => void
-): Promise<number> => {
+export const syncExistingThumbnailsToDB = async (onProgress?: (current: number, total: number) => void): Promise<number> => {
     const thumbDir = await getThumbnailDir();
     if (!thumbDir) return 0;
 
@@ -318,7 +318,7 @@ export const syncExistingThumbnailsToDB = async (
     console.log(`[Thumb] Syncing ${rows.length} images without thumbnail paths...`);
 
     // Build fake AIImage objects with just enough data for regeneration
-    const candidates = rows.map(row => ({
+    const candidates = rows.map((row) => ({
         id: row.id,
         url: convertFileSrc(normalizePath(row.id)),
         thumbnailUrl: convertFileSrc(normalizePath(row.id)), // Same as url triggers regen
@@ -332,7 +332,7 @@ export const syncExistingThumbnailsToDB = async (
 
     for (let i = 0; i < candidates.length; i += BATCH_SIZE) {
         const batch = candidates.slice(i, i + BATCH_SIZE);
-        const paths = batch.map(img => img.id);
+        const paths = batch.map((img) => img.id);
 
         try {
             // Fast-scan with skipThumbnail=false - Rust will skip existing files
@@ -387,40 +387,63 @@ export const pruneBrokenThumbnails = async (): Promise<number> => {
     let brokenCount = 0;
     const brokenIds: string[] = [];
 
-    // Check availability
-    // Optimization: We could use Rust for bulk verify if this is too slow,
-    // but for <100k items checking file existence is reasonably fast in parallel chunks or even sequentially.
-    // Let's do parallel chunks of 50.
+    // Check availability in parallel chunks of 50. Thumbnails Ambit made live in
+    // AppLocalData, which the webview may check itself. InvokeAI's own thumbnails
+    // live under the InvokeAI root, which only Rust may check (#415).
     const CHUNK_SIZE = 50;
+    const appLocalData = normalizePath(await appLocalDataDir());
 
     for (let i = 0; i < rows.length; i += CHUNK_SIZE) {
         const chunk = rows.slice(i, i + CHUNK_SIZE);
-        await Promise.all(chunk.map(async (row) => {
-            // If it's a web URL, skip check
-            if (row.thumbnail_path.startsWith('http')) return;
+        const checkPaths = await Promise.all(
+            chunk.map(async (row) => {
+                // If it's a web URL, skip check
+                if (row.thumbnail_path.startsWith('http')) return null;
 
-            // If it's a full absolute path, check it.
-            // If it's a filename only (legacy), join with thumbDir
-            // Newer entries store full absolute path.
-            let checkPath = normalizePath(row.thumbnail_path);
+                // If it's a full absolute path, check it.
+                // If it's a filename only (legacy), join with thumbDir
+                // Newer entries store full absolute path.
+                const checkPath = normalizePath(row.thumbnail_path);
 
-            // Heuristic for old relative paths (unlikely in new versions but safe to keep)
-            if (!checkPath.includes('/') && !checkPath.includes('\\')) {
-                checkPath = await join(thumbDir, checkPath);
-            }
+                // Heuristic for old relative paths (unlikely in new versions but safe to keep)
+                if (!checkPath.includes('/') && !checkPath.includes('\\')) {
+                    return join(thumbDir, checkPath);
+                }
+                return checkPath;
+            })
+        );
 
-            try {
-                const doesExist = await exists(checkPath);
-                if (!doesExist) {
+        const libraryPaths = checkPaths.filter((path): path is string => path !== null && !isPathWithinDirectory(path, appLocalData));
+        const libraryPresence = new Map<string, boolean | null>();
+        try {
+            const present = await libraryPathsExist(libraryPaths);
+            libraryPaths.forEach((path, index) => libraryPresence.set(path, present[index] ?? null));
+        } catch (e) {
+            console.warn('[Thumb] Failed to check library thumbnails', e);
+        }
+
+        await Promise.all(
+            chunk.map(async (row, index) => {
+                const checkPath = checkPaths[index];
+                if (checkPath === null) return;
+
+                // A path Ambit may not check (`null`) counts as present, as a failed check does.
+                let doesExist: boolean | null = null;
+                if (!isPathWithinDirectory(checkPath, appLocalData)) {
+                    doesExist = libraryPresence.get(checkPath) ?? null;
+                } else {
+                    try {
+                        doesExist = await exists(checkPath);
+                    } catch (e) {
+                        console.warn(`[Thumb] Failed to check existence of ${checkPath}`, e);
+                    }
+                }
+                if (doesExist === false) {
                     brokenIds.push(row.id);
                     brokenCount++;
                 }
-            } catch (e) {
-                // If checking fails, assume available or transient error?
-                // Safest to assume NOT available if 'exists' throws for file system errors
-                console.warn(`[Thumb] Failed to check existence of ${checkPath}`, e);
-            }
-        }));
+            })
+        );
     }
 
     if (brokenCount > 0) {
@@ -432,7 +455,7 @@ export const pruneBrokenThumbnails = async (): Promise<number> => {
             const batch = brokenIds.slice(i, i + BATCH_SIZE);
             const placeholders = batch.map(() => '?').join(',');
             await db.execute(
-                `UPDATE images SET thumbnail_path = NULL, micro_thumbnail = NULL, thumbnail_source = NULL WHERE id IN (${placeholders}) AND id IN (SELECT id FROM scoped_images WHERE invoke_scope_hidden = 0)`,
+                `UPDATE images SET thumbnail_path = NULL, micro_thumbnail = NULL, thumbnail_source = NULL WHERE id IN (${placeholders}) AND EXISTS (SELECT 1 FROM scoped_images AS scoped WHERE scoped.id = images.id AND scoped.invoke_scope_hidden = 0)`,
                 batch
             );
         }

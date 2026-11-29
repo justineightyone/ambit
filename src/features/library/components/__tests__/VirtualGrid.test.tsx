@@ -9,19 +9,21 @@ interface TestItem {
 }
 
 const createMatchMedia = () =>
-    vi.fn((query: string): MediaQueryList => ({
-        matches: false,
-        media: query,
-        onchange: null,
-        addEventListener: vi.fn(),
-        removeEventListener: vi.fn(),
-        addListener: vi.fn(),
-        removeListener: vi.fn(),
-        dispatchEvent: vi.fn()
-    } as unknown as MediaQueryList));
+    vi.fn(
+        (query: string): MediaQueryList =>
+            ({
+                matches: false,
+                media: query,
+                onchange: null,
+                addEventListener: vi.fn(),
+                removeEventListener: vi.fn(),
+                addListener: vi.fn(),
+                removeListener: vi.fn(),
+                dispatchEvent: vi.fn(),
+            }) as unknown as MediaQueryList
+    );
 
-const createItems = (count: number): TestItem[] =>
-    Array.from({ length: count }, (_, index) => ({ id: `item-${index}` }));
+const createItems = (count: number): TestItem[] => Array.from({ length: count }, (_, index) => ({ id: `item-${index}` }));
 
 const createScrollContainer = (clientHeight = 600, scrollHeight = 10000) => {
     const container = document.createElement('div');
@@ -38,9 +40,9 @@ const createScrollContainer = (clientHeight = 600, scrollHeight = 10000) => {
             set: (value: number) => {
                 scrollTop = value;
             },
-            configurable: true
+            configurable: true,
         },
-        scrollTo: { value: scrollTo, configurable: true }
+        scrollTo: { value: scrollTo, configurable: true },
     });
 
     return { container, scrollTo };
@@ -55,20 +57,25 @@ const emitResize = (target: Element, width: number) => {
         throw new Error('ResizeObserver mock has not been initialized');
     }
 
-    resizeObserverCallback([{
-        target,
-        contentRect: {
-            x: 0,
-            y: 0,
-            width,
-            height: 600,
-            top: 0,
-            right: width,
-            bottom: 600,
-            left: 0,
-            toJSON: () => ({})
-        }
-    } as ResizeObserverEntry], resizeObserverInstance);
+    resizeObserverCallback(
+        [
+            {
+                target,
+                contentRect: {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height: 600,
+                    top: 0,
+                    right: width,
+                    bottom: 600,
+                    left: 0,
+                    toJSON: () => ({}),
+                },
+            } as ResizeObserverEntry,
+        ],
+        resizeObserverInstance
+    );
 };
 
 const renderItem = (item: TestItem, style: React.CSSProperties) => (
@@ -101,32 +108,33 @@ describe('VirtualGrid gallery motion', () => {
         resizeObserverCallback = null;
         resizeObserverInstance = null;
         vi.stubGlobal('matchMedia', createMatchMedia());
-        vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) =>
-            window.setTimeout(() => callback(performance.now()), 0)
-        );
+        vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => window.setTimeout(() => callback(performance.now()), 0));
         vi.stubGlobal('cancelAnimationFrame', (id: number) => window.clearTimeout(id));
-        vi.stubGlobal('ResizeObserver', class ResizeObserver {
-            private readonly callback: ResizeObserverCallback;
+        vi.stubGlobal(
+            'ResizeObserver',
+            class ResizeObserver {
+                private readonly callback: ResizeObserverCallback;
 
-            constructor(callback: ResizeObserverCallback) {
-                this.callback = callback;
-                resizeObserverCallback = callback;
-                resizeObserverInstance = this as unknown as ResizeObserver;
-            }
+                constructor(callback: ResizeObserverCallback) {
+                    this.callback = callback;
+                    resizeObserverCallback = callback;
+                    resizeObserverInstance = this as unknown as ResizeObserver;
+                }
 
-            observe(target: Element) {
-                observedResizeTarget = target;
-                emitResize(target, 400);
-            }
+                observe(target: Element) {
+                    observedResizeTarget = target;
+                    emitResize(target, 400);
+                }
 
-            unobserve() {
-                return undefined;
-            }
+                unobserve() {
+                    return undefined;
+                }
 
-            disconnect() {
-                return undefined;
+                disconnect() {
+                    return undefined;
+                }
             }
-        });
+        );
     });
 
     afterEach(() => {
@@ -421,7 +429,7 @@ describe('VirtualGrid gallery motion', () => {
         await waitFor(() => expect(firstEndReached).toHaveBeenCalledOnce());
 
         act(() => container.dispatchEvent(new Event('scroll')));
-        await new Promise(resolve => window.setTimeout(resolve, 10));
+        await new Promise((resolve) => window.setTimeout(resolve, 10));
         expect(firstEndReached).toHaveBeenCalledOnce();
 
         rerender(
@@ -488,12 +496,12 @@ describe('VirtualGrid gallery motion', () => {
         await waitFor(() => expect(screen.getByTestId('grid-item-item-5').style.transform).toContain('0px, 110px'));
         expect(screen.getByTestId('grid-item-item-5').style.transition).toContain('transform');
 
-        await new Promise(resolve => window.setTimeout(resolve, 40));
+        await new Promise((resolve) => window.setTimeout(resolve, 40));
         act(() => emitResize(observedResizeTarget as Element, Number.NaN));
-        await new Promise(resolve => window.setTimeout(resolve, 10));
-        await new Promise(resolve => window.setTimeout(resolve, 40));
+        await new Promise((resolve) => window.setTimeout(resolve, 10));
+        await new Promise((resolve) => window.setTimeout(resolve, 40));
         act(() => emitResize(observedResizeTarget as Element, 550));
-        await new Promise(resolve => window.setTimeout(resolve, 10));
+        await new Promise((resolve) => window.setTimeout(resolve, 10));
         expect(screen.getByTestId('grid-item-item-5').style.transform).toContain('0px, 110px');
     });
 
@@ -516,7 +524,7 @@ describe('VirtualGrid gallery motion', () => {
         act(() => resizeObserverCallback?.([], resizeObserverInstance as ResizeObserver));
         act(() => container.dispatchEvent(new Event('scroll')));
         act(() => container.dispatchEvent(new Event('scroll')));
-        await new Promise(resolve => window.setTimeout(resolve, 150));
+        await new Promise((resolve) => window.setTimeout(resolve, 150));
 
         expect(screen.getByTestId('grid-item-item-0')).toBeTruthy();
     });
@@ -525,11 +533,14 @@ describe('VirtualGrid gallery motion', () => {
         let nextFrameId = 1;
         const frameCallbacks = new Map<number, FrameRequestCallback>();
         const cancelFrame = vi.fn((id: number) => frameCallbacks.delete(id));
-        vi.stubGlobal('requestAnimationFrame', vi.fn((callback: FrameRequestCallback) => {
-            const id = nextFrameId++;
-            frameCallbacks.set(id, callback);
-            return id;
-        }));
+        vi.stubGlobal(
+            'requestAnimationFrame',
+            vi.fn((callback: FrameRequestCallback) => {
+                const id = nextFrameId++;
+                frameCallbacks.set(id, callback);
+                return id;
+            })
+        );
         vi.stubGlobal('cancelAnimationFrame', cancelFrame);
         const now = vi.spyOn(Date, 'now').mockReturnValue(1000);
         const { container } = createScrollContainer();
@@ -632,7 +643,9 @@ describe('VirtualGrid gallery motion', () => {
             <div data-testid={`interactive-${index}`} style={style}>
                 <button>Button</button>
                 <input aria-label="input" />
-                <span role="button" tabIndex={0}>Role</span>
+                <span role="button" tabIndex={0}>
+                    Role
+                </span>
                 <span data-drag-source="true">Drag</span>
                 <img alt="item" />
             </div>
@@ -709,5 +722,104 @@ describe('VirtualGrid gallery motion', () => {
 
         fireEvent.mouseDown(container.firstElementChild as Element, { button: 0 });
         expect(container.firstElementChild).toBeTruthy();
+    });
+
+    // The virtualized window must cover the scroll container, not the browser window: a tall
+    // gallery pane would otherwise show empty rows at the bottom.
+    it('sizes the rendered window from the scroll container height', async () => {
+        const { container: scrollContainer } = createScrollContainer(2000, 1_000_000);
+        const scrollContainerRef = { current: scrollContainer };
+        render(
+            <VirtualGrid<TestItem>
+                items={createItems(1_000)}
+                layout="grid"
+                minItemWidth={100}
+                gap={0}
+                padding={0}
+                scrollContainerRef={scrollContainerRef}
+                renderItem={renderItem}
+                transitionKey="layout:grid"
+            />
+        );
+
+        // Four 100px columns: rows below 2000px + 1500px of buffer are rendered.
+        await screen.findByTestId('grid-item-item-136');
+        expect(screen.queryByTestId('grid-item-item-140')).toBeNull();
+
+        // A taller pane is picked up on the next scroll frame.
+        Object.defineProperty(scrollContainer, 'clientHeight', { value: 3000, configurable: true });
+        act(() => {
+            scrollContainer.dispatchEvent(new Event('scroll'));
+        });
+        await screen.findByTestId('grid-item-item-176');
+        expect(screen.queryByTestId('grid-item-item-180')).toBeNull();
+    });
+
+    // Scrolling is the hot path for large libraries: one commit per scroll frame, plus one when
+    // scroll-motion suppression ends. A change that adds renders per frame fails here.
+    it('commits once per scroll frame in a 10,000-item library', () => {
+        vi.useFakeTimers();
+        const { container: scrollContainer } = createScrollContainer(600, 1_000_000);
+        const scrollContainerRef = { current: scrollContainer };
+        const renderCounts = { commits: 0, items: 0 };
+        const countingRenderItem = (item: TestItem, style: React.CSSProperties) => {
+            renderCounts.items += 1;
+            return renderItem(item, style);
+        };
+        // Run each queued frame or timer in its own act() so every state update commits on its
+        // own, as separate browser frames would; one act() around all of them would batch them.
+        const runFramesOneByOne = () => {
+            for (let step = 0; step < 100 && vi.getTimerCount() > 0; step += 1) {
+                act(() => {
+                    vi.advanceTimersToNextTimer();
+                });
+            }
+            expect(vi.getTimerCount()).toBe(0);
+        };
+
+        render(
+            <React.Profiler
+                id="grid"
+                onRender={() => {
+                    renderCounts.commits += 1;
+                }}
+            >
+                <VirtualGrid<TestItem>
+                    items={createItems(10_000)}
+                    layout="grid"
+                    minItemWidth={100}
+                    gap={0}
+                    padding={0}
+                    scrollContainerRef={scrollContainerRef}
+                    renderItem={countingRenderItem}
+                    transitionKey="layout:grid"
+                />
+            </React.Profiler>
+        );
+        try {
+            runFramesOneByOne();
+            expect(screen.getByTestId('grid-item-item-0')).toBeTruthy();
+
+            renderCounts.commits = 0;
+            renderCounts.items = 0;
+            const scrollFrames = 5;
+            for (let frame = 1; frame <= scrollFrames; frame += 1) {
+                act(() => {
+                    scrollContainer.scrollTop = frame * 1000;
+                    scrollContainer.dispatchEvent(new Event('scroll'));
+                });
+                act(() => {
+                    vi.advanceTimersToNextTimer();
+                });
+            }
+            runFramesOneByOne();
+
+            expect(screen.getByTestId('grid-item-item-200')).toBeTruthy();
+            // Baseline measured on main before #407 part 2: one commit per scroll frame plus one
+            // when scroll-motion suppression ends.
+            expect({ commits: renderCounts.commits, items: renderCounts.items }).toEqual({ commits: scrollFrames + 1, items: 844 });
+        } finally {
+            vi.useRealTimers();
+        }
     });
 });

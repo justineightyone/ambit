@@ -1,5 +1,6 @@
 import { commands, type A1111DiscoveryCandidate as BackendDiscoveryCandidate } from '../../bindings';
 import { normalizePath } from '../../utils/pathUtils';
+import { ensureFolderAccessible, requestLibraryFolderGrant } from '../assetScope';
 import { unwrap } from '../../utils/spectaUtils';
 import { A1111FolderType, type DiscoveryCandidate, type DiscoveryResult, WebUIVariant } from './types';
 
@@ -18,7 +19,7 @@ const toWebUIVariant = (value: string): WebUIVariant => {
 };
 
 const normalizeExistingPaths = (existingPaths: Set<string>): Set<string> =>
-    new Set(Array.from(existingPaths, path => normalizePath(path).toLowerCase()));
+    new Set(Array.from(existingPaths, (path) => normalizePath(path).toLowerCase()));
 
 const mapBackendCandidate = (
     candidate: BackendDiscoveryCandidate,
@@ -26,9 +27,7 @@ const mapBackendCandidate = (
     forcedVariant: WebUIVariant | 'Auto'
 ): DiscoveryCandidate => {
     const normalizedPath = normalizePath(candidate.path);
-    const variant = forcedVariant === 'Auto'
-        ? toWebUIVariant(candidate.variant)
-        : forcedVariant;
+    const variant = forcedVariant === 'Auto' ? toWebUIVariant(candidate.variant) : forcedVariant;
 
     return {
         path: normalizedPath,
@@ -37,14 +36,12 @@ const mapBackendCandidate = (
         inferredType: toFolderType(candidate.inferredType),
         isAlreadyLinked: existingPaths.has(normalizedPath.toLowerCase()),
         isPriority: candidate.isPriority,
-        variant
+        variant,
     };
 };
 
 export const getUnlinkedPriorityCandidatePaths = (candidates: DiscoveryCandidate[]): string[] =>
-    candidates
-        .filter(candidate => candidate.isPriority && !candidate.isAlreadyLinked)
-        .map(candidate => candidate.path);
+    candidates.filter((candidate) => candidate.isPriority && !candidate.isAlreadyLinked).map((candidate) => candidate.path);
 
 /**
  * Attempts to detect the specific WebUI variant (A1111, Forge, SD.Next, Anapnoe).
@@ -52,6 +49,7 @@ export const getUnlinkedPriorityCandidatePaths = (candidates: DiscoveryCandidate
  * limited by the frontend fs plugin scope.
  */
 export const detectWebUIVariation = async (rootPath: string): Promise<WebUIVariant> => {
+    await ensureFolderAccessible(rootPath);
     const result = await unwrap(commands.discoverA1111Folders(rootPath));
     return toWebUIVariant(result.detectedVariant);
 };
@@ -66,6 +64,13 @@ export const discoverA1111Candidates = async (
     existingPaths: Set<string>,
     forcedVariant: WebUIVariant | 'Auto' = 'Auto'
 ): Promise<DiscoveryResult> => {
+    // Discovery refuses a root outside the scope. Rust asks the user to confirm a
+    // typed root; registration accepts only an existing directory, so a mistyped
+    // root stays out of scope and is refused.
+    if (!(await requestLibraryFolderGrant(rootPath, 'a1111Root').catch(() => true))) {
+        throw new Error('Ambit was not allowed to read this folder.');
+    }
+    await ensureFolderAccessible(rootPath);
     const result = await unwrap(commands.discoverA1111Folders(rootPath));
     const normalizedExistingPaths = normalizeExistingPaths(existingPaths);
     const logs = [...result.logs];
@@ -75,13 +80,9 @@ export const discoverA1111Candidates = async (
     }
 
     return {
-        detectedVariant: forcedVariant === 'Auto'
-            ? toWebUIVariant(result.detectedVariant)
-            : forcedVariant,
-        candidates: result.candidates.map(candidate =>
-            mapBackendCandidate(candidate, normalizedExistingPaths, forcedVariant)
-        ),
+        detectedVariant: forcedVariant === 'Auto' ? toWebUIVariant(result.detectedVariant) : forcedVariant,
+        candidates: result.candidates.map((candidate) => mapBackendCandidate(candidate, normalizedExistingPaths, forcedVariant)),
         logs,
-        warnings: [...result.warnings]
+        warnings: [...result.warnings],
     };
 };

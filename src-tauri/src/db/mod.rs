@@ -2,15 +2,27 @@ use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 use tauri::Manager;
 
+pub mod background_work;
 pub mod backup;
 pub mod commands;
 pub mod error;
 pub mod facets;
 pub mod migrations;
+pub mod readonly_select;
 pub mod reparse;
+pub mod write_hold;
 
-#[cfg(any(test, all(windows, not(debug_assertions))))]
+#[cfg(all(
+    any(test, all(windows, not(debug_assertions))),
+    not(feature = "perf-harness")
+))]
 const PRODUCTION_IDENTIFIER: &str = "io.github.asuraace.ambit";
+// Release-gate harness builds (#378) look for their catalog under their own disposable id.
+#[cfg(all(
+    any(test, all(windows, not(debug_assertions))),
+    feature = "perf-harness"
+))]
+const PRODUCTION_IDENTIFIER: &str = env!("AMBIT_PERF_HARNESS_ID");
 pub const MAIN_DB_FILE_NAME: &str = "images.db";
 pub const LEGACY_MAIN_DB_URL: &str = "sqlite:images.db";
 
@@ -77,16 +89,26 @@ pub fn optimize_on_shutdown(app: &tauri::AppHandle) -> Result<(), String> {
     log::info!("[DB] Running shutdown optimization (PRAGMA optimize)...");
 
     let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
+    optimize_before_exit(&conn);
+    Ok(())
+}
 
+/// Runs on the main thread while the app exits. If another connection still holds
+/// the write lock, skip optimizing rather than keep the window hanging.
+fn optimize_before_exit(conn: &Connection) {
+    if let Err(e) = conn.busy_timeout(SHUTDOWN_OPTIMIZE_BUSY_TIMEOUT) {
+        log::error!("[DB] Shutdown optimization skipped: {}", e);
+        return;
+    }
     // 0x10002 is the recommended flag for shutdown (limit work to reasonable time)
     // and analyze tables that need it.
     match conn.execute("PRAGMA optimize(0x10002)", []) {
         Ok(_) => log::info!("[DB] Shutdown optimization complete"),
-        Err(e) => log::error!("[DB] Shutdown optimization failed: {}", e),
+        Err(e) => log::warn!("[DB] Shutdown optimization skipped: {}", e),
     }
-
-    Ok(())
 }
+
+const SHUTDOWN_OPTIMIZE_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[derive(serde::Deserialize, Clone, specta::Type)]
 pub struct ImageRecord {
@@ -178,7 +200,9 @@ pub fn main_database_migration_urls() -> Vec<String> {
     vec![LEGACY_MAIN_DB_URL.to_string()]
 }
 
-pub fn resolve_db_path_info(app: &tauri::AppHandle) -> Result<DbPathInfo, String> {
+pub fn resolve_db_path_info<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Result<DbPathInfo, String> {
     let roaming_path = app
         .path()
         .app_config_dir()
@@ -215,7 +239,7 @@ pub fn resolve_main_database_url(app: &tauri::AppHandle) -> Result<String, Strin
 }
 
 // Helper to resolve the correct DB path used by native rusqlite maintenance commands.
-pub fn resolve_db_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+pub fn resolve_db_path<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<PathBuf, String> {
     Ok(resolve_db_path_info(app)?.active_path)
 }
 
@@ -328,6 +352,47 @@ fn production_database_migration_urls_for_roots(
     urls
 }
 
+/// The steps of `sql`'s query plan where a subquery, such as a scope check, reads the whole
+/// library instead of the rows the statement touches: a list subquery (`id IN (SELECT ...)`,
+/// which reads every row in scope even through an index) or a scan inside any subquery.
+/// Parameters stay unbound. A write that holds the lock while it reads the whole library
+/// locks every other writer out on a large library (#463, #466).
+#[cfg(test)]
+pub(crate) fn subquery_scans(conn: &rusqlite::Connection, sql: &str) -> Vec<String> {
+    let mut stmt = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .expect("explain query");
+    let mut rows = stmt.raw_query();
+    let mut steps: Vec<(i64, i64, String)> = Vec::new();
+    while let Some(row) = rows.next().expect("plan row") {
+        steps.push((
+            row.get(0).expect("id"),
+            row.get(1).expect("parent"),
+            row.get(3).expect("detail"),
+        ));
+    }
+    let in_subquery = |mut parent: i64| {
+        while parent != 0 {
+            let Some((_, grandparent, detail)) = steps.iter().find(|step| step.0 == parent) else {
+                return false;
+            };
+            if detail.contains("SUBQUERY") {
+                return true;
+            }
+            parent = *grandparent;
+        }
+        false
+    };
+    steps
+        .iter()
+        .filter(|(_, parent, detail)| {
+            detail.starts_with("LIST SUBQUERY")
+                || (detail.starts_with("SCAN") && in_subquery(*parent))
+        })
+        .map(|(_, _, detail)| detail.clone())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,6 +409,61 @@ mod tests {
             "ambit-db-path-{test_name}-{}-{timestamp}",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn shutdown_optimize_skips_instead_of_waiting_for_a_writer() {
+        let root = unique_temp_root("shutdown-optimize");
+        fs::create_dir_all(&root).expect("create temp root");
+        let path = root.join("images.db");
+        let writer = Connection::open(&path).expect("open writer");
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE images (id INTEGER PRIMARY KEY, path TEXT);
+                 CREATE INDEX idx_images_path ON images(path);
+                 WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 2000)
+                 INSERT INTO images (path) SELECT 'p' || x FROM n;
+                 BEGIN IMMEDIATE;
+                 INSERT INTO images (path) VALUES ('held');",
+            )
+            .expect("hold the write lock");
+
+        // A background repair still holds the write lock while the app exits.
+        let exiting = Connection::open(&path).expect("open exit connection");
+        let started = std::time::Instant::now();
+        optimize_before_exit(&exiting);
+        let waited = started.elapsed();
+        assert!(
+            waited < std::time::Duration::from_secs(3),
+            "exit waited {waited:?}"
+        );
+        let stats: i64 = exiting
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'sqlite_stat1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read schema");
+        assert_eq!(stats, 0, "optimize must not have written while locked");
+
+        // Once the lock is free the same call does write statistics, so the skip
+        // above was the lock and not a no-op optimize.
+        writer
+            .execute_batch("COMMIT")
+            .expect("release the write lock");
+        optimize_before_exit(&exiting);
+        let stats: i64 = exiting
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'sqlite_stat1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read schema");
+        assert_eq!(stats, 1);
+        drop(exiting);
+        drop(writer);
+        let _ = fs::remove_dir_all(&root);
     }
 
     fn write_file(path: &Path, contents: &str) {

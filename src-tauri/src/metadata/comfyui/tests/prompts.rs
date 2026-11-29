@@ -5,6 +5,10 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 
 fn extract_transform_prompt(nodes: Vec<(&str, Value)>) -> (ImageMetadata, ComfyParseDiagnostics) {
+    extract_comfyui_metadata_with_diagnostics(&transform_prompt_chunks(nodes))
+}
+
+fn transform_prompt_chunks(nodes: Vec<(&str, Value)>) -> HashMap<String, String> {
     let mut graph = json!({
         "1": { "class_type": "UNETLoader", "inputs": { "unet_name": "model.safetensors" } },
         "2": { "class_type": "CLIPTextEncode", "inputs": { "text": ["3", 0] } },
@@ -30,8 +34,7 @@ fn extract_transform_prompt(nodes: Vec<(&str, Value)>) -> (ImageMetadata, ComfyP
         graph.insert(node_id.to_string(), node);
     }
 
-    let chunks = HashMap::from([("prompt".to_string(), Value::Object(graph).to_string())]);
-    extract_comfyui_metadata_with_diagnostics(&chunks)
+    HashMap::from([("prompt".to_string(), Value::Object(graph).to_string())])
 }
 
 fn extract_workflow_transform_prompt(
@@ -202,7 +205,7 @@ fn flux_text_encoder_links_override_stale_widgets_and_fail_closed_independently(
         ),
         (
             "4",
-            json!({ "class_type": "TextGenerate", "inputs": { "prompt": "generator input" } }),
+            json!({ "class_type": "OllamaGenerate", "inputs": { "prompt": "generator input" } }),
         ),
     ]);
 
@@ -231,11 +234,11 @@ fn flux_text_encoder_uses_unlinked_workflow_widgets_and_suppresses_empty_provena
         ),
         (
             "3",
-            json!({ "class_type": "TextGenerate", "inputs": { "prompt": "first input" } }),
+            json!({ "class_type": "OllamaGenerate", "inputs": { "prompt": "first input" } }),
         ),
         (
             "4",
-            json!({ "class_type": "TextGenerate", "inputs": { "prompt": "second input" } }),
+            json!({ "class_type": "OllamaGenerate", "inputs": { "prompt": "second input" } }),
         ),
         (
             "99",
@@ -414,7 +417,7 @@ fn extract_basic_guider_prompt(
 
 #[test]
 fn test_extract_comfyui_complex_prompt() {
-    // User report: CLIPTextEncode text input linked to JoinStringMulti -> ImpactWildcardProcessor
+    // Synthetic case: CLIPTextEncode text input linked to JoinStringMulti -> ImpactWildcardProcessor
     let prompt = r#"{
         "870": {
             "class_type": "KSampler",
@@ -452,7 +455,7 @@ fn test_extract_comfyui_complex_prompt() {
         "941": {
             "class_type": "ImpactWildcardProcessor",
             "inputs": {
-                "populated_text": "A battle-hardened mercenary captain..."
+                "populated_text": "A red apple on a wooden table..."
             }
         },
         "854": { "class_type": "ApplyFBCacheOnModel", "inputs": { "model": ["1",0] } },
@@ -468,7 +471,7 @@ fn test_extract_comfyui_complex_prompt() {
     // nor does it handle JoinStringMulti or ImpactWildcardProcessor
     assert_eq!(
         meta.positive_prompt,
-        "trigger_abc, A battle-hardened mercenary captain..."
+        "trigger_abc, A red apple on a wooden table..."
     );
     assert_eq!(meta.embeddings.len(), 0);
 }
@@ -737,7 +740,7 @@ fn test_extract_comfyui_embeddings() {
 
 #[test]
 fn test_extract_comfyui_show_anything() {
-    // User provided case with "easy showAnything" and "JoinStringMulti"
+    // Synthetic case with "easy showAnything" and "JoinStringMulti"
     let prompt = r#"{
         "3": {
             "class_type": "KSampler",
@@ -774,7 +777,7 @@ fn test_extract_comfyui_show_anything() {
         "792": {
             "class_type": "easy showAnything",
             "inputs": {
-                "text": "hentai, female anime character, Naruto franchise",
+                "text": "still life, red apple, wooden table",
                 "anything": ["795", 0]
             }
         },
@@ -787,14 +790,12 @@ fn test_extract_comfyui_show_anything() {
 
     let meta = extract_comfyui_metadata(&chunks);
 
-    assert!(meta
-        .positive_prompt
-        .contains("hentai, female anime character"));
+    assert!(meta.positive_prompt.contains("still life, red apple"));
 }
 
 #[test]
 fn test_extract_comfyui_failed_case_2() {
-    // User provided failure case #2 (JoinStringMulti + smZ CLIPTextEncode + easy showAnything)
+    // Synthetic failure case #2 (JoinStringMulti + smZ CLIPTextEncode + easy showAnything)
     // This validates if the mix of these specific nodes causes issues.
     let prompt = r#"{
         "3": {
@@ -815,7 +816,7 @@ fn test_extract_comfyui_failed_case_2() {
             "inputs": {"string": "\n"}, "class_type": "StringConstantMultiline"
         },
         "792": {
-            "inputs": {"text": "A highly detailed and dynamic figure drawing reference pose..."},
+            "inputs": {"text": "A highly detailed still life of a red apple..."},
             "class_type": "easy showAnything", "_meta": {"title": "Show Any"}
         },
         "177": { "inputs": { "text": "negative..." }, "class_type": "smZ CLIPTextEncode" },
@@ -930,7 +931,7 @@ fn test_extract_comfyui_conditioning_concat() {
 
 #[test]
 fn test_extract_comfyui_text_concatenate() {
-    // User report: Text to Conditioning -> Text Concatenate
+    // Synthetic case: Text to Conditioning -> Text Concatenate
     let prompt = r#"{
         "3": {
             "class_type": "KSampler",
@@ -1054,7 +1055,7 @@ fn test_find_reachable_prompts_unknown_passthrough() {
 
 #[test]
 fn test_missing_prompt_extraction() {
-    // This test replicates the specific workflow provided by the user where prompt extraction fails.
+    // Synthetic reproduction of a workflow shape where prompt extraction used to fail.
     // It involves PrimitiveString, JoinStringMulti, TriggerWord Toggle (LoraManager), and recursive inputs.
     let prompt = r#"{
         "44": {
@@ -1093,7 +1094,7 @@ fn test_missing_prompt_extraction() {
         },
         "84": {
             "inputs": {
-                "value": "Aiyana Lumiere Nyoka..."
+                "value": "A red apple on a wooden table..."
             },
             "class_type": "PrimitiveStringMultiline"
         },
@@ -1105,11 +1106,11 @@ fn test_missing_prompt_extraction() {
         },
         "79": {
             "inputs": {
-                "text": "<lora:Mystic-XXX:1.0> <lora:Asians:0.65>",
+                "text": "<lora:Example-Style:1.0> <lora:Example-Detail:0.65>",
                 "loras": {
                      "__value__": [
-                         { "name": "Mystic-XXX", "strength": 1.0 },
-                         { "name": "Asians", "strength": 0.65 }
+                         { "name": "Example-Style", "strength": 1.0 },
+                         { "name": "Example-Detail", "strength": 0.65 }
                      ]
                 }
             },
@@ -1127,7 +1128,7 @@ fn test_missing_prompt_extraction() {
     // Debug assertion
     assert_eq!(
         meta.positive_prompt,
-        "Aiyana Lumiere Nyoka..., <lora:Mystic-XXX:1> <lora:Asians:0.65>"
+        "A red apple on a wooden table..., <lora:Example-Style:1> <lora:Example-Detail:0.65>"
     );
 }
 
@@ -1160,7 +1161,7 @@ fn test_extract_comfyui_flux_zero_out_negative() {
         "6": {
             "class_type": "CLIPTextEncode",
             "inputs": {
-                "text": "color the androids hair green, only the hair not the eyes or the explosion"
+                "text": "make the apple green, only the apple not the table or the cloth"
             }
         },
         "177": {
@@ -1186,7 +1187,7 @@ fn test_extract_comfyui_flux_zero_out_negative() {
 
     assert_eq!(
         meta.positive_prompt,
-        "color the androids hair green, only the hair not the eyes or the explosion"
+        "make the apple green, only the apple not the table or the cloth"
     );
     // This is the critical part: it should NOT be the same as positive_prompt
     assert_eq!(meta.negative_prompt, "");
@@ -1233,7 +1234,7 @@ fn authoritative_unresolved_sampler_prompt_blocks_disconnected_global_fallback()
             "inputs": { "text": "stale widget prompt" },
             "_resolved_inputs": { "text": "3" }
         },
-        "3": { "class_type": "TextGenerate", "inputs": { "prompt": "generator instruction" } },
+        "3": { "class_type": "OllamaGenerate", "inputs": { "prompt": "generator instruction" } },
         "4": {
             "class_type": "KSampler",
             "inputs": {
@@ -1267,7 +1268,7 @@ fn authoritative_unresolved_sampler_prompt_blocks_disconnected_global_fallback()
 fn basic_guider_linked_conditioning_blocks_disconnected_global_prompt_fallback() {
     let prompt = r#"{
         "1": { "class_type": "UNETLoader", "inputs": { "unet_name": "model.safetensors" } },
-        "2": { "class_type": "TextGenerate", "inputs": { "prompt": "generator instruction" } },
+        "2": { "class_type": "OllamaGenerate", "inputs": { "prompt": "generator instruction" } },
         "3": { "class_type": "CLIPTextEncode", "inputs": { "text": ["2", 0] } },
         "4": {
             "class_type": "BasicGuider",
@@ -1399,8 +1400,8 @@ fn unresolved_linked_string_intermediaries_do_not_reopen_stale_literals() {
                 "scheduler": "simple"
             }
         },
-        "7": { "class_type": "TextGenerate", "inputs": { "prompt": "positive instruction" } },
-        "8": { "class_type": "TextGenerate", "inputs": { "prompt": "negative instruction" } },
+        "7": { "class_type": "OllamaGenerate", "inputs": { "prompt": "positive instruction" } },
+        "8": { "class_type": "OllamaGenerate", "inputs": { "prompt": "negative instruction" } },
         "9": { "class_type": "VAEDecode", "inputs": { "samples": ["6", 0] } },
         "10": { "class_type": "SaveImage", "inputs": { "images": ["9", 0] } }
     }"#;
@@ -1577,7 +1578,7 @@ fn unresolved_or_cyclic_string_replace_does_not_reopen_stale_prompts() {
             ),
             (
                 "4",
-                json!({ "class_type": "TextGenerate", "inputs": { "prompt": "instruction" } }),
+                json!({ "class_type": "OllamaGenerate", "inputs": { "prompt": "instruction" } }),
             ),
             (
                 "99",
@@ -1714,7 +1715,7 @@ fn string_concatenate_preserves_empty_sides_but_not_stale_link_fallbacks() {
         ),
         (
             "4",
-            json!({ "class_type": "TextGenerate", "inputs": { "prompt": "instruction" } }),
+            json!({ "class_type": "OllamaGenerate", "inputs": { "prompt": "instruction" } }),
         ),
     ]);
     assert_eq!(meta.positive_prompt, "");
@@ -1723,6 +1724,333 @@ fn string_concatenate_preserves_empty_sides_but_not_stale_link_fallbacks() {
             .field_sources
             .get(&ComfyMetadataField::PositivePrompt),
         None
+    );
+}
+
+fn has_generated_prompt_issue(report: &ComfyParserDiagnosticsReport) -> bool {
+    report.traversal_issues.iter().any(|issue| {
+        issue.field == "positive_prompt"
+            && issue.node_type == "TextGenerate"
+            && issue.reason == "generated_value_unavailable"
+    })
+}
+
+fn merge_with_traversal(
+    chunks: &HashMap<String, String>,
+    recover_enhancer_request: bool,
+) -> (ImageMetadata, ComfyParseDiagnostics) {
+    let mut meta = ImageMetadata::default();
+    let diagnostics = super::super::merge_comfyui_metadata_internal(
+        &mut meta,
+        chunks,
+        true,
+        recover_enhancer_request,
+    );
+    (meta, diagnostics)
+}
+
+/// The typed request may stand in for the prompt only when the enhancer's
+/// output reaches the encoder unchanged. Every rejection must parse exactly as
+/// it did before the rule existed: empty prompt, no marker, and the same
+/// field sources and traversal diagnostics.
+fn assert_enhancer_request_rejected(nodes: Vec<(&str, Value)>, why: &str) {
+    let chunks = transform_prompt_chunks(nodes);
+    let with_rule = merge_with_traversal(&chunks, true);
+    assert_eq!(with_rule.0.positive_prompt, "", "{why}");
+    assert!(!with_rule.0.positive_prompt_before_enhancer, "{why}");
+    assert_eq!(with_rule, merge_with_traversal(&chunks, false), "{why}");
+}
+
+#[test]
+fn enhancer_request_stands_in_when_its_output_feeds_the_encoder_unchanged() {
+    // Positive control for the rejections below: the same graph shape without
+    // any of their changes shows the request, marked, and keeps the diagnostic.
+    let chunks = transform_prompt_chunks(vec![(
+        "3",
+        json!({ "class_type": "TextGenerate", "inputs": { "prompt": "a cat" } }),
+    )]);
+    let (meta, _) = extract_comfyui_metadata_with_diagnostics(&chunks);
+    assert_eq!(meta.positive_prompt, "a cat");
+    assert!(meta.positive_prompt_before_enhancer);
+    assert!(has_generated_prompt_issue(
+        &build_comfyui_diagnostics_report(&chunks)
+    ));
+}
+
+#[test]
+fn enhancer_request_never_replaces_a_saved_parameters_prompt() {
+    // Saver nodes write `parameters` from their runtime input, so with an
+    // enhancer wired in that text is the enhanced prompt the model used. The
+    // request must not replace it, and the pill would wrongly claim the used
+    // prompt isn't saved, so the marker stays off.
+    let enhanced = "a fluffy orange cat on a sunlit windowsill, soft light";
+    let mut chunks = transform_prompt_chunks(vec![(
+        "3",
+        json!({ "class_type": "TextGenerate", "inputs": { "prompt": "a cat" } }),
+    )]);
+    chunks.insert(
+        "parameters".to_string(),
+        format!("{enhanced}\nSteps: 4, Sampler: euler, CFG scale: 1, Seed: 1"),
+    );
+
+    let with_rule = merge_with_traversal(&chunks, true);
+    assert_eq!(with_rule.0.positive_prompt, enhanced);
+    assert!(!with_rule.0.positive_prompt_before_enhancer);
+    assert_eq!(with_rule, merge_with_traversal(&chunks, false));
+}
+
+#[test]
+fn enhancer_request_is_not_shown_when_the_enhancer_reads_media() {
+    for media in ["image", "video", "audio"] {
+        let mut inputs = json!({ "prompt": "Describe this in detail." });
+        inputs[media] = json!(["4", 0]);
+        assert_enhancer_request_rejected(
+            vec![
+                (
+                    "3",
+                    json!({ "class_type": "TextGenerate", "inputs": inputs }),
+                ),
+                (
+                    "4",
+                    json!({ "class_type": "LoadImage", "inputs": { "image": "input.png" } }),
+                ),
+            ],
+            &format!(
+                "a linked {media} input makes the enhancer a captioner; its request is an \
+                 instruction about the media, not the prompt the image was made from"
+            ),
+        );
+    }
+}
+
+/// The MOSS-Image reference-image shape: the enhancer reads an image, and a
+/// switch picks between the enhancer output and `off_branch` for the encoder.
+/// Node "7" is the typed request feeding the enhancer's `prompt`.
+fn reference_image_enhancer_nodes(
+    off_branch: Value,
+    extra_media: Option<&str>,
+) -> Vec<(&'static str, Value)> {
+    let mut enhancer_inputs = json!({ "prompt": ["7", 0], "image": ["8", 0] });
+    if let Some(media) = extra_media {
+        enhancer_inputs[media] = json!(["8", 0]);
+    }
+    vec![
+        (
+            "3",
+            json!({ "class_type": "PreviewAny", "inputs": { "source": ["5", 0] } }),
+        ),
+        (
+            "5",
+            json!({
+                "class_type": "ComfySwitchNode",
+                "inputs": { "switch": true, "on_true": ["6", 0], "on_false": off_branch }
+            }),
+        ),
+        (
+            "6",
+            json!({ "class_type": "TextGenerate", "inputs": enhancer_inputs }),
+        ),
+        (
+            "7",
+            json!({ "class_type": "PrimitiveStringMultiline", "inputs": { "value": "a cat" } }),
+        ),
+        (
+            "8",
+            json!({ "class_type": "LoadImage", "inputs": { "image": "example.png" } }),
+        ),
+        (
+            "9",
+            json!({ "class_type": "PrimitiveStringMultiline", "inputs": { "value": "a cat" } }),
+        ),
+    ]
+}
+
+#[test]
+fn enhancer_request_stands_in_when_a_switch_offers_it_as_the_plain_prompt() {
+    // A captioner never offers its request as the prompt when it is off. A
+    // switch whose other branch is the same request makes it the user's
+    // prompt even though the enhancer also reads a reference image.
+    let chunks = transform_prompt_chunks(reference_image_enhancer_nodes(json!(["7", 0]), None));
+    let (meta, _) = extract_comfyui_metadata_with_diagnostics(&chunks);
+    assert_eq!(meta.positive_prompt, "a cat");
+    assert!(meta.positive_prompt_before_enhancer);
+    assert!(has_generated_prompt_issue(
+        &build_comfyui_diagnostics_report(&chunks)
+    ));
+}
+
+/// `nodes` with node `id` replaced by `node`.
+fn with_node(
+    mut nodes: Vec<(&'static str, Value)>,
+    id: &str,
+    node: Value,
+) -> Vec<(&'static str, Value)> {
+    let slot = nodes
+        .iter_mut()
+        .find(|(node_id, _)| *node_id == id)
+        .expect("node to replace should exist");
+    slot.1 = node;
+    nodes
+}
+
+#[test]
+fn enhancer_request_stands_in_whichever_switch_branch_holds_the_enhancer() {
+    // The rule is about the switch offering the request when the enhancer is
+    // off, not about which branch name the template wires the enhancer to.
+    let nodes = with_node(
+        reference_image_enhancer_nodes(json!(["7", 0]), None),
+        "5",
+        json!({
+            "class_type": "ComfySwitchNode",
+            "inputs": { "switch": false, "on_true": ["7", 0], "on_false": ["6", 0] }
+        }),
+    );
+    let chunks = transform_prompt_chunks(nodes);
+    let (meta, _) = extract_comfyui_metadata_with_diagnostics(&chunks);
+    assert_eq!(meta.positive_prompt, "a cat");
+    assert!(meta.positive_prompt_before_enhancer);
+    assert!(has_generated_prompt_issue(
+        &build_comfyui_diagnostics_report(&chunks)
+    ));
+}
+
+#[test]
+fn enhancer_request_with_an_image_is_not_shown_for_a_switch_off_the_encoder_path() {
+    // Node "5" still offers the request, but the encoder reads the enhancer
+    // without passing through it, so it says nothing about what the model
+    // was given.
+    let nodes = with_node(
+        reference_image_enhancer_nodes(json!(["7", 0]), None),
+        "3",
+        json!({ "class_type": "PreviewAny", "inputs": { "source": ["6", 0] } }),
+    );
+    assert_enhancer_request_rejected(
+        nodes,
+        "only a switch on the positive encoder's path shows the request is the prompt; one \
+         elsewhere in the graph does not",
+    );
+}
+
+#[test]
+fn enhancer_request_with_an_image_is_not_shown_when_the_switch_offers_other_text() {
+    // Node "9" holds the same words in a different node: only the request
+    // itself, offered as the plain prompt, shows the enhancer is a prompt
+    // enhancer rather than a captioner.
+    assert_enhancer_request_rejected(
+        reference_image_enhancer_nodes(json!(["9", 0]), None),
+        "the switch's other branch is not the enhancer's request, so nothing shows the request \
+         is the prompt rather than an instruction about the image",
+    );
+}
+
+#[test]
+fn enhancer_request_with_a_linked_video_is_not_shown_even_behind_a_switch() {
+    for media in ["video", "audio"] {
+        assert_enhancer_request_rejected(
+            reference_image_enhancer_nodes(json!(["7", 0]), Some(media)),
+            &format!(
+                "only a reference image is accepted behind the switch; a linked {media} input \
+                 still makes the enhancer a captioner"
+            ),
+        );
+    }
+}
+
+#[test]
+fn enhancer_request_is_not_shown_when_its_output_is_concatenated() {
+    assert_enhancer_request_rejected(
+        vec![
+            (
+                "3",
+                json!({
+                    "class_type": "StringConcatenate",
+                    "inputs": {
+                        "string_a": ["4", 0],
+                        "string_b": "masterpiece",
+                        "delimiter": ", "
+                    }
+                }),
+            ),
+            (
+                "4",
+                json!({ "class_type": "TextGenerate", "inputs": { "prompt": "a cat" } }),
+            ),
+        ],
+        "the encoder saw generated text plus a suffix; the request alone would misstate it",
+    );
+}
+
+#[test]
+fn enhancer_request_is_not_shown_when_its_output_is_replaced() {
+    assert_enhancer_request_rejected(
+        vec![
+            (
+                "3",
+                json!({
+                    "class_type": "StringReplace",
+                    "inputs": { "string": ["4", 0], "find": "cat", "replace": "dog" }
+                }),
+            ),
+            (
+                "4",
+                json!({ "class_type": "TextGenerate", "inputs": { "prompt": "a cat" } }),
+            ),
+        ],
+        "the encoder saw edited generated text; the request alone would misstate it",
+    );
+}
+
+#[test]
+fn enhancer_request_is_not_shown_when_the_request_is_itself_computed() {
+    assert_enhancer_request_rejected(
+        vec![
+            (
+                "3",
+                json!({ "class_type": "TextGenerate", "inputs": { "prompt": ["4", 0] } }),
+            ),
+            (
+                "4",
+                json!({
+                    "class_type": "StringConcatenate",
+                    "inputs": { "string_a": "a cat", "string_b": "sunset", "delimiter": ", " }
+                }),
+            ),
+        ],
+        "only text the user typed counts as their request; a built string is not",
+    );
+}
+
+#[test]
+fn string_concatenate_with_enhancer_side_keeps_empty_prompt() {
+    // Same stale-link case as
+    // string_concatenate_preserves_empty_sides_but_not_stale_link_fallbacks,
+    // with the enhancer node: concatenation still blocks the request.
+    let nodes = vec![
+        (
+            "3",
+            json!({
+                "class_type": "StringConcatenate",
+                "widgets_values": ["stale", "literal", ", "],
+                "_resolved_inputs": { "string_a": "4" }
+            }),
+        ),
+        (
+            "4",
+            json!({ "class_type": "TextGenerate", "inputs": { "prompt": "instruction" } }),
+        ),
+    ];
+    let (meta, diagnostics) = extract_transform_prompt(nodes.clone());
+    assert_eq!(
+        diagnostics
+            .field_sources
+            .get(&ComfyMetadataField::PositivePrompt),
+        None
+    );
+    assert!(!meta.positive_prompt_before_enhancer);
+    assert_enhancer_request_rejected(
+        nodes,
+        "the encoder saw the enhancer output joined with other text; the request alone would \
+         misstate it",
     );
 }
 

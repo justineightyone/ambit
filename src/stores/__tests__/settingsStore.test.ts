@@ -9,8 +9,9 @@ import { createDefaultAppSettings } from '../../constants/defaultSettings';
 
 const mocks = vi.hoisted(() => ({
     browserMockMode: false,
-    ensureAssetPathAccessible: vi.fn(),
-    ensureConfiguredAssetPathsAccessible: vi.fn()
+    waitForLibraryGrants: vi.fn(),
+    requestLibraryFolderGrant: vi.fn(),
+    revokeLibraryGrant: vi.fn(),
 }));
 
 const appState = (settings: AppSettings): AppState => ({
@@ -18,7 +19,7 @@ const appState = (settings: AppSettings): AppState => ({
     collections: [],
     smartCollections: [],
     settings,
-    recentSearches: []
+    recentSearches: [],
 });
 
 // --- Mocks ---
@@ -40,12 +41,13 @@ vi.mock('../../bindings', () => ({
 }));
 
 vi.mock('../../services/runtime', () => ({
-    isBrowserMockMode: () => mocks.browserMockMode
+    isBrowserMockMode: () => mocks.browserMockMode,
 }));
 
 vi.mock('../../services/assetScope', () => ({
-    ensureAssetPathAccessible: mocks.ensureAssetPathAccessible,
-    ensureConfiguredAssetPathsAccessible: mocks.ensureConfiguredAssetPathsAccessible
+    waitForLibraryGrants: mocks.waitForLibraryGrants,
+    requestLibraryFolderGrant: mocks.requestLibraryFolderGrant,
+    revokeLibraryGrant: mocks.revokeLibraryGrant,
 }));
 
 describe('SettingsStore', () => {
@@ -55,8 +57,9 @@ describe('SettingsStore', () => {
         vi.useFakeTimers();
         vi.clearAllMocks();
         mocks.browserMockMode = false;
-        mocks.ensureAssetPathAccessible.mockResolvedValue(undefined);
-        mocks.ensureConfiguredAssetPathsAccessible.mockResolvedValue(undefined);
+        mocks.waitForLibraryGrants.mockResolvedValue(undefined);
+        mocks.requestLibraryFolderGrant.mockResolvedValue(true);
+        mocks.revokeLibraryGrant.mockResolvedValue(undefined);
         vi.mocked(commands.saveApiKey).mockResolvedValue({ status: 'ok', data: null });
         vi.mocked(commands.loadApiKey).mockResolvedValue({ status: 'ok', data: null });
         vi.mocked(commands.deleteApiKey).mockResolvedValue({ status: 'ok', data: null });
@@ -84,8 +87,8 @@ describe('SettingsStore', () => {
                 maskedKeywords: ['nsfw', 'blood', 'gore'],
                 maskingMode: 'blur',
                 enableAI: false,
-                libraryLayoutMode: 'masonry'
-            }
+                libraryLayoutMode: 'masonry',
+            },
         });
     });
 
@@ -96,12 +99,52 @@ describe('SettingsStore', () => {
 
     it('should initialize with default settings', async () => {
         vi.mocked(appRepository.load).mockResolvedValue({ settings: null } as unknown as AppState);
-        
+
         await useSettingsStore.getState().initialize();
 
         expect(useSettingsStore.getState().isLoaded).toBe(true);
         expect(useSettingsStore.getState().geminiApiKey).toBeNull();
     });
+
+    it.each([true, false, undefined])(
+        'normalizes the retired board setting on load and save while retaining cursors (%s)',
+        async (parent) => {
+            const historical = {
+                dbPath: 'D:/Invoke/invokeai.db',
+                lastSyncedAt: 123,
+                syncBoardsToCollections: false,
+            } as AppSettings['invokeDbSnapshot'];
+            const saved = {
+                ...createDefaultAppSettings(),
+                invokeSyncBoards: parent,
+                syncBoardsToCollections: parent === false,
+                lastSyncedAt: 123,
+                invokeDbSnapshot: historical,
+                invokeDbSnapshots: historical ? [historical] : [],
+            };
+            vi.mocked(appRepository.load).mockResolvedValue(appState(saved));
+            await useSettingsStore.getState().initialize();
+            expect(useSettingsStore.getState().settings).toMatchObject({
+                invokeSyncBoards: parent !== false,
+                syncBoardsToCollections: parent !== false,
+                lastSyncedAt: 123,
+            });
+            expect(useSettingsStore.getState().settings.invokeDbSnapshot).toBe(historical);
+            useSettingsStore.getState().setSettings({ syncBoardsToCollections: parent === false, theme: 'light' });
+            await useSettingsStore.getState().flushSettings();
+            const updater = vi.mocked(appRepository.update).mock.calls.at(-1)?.[0];
+            if (!updater) throw new Error('Expected a settings write');
+            const persisted = await updater(appState(saved));
+            expect(persisted.settings).toMatchObject({
+                invokeSyncBoards: parent !== false,
+                syncBoardsToCollections: parent !== false,
+                theme: 'light',
+                lastSyncedAt: 123,
+            });
+            expect(persisted.settings.invokeDbSnapshot).toBe(historical);
+            expect(persisted.settings.invokeDbSnapshots).toEqual([historical]);
+        }
+    );
 
     it('should load API key from keyring on initialize', async () => {
         vi.mocked(appRepository.load).mockResolvedValue(appState({} as AppSettings));
@@ -136,7 +179,7 @@ describe('SettingsStore', () => {
             collections: [],
             smartCollections: [],
             settings: {} as AppSettings,
-            recentSearches: []
+            recentSearches: [],
         });
 
         await useSettingsStore.getState().initialize();
@@ -161,7 +204,7 @@ describe('SettingsStore', () => {
                 monitoredFolders: [savedFolder],
                 invokeSyncBoards: false,
             } as AppSettings,
-            recentSearches: []
+            recentSearches: [],
         });
 
         await useSettingsStore.getState().initialize();
@@ -173,6 +216,31 @@ describe('SettingsStore', () => {
         expect(settings.invokeSyncFavorites).toBe(true);
         expect(settings.autoCheckForUpdates).toBe(true);
         expect(settings.thumbnailOptimizationProfile).toBe('balanced');
+    });
+
+    // Settings saved before the workflow graph had preferences must still load, with the graph's defaults.
+    it('loads an older settings file without workflow graph preferences with their defaults', async () => {
+        vi.mocked(appRepository.load).mockResolvedValue(appState({ theme: 'light', monitoredFolders: [] } as unknown as AppSettings));
+
+        await useSettingsStore.getState().initialize();
+
+        expect(useSettingsStore.getState().settings.theme).toBe('light');
+        expect(useSettingsStore.getState().settings.workflowGraph).toEqual({
+            palette: 'quiet',
+            wireShape: 'bundled',
+            wireWidth: 'normal',
+            movingDots: true,
+            showMap: true,
+        });
+    });
+
+    it('restores saved workflow graph preferences, and the default for an unknown one', async () => {
+        const workflowGraph = { palette: 'familiar', wireShape: 'spiral', wireWidth: 'thin', movingDots: false, showMap: false };
+        vi.mocked(appRepository.load).mockResolvedValue(appState({ workflowGraph } as unknown as AppSettings));
+
+        await useSettingsStore.getState().initialize();
+
+        expect(useSettingsStore.getState().settings.workflowGraph).toEqual({ ...workflowGraph, wireShape: 'bundled' });
     });
 
     it('should preserve persisted gallery layout mode on initialize', async () => {
@@ -187,7 +255,7 @@ describe('SettingsStore', () => {
         const legacySettings = {
             googleGeminiApiKey: 'legacy-key',
             theme: 'light',
-            monitoredFolders: []
+            monitoredFolders: [],
         };
         vi.mocked(appRepository.load).mockResolvedValue(appState(legacySettings as unknown as AppSettings));
         vi.mocked(commands.loadApiKey).mockResolvedValue({ status: 'ok', data: null });
@@ -196,7 +264,7 @@ describe('SettingsStore', () => {
 
         // Should have called saveApiKey with the legacy key
         expect(commands.saveApiKey).toHaveBeenCalledWith('legacy-key');
-        
+
         // Should have cleared legacy key from settings
         expect(useSettingsStore.getState().settings.googleGeminiApiKey).toBeUndefined();
         expect(useSettingsStore.getState().geminiApiKey).toBe('legacy-key');
@@ -207,36 +275,37 @@ describe('SettingsStore', () => {
 
     it('hydrates loaded settings when best-effort legacy API key cleanup fails', async () => {
         const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-        vi.mocked(appRepository.load).mockResolvedValue(appState({
-            googleGeminiApiKey: 'legacy-key',
-            theme: 'light',
-            monitoredFolders: [],
-            maskedKeywords: ['private'],
-        } as unknown as AppSettings));
+        vi.mocked(appRepository.load).mockResolvedValue(
+            appState({
+                googleGeminiApiKey: 'legacy-key',
+                theme: 'light',
+                monitoredFolders: [],
+                maskedKeywords: ['private'],
+            } as unknown as AppSettings)
+        );
         vi.mocked(commands.loadApiKey).mockResolvedValue({ status: 'ok', data: 'secure-key' });
         vi.mocked(appRepository.update).mockRejectedValueOnce(new Error('disk full'));
 
         await useSettingsStore.getState().initialize();
 
-        expect(useSettingsStore.getState()).toEqual(expect.objectContaining({
-            isLoaded: true,
-            geminiApiKey: 'secure-key',
-            settings: expect.objectContaining({
-                theme: 'light',
-                maskedKeywords: ['private'],
-            }),
-        }));
-        expect(useSettingsStore.getState().settings.googleGeminiApiKey).toBeUndefined();
-        expect(error).toHaveBeenCalledWith(
-            '[SettingsStore] Failed to remove legacy API key from persisted settings:',
-            expect.any(Error)
+        expect(useSettingsStore.getState()).toEqual(
+            expect.objectContaining({
+                isLoaded: true,
+                geminiApiKey: 'secure-key',
+                settings: expect.objectContaining({
+                    theme: 'light',
+                    maskedKeywords: ['private'],
+                }),
+            })
         );
+        expect(useSettingsStore.getState().settings.googleGeminiApiKey).toBeUndefined();
+        expect(error).toHaveBeenCalledWith('[SettingsStore] Failed to remove legacy API key from persisted settings:', expect.any(Error));
         error.mockRestore();
     });
 
     it('should update API key via setGeminiApiKey', async () => {
         const store = useSettingsStore.getState();
-        
+
         await store.setGeminiApiKey('new-key');
 
         expect(commands.saveApiKey).toHaveBeenCalledWith('new-key');
@@ -245,7 +314,7 @@ describe('SettingsStore', () => {
 
     it('should delete API key via setGeminiApiKey(null)', async () => {
         const store = useSettingsStore.getState();
-        
+
         await store.setGeminiApiKey(null);
 
         expect(commands.deleteApiKey).toHaveBeenCalled();
@@ -262,7 +331,7 @@ describe('SettingsStore', () => {
 
     it.each([
         ['save', 'key'],
-        ['delete', null]
+        ['delete', null],
     ] as const)('rejects %s API key command errors', async (operation, key) => {
         const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
         if (operation === 'save') {
@@ -279,12 +348,15 @@ describe('SettingsStore', () => {
     it('applies object and functional settings updates and debounces repository persistence', async () => {
         vi.mocked(appRepository.load).mockResolvedValue({
             settings: useSettingsStore.getState().settings,
-            images: [], collections: [], smartCollections: [], recentSearches: []
+            images: [],
+            collections: [],
+            smartCollections: [],
+            recentSearches: [],
         });
         useSettingsStore.setState({ initializationStatus: 'ready', isLoaded: true });
 
         useSettingsStore.getState().setSettings({ theme: 'light' });
-        useSettingsStore.getState().setSettings(previous => ({ thumbnailSize: previous.thumbnailSize + 25 }));
+        useSettingsStore.getState().setSettings((previous) => ({ thumbnailSize: previous.thumbnailSize + 25 }));
         expect(useSettingsStore.getState().settings.theme).toBe('light');
         expect(useSettingsStore.getState().settings.thumbnailSize).toBe(225);
 
@@ -334,7 +406,11 @@ describe('SettingsStore', () => {
 
         expect(useSettingsStore.getState().settings).toBe(visibleSettings);
         const updater = vi.mocked(appRepository.update).mock.calls[0][0];
-        expect(updater(appState(visibleSettings)).settings).toBe(purgeSettings);
+        expect(updater(appState(visibleSettings)).settings).toEqual({
+            ...purgeSettings,
+            invokeSyncBoards: true,
+            syncBoardsToCollections: true,
+        });
     });
 
     it('does not persist pre-initialization default updates', async () => {
@@ -344,73 +420,94 @@ describe('SettingsStore', () => {
         expect(appRepository.update).not.toHaveBeenCalled();
     });
 
-    it('registers new monitored, resource, and InvokeAI paths', async () => {
+    it('asks Rust to grant new monitored and resource folders but not a typed InvokeAI root', async () => {
         useSettingsStore.getState().setSettings({
             monitoredFolders: [{ id: 'folder', path: 'C:/images', isActive: true, imageCount: 0 }],
             resourceFolders: ['C:/models'],
-            invokeAiPath: 'C:/invokeai'
+            invokeAiPath: 'C:/invokeai',
         });
         await Promise.resolve();
 
-        expect(mocks.ensureAssetPathAccessible).toHaveBeenCalledWith('C:/images', { assumeDirectory: true });
-        expect(mocks.ensureAssetPathAccessible).toHaveBeenCalledWith('C:/models', { assumeDirectory: true });
-        expect(mocks.ensureAssetPathAccessible).toHaveBeenCalledWith('C:/invokeai', { assumeDirectory: true });
+        // #392: library folders go through the Rust grant registry so they survive restarts.
+        expect(mocks.requestLibraryFolderGrant).toHaveBeenCalledWith('C:/images', 'monitoredFolder');
+        expect(mocks.requestLibraryFolderGrant).toHaveBeenCalledWith('C:/models', 'resourceFolder');
+        // The InvokeAI root commits on every keystroke; Rust grants it only when the
+        // user picks or confirms it, never from a settings write (#392).
+        expect(mocks.requestLibraryFolderGrant).toHaveBeenCalledTimes(2);
+    });
+
+    it('revokes the grant of removed monitored and resource folders', async () => {
+        const folder = { id: 'folder', path: 'C:/images', isActive: true, imageCount: 0 };
+        useSettingsStore.setState((state) => ({
+            settings: { ...state.settings, monitoredFolders: [folder], resourceFolders: ['C:/models'] },
+        }));
+
+        useSettingsStore.getState().setSettings({ monitoredFolders: [], resourceFolders: [] });
+        await Promise.resolve();
+
+        expect(mocks.revokeLibraryGrant).toHaveBeenCalledWith('C:/images', 'monitoredFolder');
+        expect(mocks.revokeLibraryGrant).toHaveBeenCalledWith('C:/models', 'resourceFolder');
+        expect(mocks.requestLibraryFolderGrant).not.toHaveBeenCalled();
     });
 
     it('skips existing and browser-mock asset paths', async () => {
         const folder = { id: 'folder', path: 'C:/images', isActive: true, imageCount: 0 };
-        useSettingsStore.setState(state => ({
-            settings: { ...state.settings, monitoredFolders: [folder], resourceFolders: ['C:/models'], invokeAiPath: 'C:/invokeai' }
+        useSettingsStore.setState((state) => ({
+            settings: { ...state.settings, monitoredFolders: [folder], resourceFolders: ['C:/models'], invokeAiPath: 'C:/invokeai' },
         }));
         useSettingsStore.getState().setSettings({ theme: 'light' });
-        expect(mocks.ensureAssetPathAccessible).not.toHaveBeenCalled();
+        expect(mocks.requestLibraryFolderGrant).not.toHaveBeenCalled();
 
         mocks.browserMockMode = true;
         useSettingsStore.getState().setSettings({
-            monitoredFolders: [...useSettingsStore.getState().settings.monitoredFolders, { id: 'new', path: 'D:/new', isActive: true, imageCount: 0 }],
+            monitoredFolders: [
+                ...useSettingsStore.getState().settings.monitoredFolders,
+                { id: 'new', path: 'D:/new', isActive: true, imageCount: 0 },
+            ],
             resourceFolders: ['C:/models', 'D:/models'],
-            invokeAiPath: 'D:/invokeai'
+            invokeAiPath: 'D:/invokeai',
         });
-        expect(mocks.ensureAssetPathAccessible).not.toHaveBeenCalled();
+        expect(mocks.requestLibraryFolderGrant).not.toHaveBeenCalled();
     });
 
     it('contains asynchronous scope registration failures', async () => {
         const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-        mocks.ensureAssetPathAccessible.mockRejectedValue(new Error('scope failed'));
+        mocks.requestLibraryFolderGrant.mockRejectedValue(new Error('scope failed'));
         useSettingsStore.getState().setSettings({
             monitoredFolders: [{ id: 'folder', path: 'C:/images', isActive: true, imageCount: 0 }],
             resourceFolders: ['C:/models'],
-            invokeAiPath: 'C:/invokeai'
+            invokeAiPath: 'C:/invokeai',
         });
         await Promise.resolve();
         await Promise.resolve();
 
         expect(error).toHaveBeenCalledWith('[SettingsStore] Failed to register new folder scope:', expect.any(Error));
         expect(error).toHaveBeenCalledWith('[SettingsStore] Failed to register resource folder scope:', expect.any(Error));
-        expect(error).toHaveBeenCalledWith('[SettingsStore] Failed to register InvokeAI scope:', expect.any(Error));
         error.mockRestore();
     });
 
     it('updates privacy and only the matching folder scan cursor', () => {
-        useSettingsStore.setState(state => ({
+        useSettingsStore.setState((state) => ({
             settings: {
                 ...state.settings,
                 monitoredFolders: [
                     { id: 'one', path: 'C:/one', isActive: true, imageCount: 0, initialScanPending: true, initialScanCancelled: true },
-                    { id: 'two', path: 'C:/two', isActive: true, imageCount: 0 }
-                ]
-            }
+                    { id: 'two', path: 'C:/two', isActive: true, imageCount: 0 },
+                ],
+            },
         }));
 
         useSettingsStore.getState().setPrivacyEnabled(false);
         useSettingsStore.getState().updateFolderLastScanned('one', 123);
 
         expect(useSettingsStore.getState().privacyEnabled).toBe(false);
-        expect(useSettingsStore.getState().settings.monitoredFolders[0]).toEqual(expect.objectContaining({
-            lastScanned: 123,
-            initialScanPending: false,
-            initialScanCancelled: false
-        }));
+        expect(useSettingsStore.getState().settings.monitoredFolders[0]).toEqual(
+            expect.objectContaining({
+                lastScanned: 123,
+                initialScanPending: false,
+                initialScanCancelled: false,
+            })
+        );
         expect(useSettingsStore.getState().settings.monitoredFolders[1].lastScanned).toBeUndefined();
     });
 
@@ -422,16 +519,18 @@ describe('SettingsStore', () => {
 
     it('shares concurrent initialization so a stale second load cannot overwrite a later settings flush', async () => {
         let resolveScope!: () => void;
-        mocks.ensureConfiguredAssetPathsAccessible.mockReturnValueOnce(new Promise<void>(resolve => {
-            resolveScope = resolve;
-        }));
-        vi.mocked(appRepository.load).mockResolvedValue(appState({
-            ...useSettingsStore.getState().settings,
-            maskedKeywords: ['persisted-old']
-        }));
-        vi.mocked(appRepository.update).mockImplementation(async updater => (
-            updater(appState(useSettingsStore.getState().settings))
-        ));
+        mocks.waitForLibraryGrants.mockReturnValueOnce(
+            new Promise<void>((resolve) => {
+                resolveScope = resolve;
+            })
+        );
+        vi.mocked(appRepository.load).mockResolvedValue(
+            appState({
+                ...useSettingsStore.getState().settings,
+                maskedKeywords: ['persisted-old'],
+            })
+        );
+        vi.mocked(appRepository.update).mockImplementation(async (updater) => updater(appState(useSettingsStore.getState().settings)));
 
         const first = useSettingsStore.getState().initialize();
         const concurrent = useSettingsStore.getState().initialize();
@@ -454,10 +553,12 @@ describe('SettingsStore', () => {
         const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
         vi.mocked(commands.loadApiKey).mockRejectedValueOnce(new Error('keyring failed'));
         vi.mocked(commands.saveApiKey).mockRejectedValueOnce(new Error('migration failed'));
-        vi.mocked(appRepository.load).mockResolvedValue(appState({
-            ...useSettingsStore.getState().settings,
-            googleGeminiApiKey: 'legacy'
-        }));
+        vi.mocked(appRepository.load).mockResolvedValue(
+            appState({
+                ...useSettingsStore.getState().settings,
+                googleGeminiApiKey: 'legacy',
+            })
+        );
 
         await useSettingsStore.getState().initialize();
 
@@ -470,26 +571,51 @@ describe('SettingsStore', () => {
     it('prefers the environment key and preserves an explicit development mode', async () => {
         vi.stubEnv('API_KEY', 'environment-key');
         vi.mocked(commands.loadApiKey).mockResolvedValueOnce({ status: 'error', error: 'unavailable' });
-        vi.mocked(appRepository.load).mockResolvedValue(appState({
-            ...useSettingsStore.getState().settings,
-            devMode: false
-        }));
+        vi.mocked(appRepository.load).mockResolvedValue(
+            appState({
+                ...useSettingsStore.getState().settings,
+                devMode: false,
+            })
+        );
 
         await useSettingsStore.getState().initialize();
 
         expect(useSettingsStore.getState().geminiApiKey).toBe('environment-key');
         expect(useSettingsStore.getState().settings.devMode).toBe(false);
-        expect(mocks.ensureConfiguredAssetPathsAccessible).toHaveBeenCalled();
     });
 
-    it('initializes in browser mode without keyring or asset-scope access', async () => {
+    // #392: the webview no longer registers settings folders itself. Rust grants
+    // them at start, so the library (shown once settings are loaded) must wait for
+    // that, with or without saved settings.
+    it.each([
+        ['saved settings', () => appState(useSettingsStore.getState().settings)],
+        ['no saved settings', () => ({ settings: null }) as unknown as AppState],
+    ])('stays loading until Rust has restored the library grants, with %s', async (_label, loaded) => {
+        let openGate!: () => void;
+        mocks.waitForLibraryGrants.mockReturnValueOnce(
+            new Promise<void>((resolve) => {
+                openGate = resolve;
+            })
+        );
+        vi.mocked(appRepository.load).mockResolvedValue(loaded());
+
+        const initializing = useSettingsStore.getState().initialize();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(mocks.waitForLibraryGrants).toHaveBeenCalledOnce();
+        expect(useSettingsStore.getState().isLoaded).toBe(false);
+
+        openGate();
+        await initializing;
+        expect(useSettingsStore.getState().isLoaded).toBe(true);
+    });
+
+    it('initializes in browser mode without keyring access', async () => {
         mocks.browserMockMode = true;
         vi.mocked(appRepository.load).mockResolvedValue(appState({} as AppSettings));
 
         await useSettingsStore.getState().initialize();
 
         expect(commands.loadApiKey).not.toHaveBeenCalled();
-        expect(mocks.ensureConfiguredAssetPathsAccessible).not.toHaveBeenCalled();
         expect(useSettingsStore.getState().isLoaded).toBe(true);
     });
 
@@ -499,10 +625,12 @@ describe('SettingsStore', () => {
 
         await useSettingsStore.getState().initialize();
 
-        expect(useSettingsStore.getState()).toEqual(expect.objectContaining({
-            initializationStatus: 'failed',
-            isLoaded: false,
-        }));
+        expect(useSettingsStore.getState()).toEqual(
+            expect.objectContaining({
+                initializationStatus: 'failed',
+                isLoaded: false,
+            })
+        );
         expect(error).toHaveBeenCalledWith('[SettingsStore] Failed to load settings', expect.any(Error));
 
         useSettingsStore.getState().setSettings({
@@ -513,16 +641,20 @@ describe('SettingsStore', () => {
         await vi.advanceTimersByTimeAsync(1000);
         expect(appRepository.update).not.toHaveBeenCalled();
 
-        vi.mocked(appRepository.load).mockResolvedValueOnce(appState({
-            ...createDefaultAppSettings(),
-            theme: 'dark',
-            maskedKeywords: ['retry-loaded']
-        }));
+        vi.mocked(appRepository.load).mockResolvedValueOnce(
+            appState({
+                ...createDefaultAppSettings(),
+                theme: 'dark',
+                maskedKeywords: ['retry-loaded'],
+            })
+        );
         await useSettingsStore.getState().initialize();
-        expect(useSettingsStore.getState()).toEqual(expect.objectContaining({
-            initializationStatus: 'ready',
-            isLoaded: true,
-        }));
+        expect(useSettingsStore.getState()).toEqual(
+            expect.objectContaining({
+                initializationStatus: 'ready',
+                isLoaded: true,
+            })
+        );
         expect(useSettingsStore.getState().settings.theme).toBe('dark');
         expect(useSettingsStore.getState().settings.maskedKeywords).toEqual(['retry-loaded']);
         error.mockRestore();
@@ -543,7 +675,7 @@ describe('SettingsStore', () => {
     });
 
     it('does not stale the privacy index when only inactive saved keywords change', () => {
-        useSettingsStore.setState(state => ({
+        useSettingsStore.setState((state) => ({
             privacyEnabled: true,
             privacyMaskIndexStatus: 'ready',
             settings: {
@@ -560,7 +692,7 @@ describe('SettingsStore', () => {
     });
 
     it('marks the privacy index stale when prompt masking changes the effective list', () => {
-        useSettingsStore.setState(state => ({
+        useSettingsStore.setState((state) => ({
             privacyEnabled: true,
             privacyMaskIndexStatus: 'ready',
             settings: {
@@ -584,17 +716,21 @@ describe('SettingsStore', () => {
         });
 
         useSettingsStore.getState().setPrivacyEnabled(false);
-        expect(useSettingsStore.getState()).toEqual(expect.objectContaining({
-            privacyEnabled: false,
-            privacyMaskIndexStatus: 'ready',
-            privacyMaskIndexError: null,
-        }));
+        expect(useSettingsStore.getState()).toEqual(
+            expect.objectContaining({
+                privacyEnabled: false,
+                privacyMaskIndexStatus: 'ready',
+                privacyMaskIndexError: null,
+            })
+        );
 
         useSettingsStore.getState().setPrivacyEnabled(true);
-        expect(useSettingsStore.getState()).toEqual(expect.objectContaining({
-            privacyEnabled: true,
-            privacyMaskIndexStatus: 'pending',
-            privacyMaskIndexError: null,
-        }));
+        expect(useSettingsStore.getState()).toEqual(
+            expect.objectContaining({
+                privacyEnabled: true,
+                privacyMaskIndexStatus: 'pending',
+                privacyMaskIndexError: null,
+            })
+        );
     });
 });

@@ -15,9 +15,7 @@ export const formatCount = (count: number): string => {
 
     if (count < 1000000) {
         const kValue = count / 1000;
-        return kValue >= 10
-            ? `${kValue.toFixed(1)}k`
-            : `${kValue.toFixed(1)}k`; // Could be more specific if 1.0k vs 1k is desired
+        return kValue >= 10 ? `${kValue.toFixed(1)}k` : `${kValue.toFixed(1)}k`; // Could be more specific if 1.0k vs 1k is desired
     }
 
     const mValue = count / 1000000;
@@ -40,6 +38,17 @@ export const formatCountCompact = (count: number): string => {
     }
 
     return format(count / 1000000, 'M');
+};
+
+/**
+ * Reads a model name from a metadata value typed as a string that may hold a nested model record,
+ * such as InvokeAI's `{ name, key, hash, base, type }`. Returns the record's `name` only when it is
+ * a string, so users never see or group by "[object Object]".
+ */
+export const readModelName = (model: unknown): string => {
+    if (typeof model === 'string') return model;
+    if (model && typeof model === 'object' && 'name' in model && typeof model.name === 'string') return model.name;
+    return '';
 };
 
 /**

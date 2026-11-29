@@ -30,7 +30,7 @@ const getLocalConfig = (): LocalAiConfig => {
     return {
         baseUrl: settings?.localAiBaseUrl?.trim() || DEFAULT_LOCAL_AI_BASE_URL,
         model: settings?.localAiModel || '',
-        visionModel: settings?.localAiVisionModel || settings?.localAiModel || ''
+        visionModel: settings?.localAiVisionModel || settings?.localAiModel || '',
     };
 };
 

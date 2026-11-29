@@ -98,10 +98,7 @@ describe('MetadataInfoTab', () => {
     });
 
     it('shows source badges only for genuinely modified values', () => {
-        renderTab(image(
-            metadata({ model: 'Unknown', sampler: 'DDIM', cfg: 7.00001 }),
-            metadata({ model: '', sampler: 'Euler', cfg: 7 }),
-        ));
+        renderTab(image(metadata({ model: 'Unknown', sampler: 'DDIM', cfg: 7.00001 }), metadata({ model: '', sampler: 'Euler', cfg: 7 })));
 
         expect(screen.getByRole('button', { name: 'Source: user override' })).toBeTruthy();
         expect(screen.getByText('Sampler').parentElement?.textContent).toContain('DDIM');
@@ -157,10 +154,7 @@ describe('MetadataInfoTab', () => {
     });
 
     it('shows a read-only original prompt without mutating the editable draft', () => {
-        const { props } = renderTab(image(
-            metadata({ positivePrompt: 'Current prompt' }),
-            metadata({ positivePrompt: 'Imported prompt' }),
-        ));
+        const { props } = renderTab(image(metadata({ positivePrompt: 'Current prompt' }), metadata({ positivePrompt: 'Imported prompt' })));
 
         fireEvent.click(screen.getByRole('button', { name: 'Original' }));
         const prompt = screen.getByRole('textbox', { name: 'Positive prompt' });
@@ -170,15 +164,55 @@ describe('MetadataInfoTab', () => {
         expect(props.setPromptValue).not.toHaveBeenCalled();
     });
 
+    it('marks a prompt typed into a prompt enhancer and explains why it is shown', () => {
+        const parsed = metadata({ positivePrompt: 'A night street', positivePromptBeforeEnhancer: true });
+        renderTab(image(parsed, parsed));
+
+        fireEvent.click(screen.getByRole('button', { name: 'Original Prompt' }));
+        expect(screen.getByRole('tooltip').textContent).toBe(
+            "An AI prompt enhancer rewrote this prompt before the image was generated. The rewritten version isn't saved in the image, so this is the original prompt."
+        );
+    });
+
+    it('shows the enhancer mark inside the read-only prompt text and hides it while the user edits', () => {
+        const parsed = metadata({ positivePrompt: 'A night street', positivePromptBeforeEnhancer: true });
+        renderTab(image(parsed, parsed));
+
+        const prompt = screen.getByRole('textbox', { name: 'Positive prompt' });
+        expect(prompt.contains(screen.getByRole('button', { name: 'Original Prompt' }))).toBe(true);
+
+        fireEvent.click(screen.getByRole('button', { name: 'Edit Positive prompt' }));
+        expect(screen.queryByRole('button', { name: 'Original Prompt' })).toBeNull();
+    });
+
+    it('does not mark prompts without an enhancer request', () => {
+        const parsed = metadata({ positivePrompt: 'A night street' });
+        renderTab(image(parsed, parsed));
+
+        expect(screen.queryByRole('button', { name: 'Original Prompt' })).toBeNull();
+    });
+
+    it('drops the enhancer mark once the user replaces the prompt, and keeps it on the parsed original', () => {
+        renderTab(
+            image(
+                metadata({ positivePrompt: 'My own prompt', positivePromptBeforeEnhancer: true }),
+                metadata({ positivePrompt: 'A night street', positivePromptBeforeEnhancer: true })
+            )
+        );
+
+        expect(screen.queryByRole('button', { name: 'Original Prompt' })).toBeNull();
+        fireEvent.click(screen.getByRole('button', { name: 'Original' }));
+        expect(screen.getByRole('button', { name: 'Original Prompt' })).not.toBeNull();
+    });
+
     it('only shows revert when editable metadata differs', () => {
         const unchanged = renderTab(image(metadata({ steps: 0 }), metadata({ steps: 20 })));
         expect(screen.queryByRole('button', { name: 'Revert All Metadata to Original' })).toBeNull();
         unchanged.unmount();
 
-        const { props } = renderTab(image(
-            metadata({ positivePrompt: 'Recovered prompt' }),
-            metadata({ positivePrompt: 'Original prompt' }),
-        ));
+        const { props } = renderTab(
+            image(metadata({ positivePrompt: 'Recovered prompt' }), metadata({ positivePrompt: 'Original prompt' }))
+        );
         fireEvent.click(screen.getByRole('button', { name: 'Revert All Metadata to Original' }));
         expect(props.onRevertMetadata).toHaveBeenCalledWith('C:/library/image.png');
     });
@@ -195,26 +229,65 @@ describe('MetadataInfoTab', () => {
     });
 
     it('copies raw A1111 data and formats normalized parameters otherwise', () => {
-        const raw = renderTab(image(metadata({
-            tool: GeneratorTool.AUTOMATIC1111,
-            rawParameters: 'raw generation parameters',
-        }), metadata()));
+        const raw = renderTab(
+            image(
+                metadata({
+                    tool: GeneratorTool.AUTOMATIC1111,
+                    rawParameters: 'raw generation parameters',
+                }),
+                metadata()
+            )
+        );
         const copyGenerationData = screen.getByRole('button', { name: 'Copy generation data' });
         fireEvent.mouseEnter(copyGenerationData);
-        expect(screen.getByRole('tooltip').textContent).toBe('Copy prompts and generation settings in the best available source-compatible format.');
+        expect(screen.getByRole('tooltip').textContent).toBe(
+            'Copy prompts and generation settings in the best available source-compatible format.'
+        );
         fireEvent.click(copyGenerationData);
         expect(navigator.clipboard.writeText).toHaveBeenCalledWith('raw generation parameters');
         expect(screen.getByRole('button', { name: 'Generation parameters' }).getAttribute('aria-expanded')).toBe('true');
         raw.unmount();
 
-        renderTab(image(metadata({
-            positivePrompt: 'A castle', negativePrompt: 'fog', steps: 0, sampler: '', cfg: 8,
-            seed: 0, modelHash: 'abc', model: 'Model X', tool: GeneratorTool.COMFYUI,
-        }), metadata()), { negativePromptValue: 'fog' });
+        renderTab(
+            image(
+                metadata({
+                    positivePrompt: 'A castle',
+                    negativePrompt: 'fog',
+                    steps: 0,
+                    sampler: '',
+                    cfg: 8,
+                    seed: 0,
+                    modelHash: 'abc',
+                    model: 'Model X',
+                    tool: GeneratorTool.COMFYUI,
+                }),
+                metadata()
+            ),
+            { negativePromptValue: 'fog' }
+        );
         fireEvent.click(screen.getByRole('button', { name: 'Copy generation data' }));
         expect(navigator.clipboard.writeText).toHaveBeenCalledWith(
-            'A castle\nNegative prompt: fog\nSteps: 0, Sampler: Euler a, CFG scale: 8, Seed: 0, Size: 100x100, Model hash: abc, Model: Model X',
+            'A castle\nNegative prompt: fog\nSteps: 0, Sampler: Euler a, CFG scale: 8, Seed: 0, Size: 100x100, Model hash: abc, Model: Model X'
         );
+    });
+
+    it('copies the name of a record-shaped model, never [object Object]', () => {
+        const record = { name: 'Record model', key: 'k', hash: 'h', base: 'sdxl', type: 'main' };
+        renderTab(
+            image(
+                metadata({
+                    positivePrompt: 'A castle',
+                    model: record as unknown as string,
+                    tool: GeneratorTool.COMFYUI,
+                }),
+                metadata()
+            )
+        );
+        fireEvent.click(screen.getByRole('button', { name: 'Copy generation data' }));
+
+        const copied = vi.mocked(navigator.clipboard.writeText).mock.calls.at(-1)?.[0] ?? '';
+        expect(copied).toContain('Model: Record model');
+        expect(copied).not.toContain('[object Object]');
     });
 
     it('copies prompt text and clears feedback after two seconds', () => {
@@ -279,11 +352,85 @@ describe('MetadataInfoTab', () => {
         expect(props.onUpdateModel).not.toHaveBeenCalled();
     });
 
+    it.each(['Positive', 'Negative'])(
+        'resets the unsaved %s prompt flag and suggestions when the viewer moves to another image',
+        (field) => {
+            const first = image(metadata(), metadata());
+            const { props, rerender } = renderTab(first, { availableTags: ['castle'] });
+            const staleFramesAfterNavigation: string[] = [];
+            let watching = false;
+            const ui = (value: AIImage) => (
+                <React.Profiler
+                    id="info-tab"
+                    onRender={() => {
+                        if (
+                            watching &&
+                            (document.querySelector('.border-ember-300') || screen.queryByRole('button', { name: /castle/i }))
+                        ) {
+                            staleFramesAfterNavigation.push(document.body.textContent ?? '');
+                        }
+                    }}
+                >
+                    <MetadataInfoTab {...props} image={value} />
+                </React.Profiler>
+            );
+            rerender(ui(first));
+
+            fireEvent.click(screen.getByRole('button', { name: `Edit ${field} prompt` }));
+            fireEvent.change(screen.getByRole('textbox', { name: `${field} prompt` }), { target: { value: 'portrait, cas' } });
+            expect(document.querySelectorAll('.border-ember-300')).toHaveLength(1);
+            expect(screen.queryAllByRole('button', { name: /castle/i })).toHaveLength(field === 'Positive' ? 1 : 0);
+
+            watching = true;
+            rerender(ui({ ...first, id: 'C:/library/next.png' }));
+
+            expect(document.querySelector('.border-ember-300')).toBeNull();
+            expect(screen.queryByRole('button', { name: /castle/i })).toBeNull();
+            expect(staleFramesAfterNavigation).toEqual([]);
+            expect(props.onUpdatePrompt).not.toHaveBeenCalled();
+            expect(props.onUpdateNegativePrompt).not.toHaveBeenCalled();
+        }
+    );
+
+    it('leaves the read-only original prompt view when the viewer moves to another image, with no stale frame', () => {
+        const first = image(metadata({ positivePrompt: 'Current prompt' }), metadata({ positivePrompt: 'Imported prompt' }));
+        const { props, rerender } = renderTab(first);
+        const originalPromptFramesAfterNavigation: boolean[] = [];
+        let watching = false;
+        const ui = (value: AIImage) => (
+            <React.Profiler
+                id="info-tab"
+                onRender={() => {
+                    if (watching) originalPromptFramesAfterNavigation.push(document.body.textContent?.includes('Imported prompt') ?? false);
+                }}
+            >
+                <MetadataInfoTab {...props} image={value} />
+            </React.Profiler>
+        );
+        rerender(ui(first));
+        fireEvent.click(screen.getByRole('button', { name: 'Original' }));
+        expect(screen.getByRole('textbox', { name: 'Positive prompt' }).textContent).toBe('Imported prompt');
+        expect(screen.queryByRole('button', { name: 'Edit Positive prompt' })).toBeNull();
+
+        watching = true;
+        rerender(ui({ ...first, id: 'C:/library/next.png' }));
+
+        expect(screen.getByRole('textbox', { name: 'Positive prompt' }).textContent).toBe('Current prompt');
+        expect(screen.getByRole('button', { name: 'Edit Positive prompt' })).toBeTruthy();
+        expect(originalPromptFramesAfterNavigation.length).toBeGreaterThan(0);
+        expect(originalPromptFramesAfterNavigation.every((showsOriginal) => !showsOriginal)).toBe(true);
+    });
+
     it('renders only populated optional parameter and resource rows', () => {
-        const { props } = renderTab(image(metadata({
-            hiresSteps: 10,
-            loras: ['detail-lora'],
-        }), metadata()));
+        const { props } = renderTab(
+            image(
+                metadata({
+                    hiresSteps: 10,
+                    loras: ['detail-lora'],
+                }),
+                metadata()
+            )
+        );
 
         expect(screen.getByText('Hires Steps').parentElement?.textContent).toContain('10');
         expect(screen.queryByText('Hires Upscale')).toBeNull();
@@ -294,10 +441,15 @@ describe('MetadataInfoTab', () => {
     });
 
     it('groups populated generation resources separately from smart tags', () => {
-        renderTab(image(metadata({
-            positivePrompt: 'portrait, dramatic lighting',
-            loras: ['detail-lora'],
-        }), metadata()));
+        renderTab(
+            image(
+                metadata({
+                    positivePrompt: 'portrait, dramatic lighting',
+                    loras: ['detail-lora'],
+                }),
+                metadata()
+            )
+        );
 
         const tagsSection = screen.getByRole('heading', { name: 'Smart Tags' }).closest('section');
         const resourcesSection = screen.getByRole('heading', { name: 'Resources' }).closest('section');
@@ -333,10 +485,9 @@ describe('MetadataInfoTab', () => {
     });
 
     it('shows an unresolved model hash once without treating it as a user model', () => {
-        const { props } = renderTab(image(
-            metadata({ model: 'Unknown', modelHash: 'f8bb2922e1' }),
-            metadata({ model: 'Unknown', modelHash: 'f8bb2922e1' }),
-        ));
+        const { props } = renderTab(
+            image(metadata({ model: 'Unknown', modelHash: 'f8bb2922e1' }), metadata({ model: 'Unknown', modelHash: 'f8bb2922e1' }))
+        );
 
         expect(screen.getByText('f8bb2922e1')).toBeTruthy();
         expect(screen.getByText('Unresolved hash')).toBeTruthy();
@@ -352,10 +503,12 @@ describe('MetadataInfoTab', () => {
     });
 
     it('shows a resolved model name with its hash as supporting data', () => {
-        renderTab(image(
-            metadata({ model: 'Resolved Model', modelHash: 'f8bb2922e1' }),
-            metadata({ model: 'Resolved Model', modelHash: 'f8bb2922e1' }),
-        ));
+        renderTab(
+            image(
+                metadata({ model: 'Resolved Model', modelHash: 'f8bb2922e1' }),
+                metadata({ model: 'Resolved Model', modelHash: 'f8bb2922e1' })
+            )
+        );
 
         expect(screen.getByText('Resolved Model')).toBeTruthy();
         expect(screen.queryByText('Unresolved hash')).toBeNull();
@@ -372,10 +525,15 @@ describe('MetadataInfoTab', () => {
         const assetGenerator = screen.getByRole('heading', { name: 'Generator software' });
         expect(assetSource.compareDocumentPosition(assetGenerator) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
-        rerender(<MetadataInfoTab {...props} image={image(metadata(), metadata(), {
-            invokeImageName: 'generation.png',
-            invokeImageCategory: 'general',
-        })} />);
+        rerender(
+            <MetadataInfoTab
+                {...props}
+                image={image(metadata(), metadata(), {
+                    invokeImageName: 'generation.png',
+                    invokeImageCategory: 'general',
+                })}
+            />
+        );
         const generatedSource = screen.getByRole('heading', { name: 'Source' });
         const parameters = screen.getByLabelText('Generation parameters');
         expect(parameters.compareDocumentPosition(generatedSource) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
@@ -383,12 +541,18 @@ describe('MetadataInfoTab', () => {
     });
 
     it('routes smart tags and highlights both prompts in their single formatted read surfaces', () => {
-        const { props } = renderTab(image(metadata({
-            positivePrompt: 'portrait,\ndramatic lighting',
-            negativePrompt: 'bad anatomy',
-        }), metadata()), {
-            searchHighlights: { positivePrompt: ['portrait'], negativePrompt: ['anatomy'] },
-        });
+        const { props } = renderTab(
+            image(
+                metadata({
+                    positivePrompt: 'portrait,\ndramatic lighting',
+                    negativePrompt: 'bad anatomy',
+                }),
+                metadata()
+            ),
+            {
+                searchHighlights: { positivePrompt: ['portrait'], negativePrompt: ['anatomy'] },
+            }
+        );
 
         const positiveHighlight = document.querySelectorAll('[data-terms="portrait"]');
         const negativeHighlight = document.querySelectorAll('[data-terms="anatomy"]');
@@ -415,10 +579,7 @@ describe('MetadataInfoTab', () => {
     });
 
     it('restores the displayed prompt values when Escape follows an immediate re-edit', () => {
-        const staleImage = image(
-            metadata({ positivePrompt: 'Stale positive', negativePrompt: 'Stale negative' }),
-            metadata(),
-        );
+        const staleImage = image(metadata({ positivePrompt: 'Stale positive', negativePrompt: 'Stale negative' }), metadata());
         const { props } = renderTab(staleImage, {
             promptValue: 'Saved positive',
             negativePromptValue: 'Saved negative',
@@ -458,9 +619,7 @@ describe('MetadataInfoTab', () => {
     });
 
     it('parses compatible clipboard prompts into both editable fields', async () => {
-        vi.mocked(navigator.clipboard.readText).mockResolvedValue(
-            'A lighthouse\nNegative prompt: fog\nSteps: 20, Sampler: Euler',
-        );
+        vi.mocked(navigator.clipboard.readText).mockResolvedValue('A lighthouse\nNegative prompt: fog\nSteps: 20, Sampler: Euler');
         const { props } = renderTab(image(metadata(), metadata()));
 
         fireEvent.click(screen.getByRole('button', { name: 'Parse Prompt from Clipboard' }));

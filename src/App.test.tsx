@@ -1,16 +1,31 @@
 import * as React from 'react';
-import { open } from '@tauri-apps/plugin-dialog';
+import { pickLibraryFiles } from './services/assetScope';
 import { act, fireEvent, render, screen, waitFor } from './test/testUtils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createDefaultAppSettings } from './constants/defaultSettings';
 import { createDefaultFilters } from './utils/filterState';
-import { GeneratorTool, type AIImage, type AppSettings, type Collection, type FilterState, type LayoutMode, type SmartCollection, type ViewMode } from './types';
-import type { InvokeOwnerScopeState } from './contexts/SyncContext';
+import {
+    GeneratorTool,
+    type AIImage,
+    type AppSettings,
+    type Collection,
+    type FilterState,
+    type LayoutMode,
+    type SmartCollection,
+    type SortOption,
+    type ViewMode,
+} from './types';
+import type { ApplyInvokeConnectionOptions, InvokeConnectionApplyOutcome, InvokeOwnerScopeState } from './contexts/SyncContext';
+import type { InvokeConnectionDraft } from './services/invoke/connectionDraft';
 import App from './App';
 import { settingsPersistenceCoordinator } from './utils/settingsPersistenceCoordinator';
 import { useLibraryStore } from './stores/libraryStore';
+import { useInvokeOwnerScopeStore } from './stores/invokeOwnerScopeStore';
+import { ActivityDock } from './components/ui/ActivityDock';
+import { endOwnerSwitchForTest, startOwnerSwitchForTest } from './test/ownerSwitch';
 
 type AppLayoutProbe = {
+    modals: { openModal: (name: 'settings') => void; setInitialSettingsTab: (tab: 'invokeai') => void };
     isInvokeCollectionCatchupPending: boolean;
     forcePrivacyProtectionGate: boolean;
     images: AIImage[];
@@ -34,8 +49,9 @@ type AppLayoutProbe = {
         id: string,
         index: number,
         callback: (index: number) => void,
-        revealGranted?: boolean,
+        revealGranted?: boolean
     ) => void;
+    handleRangeSelection: (indexes: number[], isAdditive: boolean) => void;
     searchProps: {
         onFocus: () => void;
         onBlur: () => void;
@@ -87,6 +103,7 @@ type ImportModalProbe = {
     onClose: () => void;
     onOpenSettings: (tab: string) => void;
     onImportFiles: () => void;
+    onImportVideos: () => void;
 };
 
 type ViewerProbe = {
@@ -143,10 +160,14 @@ const captured = vi.hoisted(() => ({
     importModal: null as ImportModalProbe | null,
     viewer: null as ViewerProbe | null,
     contextMenu: null as ContextMenuProbe | null,
-    updateDialog: null as Record<string, unknown> | null
+    updateDialog: null as Record<string, unknown> | null,
 }));
 
 const mocks = vi.hoisted(() => ({
+    renderInvokeSurfaces: false,
+    inspectInvokeConnection: vi.fn(),
+    applyInvokeConnection: vi.fn(),
+    browseGallery: vi.fn(),
     addToast: vi.fn(),
     settings: null as unknown as AppSettings,
     settingsLoaded: true,
@@ -164,6 +185,7 @@ const mocks = vi.hoisted(() => ({
     setOrdinaryCountsReady: vi.fn(),
     images: [] as AIImage[],
     privacyExposureBlocked: false,
+    imagesFailed: false,
     filters: null as unknown as FilterState,
     setImages: vi.fn(),
     setFilters: vi.fn(),
@@ -180,22 +202,20 @@ const mocks = vi.hoisted(() => ({
     handleSelectionToggle: vi.fn(),
     handleRangeSelection: vi.fn(),
     clearSelection: vi.fn(),
+    selectionList: [] as AIImage[],
+    sortOption: 'date_desc' as SortOption,
     toggleTheme: vi.fn(),
     refreshMaintenanceCounts: vi.fn(),
     toggleAiSearch: vi.fn(),
     submitSearch: vi.fn(),
     aiSearchOptions: null as null | { onOpenSettings: () => void },
-    dragDropOptions: null as null | { onImportFiles: (files: FileList) => void; onImportPaths: (paths: string[]) => void },
+    dragDropOptions: null as null | { onDropFiles: (files: File[]) => void },
     fileInputRef: { current: null as HTMLInputElement | null },
     handleImportFiles: vi.fn().mockResolvedValue(undefined),
     handleImportPaths: vi.fn().mockResolvedValue(undefined),
     handleImportFolders: vi.fn().mockResolvedValue(undefined),
     importImages: vi.fn(),
-    removeImagesFromCollection: vi.fn(async (
-        _imageIds: string[],
-        _collectionId: string,
-        onPersisted?: () => void
-    ) => {
+    removeImagesFromCollection: vi.fn(async (_imageIds: string[], _collectionId: string, onPersisted?: () => void) => {
         onPersisted?.();
         return true;
     }),
@@ -203,15 +223,15 @@ const mocks = vi.hoisted(() => ({
     addImagesToCollection: vi.fn().mockResolvedValue(true),
     deleteCollection: vi.fn().mockResolvedValue(undefined),
     updateCollectionFilters: vi.fn().mockResolvedValue(undefined),
-    handleExportConfirm: vi.fn(),
-    executeDelete: vi.fn(),
+    handleExportConfirm: vi.fn().mockResolvedValue(undefined),
+    executeDelete: vi.fn().mockResolvedValue(undefined),
     openMetadataRecovery: vi.fn(),
     executeMetadataRecovery: vi.fn(),
     handlePinImage: vi.fn(),
     handleFavoriteImage: vi.fn(),
     handleDeleteViewerImage: vi.fn(),
     handleTogglePrivacy: vi.fn(),
-    handleBulkMask: vi.fn(),
+    handleBulkMask: vi.fn().mockResolvedValue(undefined),
     handleShortcutFavorite: vi.fn(),
     handleShortcutPin: vi.fn(),
     handlers: {
@@ -220,7 +240,7 @@ const mocks = vi.hoisted(() => ({
         handleUpdateModel: vi.fn(),
         handleUpdateTool: vi.fn(),
         handleUpdateNotes: vi.fn(),
-        handleRevertMetadata: vi.fn()
+        handleRevertMetadata: vi.fn(),
     },
     startInvokeSync: vi.fn(),
     selectInvokeOwnerScope: vi.fn(),
@@ -233,6 +253,7 @@ const mocks = vi.hoisted(() => ({
     shortcuts: vi.fn(),
     thumbnailQueue: vi.fn(),
     metadataRefresh: vi.fn(),
+    metadataRefreshPause: vi.fn(),
     updater: {
         update: null as null | { version: string; body?: string; date?: string },
         canCheckForUpdates: true,
@@ -242,7 +263,7 @@ const mocks = vi.hoisted(() => ({
         checkForUpdates: vi.fn().mockResolvedValue(undefined),
         openUpdateDialog: vi.fn(),
         dismissUpdateDialog: vi.fn(),
-        installUpdate: vi.fn()
+        installUpdate: vi.fn(),
     },
     modals: {
         modals: {} as Record<string, boolean>,
@@ -264,8 +285,8 @@ const mocks = vi.hoisted(() => ({
         sourceCollectionId: null as string | null,
         slideshowShuffle: false,
         initialSettingsTab: 'general',
-        shortcutsModalTab: 'shortcuts'
-    }
+        shortcutsModalTab: 'shortcuts',
+    },
 }));
 
 const image = (id: string): AIImage => ({
@@ -284,8 +305,8 @@ const image = (id: string): AIImage => ({
         cfg: 7,
         sampler: 'Euler',
         positivePrompt: 'sunset, detailed sky',
-        negativePrompt: ''
-    }
+        negativePrompt: '',
+    },
 });
 
 const createDeferred = <T,>() => {
@@ -299,10 +320,22 @@ const createDeferred = <T,>() => {
 };
 
 vi.mock('./hooks/useToast', () => ({ useToast: () => ({ addToast: mocks.addToast }) }));
-vi.mock('./hooks/useModalManager', () => ({ useModalManager: () => mocks.modals }));
+vi.mock('./hooks/useModalManager', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('./hooks/useModalManager')>();
+    return {
+        useModalManager: () => {
+            const manager = actual.useModalManager();
+            return mocks.renderInvokeSurfaces ? manager : mocks.modals;
+        },
+    };
+});
 vi.mock('./hooks/useAppVersion', () => ({ useAppVersion: () => '1.0.0' }));
+vi.mock('./services/assetScope', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('./services/assetScope')>()),
+    pickLibraryFiles: vi.fn(),
+}));
 vi.mock('./services/db/imageRepo', () => ({
-    getImageWithFullMetadata: (id: string) => mocks.getImageWithFullMetadata(id)
+    getImageWithFullMetadata: (id: string) => mocks.getImageWithFullMetadata(id),
 }));
 vi.mock('./stores/settingsStore', () => {
     const storeState = () => ({
@@ -315,35 +348,39 @@ vi.mock('./stores/settingsStore', () => {
         rollbackSettings: mocks.rollbackSettings,
         flushSettings: mocks.flushSettings,
     });
-    const useSettingsStore = (selector: (state: ReturnType<typeof storeState>) => unknown) => selector({
-        isLoaded: mocks.settingsLoaded,
-        settings: mocks.settings,
-        privacyEnabled: mocks.privacyEnabled,
-        privacyMaskIndexStatus: mocks.privacyMaskIndexStatus,
-        geminiApiKey: mocks.geminiApiKey,
-        setSettings: mocks.setSettings,
-        rollbackSettings: mocks.rollbackSettings,
-        flushSettings: mocks.flushSettings,
-    });
+    const useSettingsStore = (selector: (state: ReturnType<typeof storeState>) => unknown) =>
+        selector({
+            isLoaded: mocks.settingsLoaded,
+            settings: mocks.settings,
+            privacyEnabled: mocks.privacyEnabled,
+            privacyMaskIndexStatus: mocks.privacyMaskIndexStatus,
+            geminiApiKey: mocks.geminiApiKey,
+            setSettings: mocks.setSettings,
+            rollbackSettings: mocks.rollbackSettings,
+            flushSettings: mocks.flushSettings,
+        });
     useSettingsStore.getState = storeState;
     return { useSettingsStore };
 });
 vi.mock('./stores/collectionStore', () => ({
-    useCollectionStore: (selector: (state: {
-        isLoaded: boolean;
-        collections: Collection[];
-        setCollections: typeof mocks.setCollections;
-        refreshCollections: typeof mocks.refreshCollections;
-        refreshCollectionThumbnails: typeof mocks.refreshCollectionThumbnails;
-        setOrdinaryCountsReady: typeof mocks.setOrdinaryCountsReady;
-    }) => unknown) => selector({
-        isLoaded: mocks.collectionsLoaded,
-        collections: mocks.collections,
-        setCollections: mocks.setCollections,
-        refreshCollections: mocks.refreshCollections,
-        refreshCollectionThumbnails: mocks.refreshCollectionThumbnails,
-        setOrdinaryCountsReady: mocks.setOrdinaryCountsReady,
-    })
+    useCollectionStore: (
+        selector: (state: {
+            isLoaded: boolean;
+            collections: Collection[];
+            setCollections: typeof mocks.setCollections;
+            refreshCollections: typeof mocks.refreshCollections;
+            refreshCollectionThumbnails: typeof mocks.refreshCollectionThumbnails;
+            setOrdinaryCountsReady: typeof mocks.setOrdinaryCountsReady;
+        }) => unknown
+    ) =>
+        selector({
+            isLoaded: mocks.collectionsLoaded,
+            collections: mocks.collections,
+            setCollections: mocks.setCollections,
+            refreshCollections: mocks.refreshCollections,
+            refreshCollectionThumbnails: mocks.refreshCollectionThumbnails,
+            setOrdinaryCountsReady: mocks.setOrdinaryCountsReady,
+        }),
 }));
 vi.mock('./contexts/SearchContext', () => ({
     useSearch: () => ({
@@ -352,37 +389,42 @@ vi.mock('./contexts/SearchContext', () => ({
         imagesQueryKey: ['images'],
         filters: mocks.filters,
         setFilters: mocks.setFilters,
-        sortOption: 'date_desc',
+        sortOption: mocks.sortOption,
         setSortOption: mocks.setSortOption,
         totalImages: mocks.images.length,
         globalTotal: mocks.images.length + 5,
         isFiltering: false,
         privacyExposureBlocked: mocks.privacyExposureBlocked,
+        imagesFailed: mocks.imagesFailed,
         isLibraryReady: !mocks.privacyExposureBlocked,
         toggleFavorite: mocks.toggleFavorite,
-        clearAllFilters: mocks.churnClearAllFiltersIdentity
-            ? () => mocks.clearAllFilters()
-            : mocks.clearAllFilters,
+        clearAllFilters: mocks.churnClearAllFiltersIdentity ? () => mocks.clearAllFilters() : mocks.clearAllFilters,
         recentSearches: ['old'],
         setRecentSearches: mocks.setRecentSearches,
-        refreshMetadata: mocks.refreshMetadata
-    })
+        refreshMetadata: mocks.refreshMetadata,
+    }),
 }));
 vi.mock('./hooks/useAppUpdater', () => ({ useAppUpdater: () => mocks.updater }));
 vi.mock('./hooks/useThumbnailQueue', () => ({ useThumbnailQueue: mocks.thumbnailQueue }));
-vi.mock('./hooks/useMetadataRefresh', () => ({ useMetadataRefresh: mocks.metadataRefresh }));
+vi.mock('./hooks/useMetadataRefresh', () => ({
+    useMetadataRefresh: mocks.metadataRefresh,
+    useMetadataRefreshPause: mocks.metadataRefreshPause,
+}));
 vi.mock('./hooks/useTheme', () => ({ useTheme: () => ({ toggleTheme: mocks.toggleTheme }) }));
 vi.mock('./hooks/useSelection', () => ({
-    useSelection: () => ({
-        selectedIds: mocks.selectedIds,
-        setSelectedIds: mocks.setSelectedIds,
-        lastSelectedId: null,
-        setLastSelectedId: mocks.setLastSelectedId,
-        handleImageClick: mocks.handleImageClick,
-        handleSelectionToggle: mocks.handleSelectionToggle,
-        handleRangeSelection: mocks.handleRangeSelection,
-        clearSelection: mocks.clearSelection
-    })
+    useSelection: (list: AIImage[]) => {
+        mocks.selectionList = list;
+        return {
+            selectedIds: mocks.selectedIds,
+            setSelectedIds: mocks.setSelectedIds,
+            lastSelectedId: null,
+            setLastSelectedId: mocks.setLastSelectedId,
+            handleImageClick: mocks.handleImageClick,
+            handleSelectionToggle: mocks.handleSelectionToggle,
+            handleRangeSelection: mocks.handleRangeSelection,
+            clearSelection: mocks.clearSelection,
+        };
+    },
 }));
 vi.mock('./contexts/WatcherContext', () => ({ useWatchers: () => ({ refreshMaintenanceCounts: mocks.refreshMaintenanceCounts }) }));
 vi.mock('./hooks/useAppHandlers', () => ({ useAppHandlers: () => mocks.handlers }));
@@ -390,13 +432,13 @@ vi.mock('./hooks/useAiSearchLogic', () => ({
     useAiSearchLogic: (options: { onOpenSettings: () => void }) => {
         mocks.aiSearchOptions = options;
         return {
-        toggleAiSearch: mocks.toggleAiSearch,
-        submitSearch: mocks.submitSearch,
-        inputRef: { current: null },
-        isAiSearchEnabled: true,
-        isSearchingAi: false
+            toggleAiSearch: mocks.toggleAiSearch,
+            submitSearch: mocks.submitSearch,
+            inputRef: { current: null },
+            isAiSearchEnabled: true,
+            isSearchingAi: false,
         };
-    }
+    },
 }));
 vi.mock('./hooks/useFileOperations', () => ({
     useFileOperations: () => ({
@@ -406,8 +448,8 @@ vi.mock('./hooks/useFileOperations', () => ({
         importImages: mocks.importImages,
         fileInputRef: mocks.fileInputRef,
         isRecoveringMetadata: false,
-        isExporting: false
-    })
+        isExporting: false,
+    }),
 }));
 vi.mock('./hooks/useCollectionOperations', () => ({
     useCollectionOperations: () => ({
@@ -415,8 +457,8 @@ vi.mock('./hooks/useCollectionOperations', () => ({
         moveImagesBetweenCollections: mocks.moveImagesBetweenCollections,
         addImagesToCollection: mocks.addImagesToCollection,
         deleteCollection: mocks.deleteCollection,
-        updateCollectionFilters: mocks.updateCollectionFilters
-    })
+        updateCollectionFilters: mocks.updateCollectionFilters,
+    }),
 }));
 vi.mock('./hooks/useAppActions', () => ({
     useAppActions: () => ({
@@ -430,24 +472,47 @@ vi.mock('./hooks/useAppActions', () => ({
         handleTogglePrivacy: mocks.handleTogglePrivacy,
         handleBulkMask: mocks.handleBulkMask,
         handleShortcutFavorite: mocks.handleShortcutFavorite,
-        handleShortcutPin: mocks.handleShortcutPin
-    })
+        handleShortcutPin: mocks.handleShortcutPin,
+    }),
 }));
 vi.mock('./hooks/useDragDrop', () => ({
-    useDragDrop: (options: { onImportFiles: (files: FileList) => void; onImportPaths: (paths: string[]) => void }) => {
+    useDragDrop: (options: { onDropFiles: (files: File[]) => void }) => {
         mocks.dragDropOptions = options;
         return { isDraggingExternal: true };
-    }
+    },
 }));
 vi.mock('./contexts/SyncContext', () => ({
-    useSync: () => ({
-        startInvokeSync: mocks.startInvokeSync,
-        isInvokeSyncActive: mocks.isInvokeSyncActive,
-        isLiveSyncing: mocks.isLiveSyncing,
-        invokeOwnerScopeState: mocks.invokeOwnerScopeState,
-        selectInvokeOwnerScope: mocks.selectInvokeOwnerScope,
+    useSync: () => {
+        const ownerScopeState = useInvokeOwnerScopeStore((state) => state.ownerScopeState);
+        return {
+            startInvokeSync: mocks.startInvokeSync,
+            isInvokeSyncActive: mocks.isInvokeSyncActive,
+            isLiveSyncing: mocks.isLiveSyncing,
+            invokeOwnerScopeState: mocks.renderInvokeSurfaces ? ownerScopeState : mocks.invokeOwnerScopeState,
+            selectInvokeOwnerScope: mocks.selectInvokeOwnerScope,
+            retryInvokeOwnerScope: mocks.retryInvokeOwnerScope,
+        };
+    },
+}));
+vi.mock('./contexts/LibraryContext', () => ({
+    useLibrary: () => ({
+        invokeOwnerScopeState: useInvokeOwnerScopeStore((state) => state.ownerScopeState),
+        applyInvokeConnection: mocks.applyInvokeConnection,
         retryInvokeOwnerScope: mocks.retryInvokeOwnerScope,
-    })
+        startInvokeSync: mocks.startInvokeSync,
+        cancelSync: useLibraryStore((state) => state.cancelSync),
+        syncState: { status: useLibraryStore((state) => state.syncStatus) },
+        isInvokeSyncActive: useLibraryStore((state) => state.syncStatus === 'syncing'),
+        isLiveSyncing: false,
+    }),
+}));
+vi.mock('./services/invoke/connection', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('./services/invoke/connection')>()),
+    inspectInvokeConnection: mocks.inspectInvokeConnection,
+}));
+vi.mock('./services/db/collectionRepo', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('./services/db/collectionRepo')>()),
+    getSuppressedInvokeCollections: vi.fn().mockResolvedValue([]),
 }));
 vi.mock('./hooks/useFolderMonitor', () => ({ useFolderMonitor: mocks.folderMonitor }));
 vi.mock('./hooks/useGlobalShortcuts', () => ({ useGlobalShortcuts: mocks.shortcuts }));
@@ -456,46 +521,73 @@ vi.mock('./features/viewer/utils/searchHighlights', () => ({ derivePromptHighlig
 vi.mock('./components/AppLayout', () => ({
     AppLayout: (props: AppLayoutProbe) => {
         captured.appLayout = props;
-        return <main ref={props.workspaceRef} tabIndex={-1} data-testid="app-layout" />;
-    }
+        return (
+            <main ref={props.workspaceRef} tabIndex={-1} data-testid="app-layout">
+                {mocks.renderInvokeSurfaces && (
+                    <>
+                        <button
+                            type="button"
+                            onClick={() => {
+                                props.modals.setInitialSettingsTab('invokeai');
+                                props.modals.openModal('settings');
+                            }}
+                        >
+                            Open InvokeAI Settings
+                        </button>
+                        <button type="button" onClick={mocks.browseGallery}>
+                            Browse gallery
+                        </button>
+                        <ActivityDock />
+                    </>
+                )}
+            </main>
+        );
+    },
 }));
-vi.mock('./components/GlobalModals', () => ({
-    GlobalModals: (props: GlobalModalsProbe) => {
-        captured.globalModals = props;
-        return <div data-testid="global-modals" />;
-    }
-}));
+vi.mock('./components/GlobalModals', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('./components/GlobalModals')>();
+    // Load the real Settings tree before test timers/async assertions begin.
+    await import('./features/settings/components/SettingsModal');
+    return {
+        GlobalModals: (props: React.ComponentProps<typeof actual.GlobalModals>) => {
+            captured.globalModals = props as unknown as GlobalModalsProbe;
+            return mocks.renderInvokeSurfaces ? <actual.GlobalModals {...props} /> : <div data-testid="global-modals" />;
+        },
+    };
+});
 vi.mock('./components/ui/OnboardingWizard', () => ({
     OnboardingWizard: (props: OnboardingProbe) => {
         captured.onboarding = props;
         return <div data-testid="onboarding" />;
-    }
+    },
 }));
 vi.mock('./components/ui/ImportModal', () => ({
     ImportModal: (props: ImportModalProbe) => {
         captured.importModal = props;
         return <div data-testid="import-modal" />;
-    }
+    },
 }));
 vi.mock('./components/ui/UpdateDialog', () => ({
     UpdateDialog: (props: Record<string, unknown>) => {
         captured.updateDialog = props;
         return <div data-testid="update-dialog" />;
-    }
+    },
 }));
 vi.mock('./components/ui/AppContextMenu', () => ({
     AppContextMenu: (props: ContextMenuProbe) => {
         captured.contextMenu = props;
         return <div data-testid="context-menu" />;
-    }
+    },
 }));
 vi.mock('./components/ui/TitleBar', () => ({ TitleBar: () => <div data-testid="title-bar" /> }));
-vi.mock('./components/ui/DragOverlay', () => ({ DragOverlay: ({ isVisible }: { isVisible: boolean }) => <div data-visible={isVisible} /> }));
+vi.mock('./components/ui/DragOverlay', () => ({
+    DragOverlay: ({ isVisible }: { isVisible: boolean }) => <div data-visible={isVisible} />,
+}));
 vi.mock('./features/viewer/components/ImageViewer', () => ({
     ImageViewer: (props: ViewerProbe) => {
         captured.viewer = props;
         return <div data-testid="image-viewer" />;
-    }
+    },
 }));
 
 const requireProbe = <T,>(value: T | null, name: string): T => {
@@ -507,6 +599,10 @@ describe('App orchestration', () => {
     beforeEach(() => {
         settingsPersistenceCoordinator.reopenAdmission();
         vi.clearAllMocks();
+        mocks.renderInvokeSurfaces = false;
+        mocks.applyInvokeConnection.mockReset();
+        useInvokeOwnerScopeStore.getState().resetOwnerScopeState();
+        useLibraryStore.setState(useLibraryStore.getInitialState(), true);
         captured.appLayout = null;
         captured.globalModals = null;
         captured.onboarding = null;
@@ -518,7 +614,7 @@ describe('App orchestration', () => {
             hasCompletedOnboarding: true,
             autoCheckForUpdates: true,
             enableAI: false,
-            defaultTheaterMode: false
+            defaultTheaterMode: false,
         });
         mocks.settingsLoaded = true;
         mocks.privacyEnabled = false;
@@ -527,6 +623,7 @@ describe('App orchestration', () => {
         mocks.collectionsLoaded = true;
         mocks.collections = [];
         mocks.privacyExposureBlocked = false;
+        mocks.imagesFailed = false;
         mocks.images = [image('one'), image('two')];
         mocks.invokeOwnerScopeState = { status: 'ready' };
         mocks.isInvokeSyncActive = false;
@@ -534,6 +631,7 @@ describe('App orchestration', () => {
         useLibraryStore.setState({ isStartupCatchupPending: false });
         mocks.churnClearAllFiltersIdentity = false;
         mocks.filters = createDefaultFilters();
+        mocks.sortOption = 'date_desc';
         mocks.selectedIds = new Set();
         mocks.aiSearchOptions = null;
         mocks.dragDropOptions = null;
@@ -563,16 +661,14 @@ describe('App orchestration', () => {
         mocks.setRecentSearches.mockImplementation((update: React.SetStateAction<string[]>) => {
             if (typeof update === 'function') update(['old']);
         });
-        mocks.removeImagesFromCollection.mockImplementation(async (
-            _imageIds: string[],
-            _collectionId: string,
-            onPersisted?: () => void
-        ) => {
-            onPersisted?.();
-            return true;
-        });
+        mocks.removeImagesFromCollection.mockImplementation(
+            async (_imageIds: string[], _collectionId: string, onPersisted?: () => void) => {
+                onPersisted?.();
+                return true;
+            }
+        );
         mocks.getImageWithFullMetadata.mockResolvedValue(null);
-        vi.mocked(open).mockReset();
+        vi.mocked(pickLibraryFiles).mockReset();
     });
 
     afterEach(() => {
@@ -580,6 +676,317 @@ describe('App orchestration', () => {
         vi.restoreAllMocks();
         delete (window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
         document.getElementById('static-loading')?.remove();
+    });
+
+    describe('InvokeAI Settings, preparation gate, and Activity Dock journey', () => {
+        const discovery = {
+            schemaMode: 'multi_user' as const,
+            dbPath: 'D:/Invoke/databases/invokeai.db',
+            imagesRoot: 'D:/Invoke',
+            owners: [
+                { ownerId: 'owner-a', displayName: 'Alex', imageCount: 2 },
+                { ownerId: 'owner-b', displayName: 'Oscar', imageCount: 3 },
+            ],
+            unassignedImageCount: 0,
+        };
+        const scope = (ownerId: string) => ({
+            mode: 'owner' as const,
+            ownerId,
+            dbPath: discovery.dbPath,
+            imagesRoot: discovery.imagesRoot,
+        });
+        const prepareJourney = (connected = true) => {
+            mocks.renderInvokeSurfaces = true;
+            mocks.settings = createDefaultAppSettings({
+                hasCompletedOnboarding: true,
+                enableAI: false,
+                invokeAiPath: connected ? 'D:/Invoke' : undefined,
+                invokeOwnerSelection: connected ? { dbPath: discovery.dbPath, mode: 'owner', ownerId: 'owner-a' } : undefined,
+            });
+            useInvokeOwnerScopeStore
+                .getState()
+                .setOwnerScopeState(
+                    connected ? { status: 'ready', rootPath: 'D:/Invoke', discovery, scope: scope('owner-a') } : { status: 'idle' }
+                );
+            mocks.inspectInvokeConnection.mockResolvedValue(discovery);
+        };
+        const showPendingOwner = async (connected = true) => {
+            fireEvent.click(screen.getByRole('button', { name: 'Open InvokeAI Settings' }));
+            if (!connected) {
+                const path = await screen.findByRole('textbox');
+                fireEvent.change(path, { target: { value: 'D:/Invoke' } });
+                fireEvent.click(screen.getByRole('button', { name: 'Test Connection' }));
+            }
+            fireEvent.click(await screen.findByRole('button', { name: /Oscar/ }));
+            fireEvent.click(screen.getByRole('button', { name: connected ? 'Switch view' : 'Connect & Import' }));
+        };
+        const acceptPreparation = (draft: InvokeConnectionDraft, options?: ApplyInvokeConnectionOptions) => {
+            options?.onAccepted?.();
+            mocks.settings = { ...mocks.settings, ...draft };
+            useInvokeOwnerScopeStore.getState().setOwnerScopeState({
+                status: 'applying',
+                rootPath: 'D:/Invoke',
+                discovery,
+                scope: scope('owner-b'),
+            });
+            const cancel = vi.fn(() =>
+                useInvokeOwnerScopeStore.getState().setOperation((current) => current && { ...current, phase: 'cancelling' })
+            );
+            useInvokeOwnerScopeStore.getState().setOperation({
+                id: Symbol('owner operation'),
+                origin: 'user',
+                rootPath: 'D:/Invoke',
+                targetLabel: 'Oscar',
+                phase: 'preparing',
+                viewCommitted: false,
+                progress: { current: 1, total: 3, message: 'Updating InvokeAI image details...' },
+                cancel,
+            });
+            return cancel;
+        };
+
+        it.each([false, true])(
+            'shows accepted preparation immediately without flashing the gallery (existing connection: %s)',
+            async (connected) => {
+                prepareJourney(connected);
+                const pending = createDeferred<InvokeConnectionApplyOutcome>();
+                mocks.applyInvokeConnection.mockReturnValue(pending.promise);
+                render(<App />);
+                await showPendingOwner(connected);
+                const [draft, options] = mocks.applyInvokeConnection.mock.calls[0] as [InvokeConnectionDraft, ApplyInvokeConnectionOptions];
+                // Acceptance precedes settings persistence. Keep the old configured path until the write settles.
+                act(() => {
+                    useInvokeOwnerScopeStore.getState().setOwnerScopeState({
+                        status: 'applying',
+                        rootPath: draft.invokeAiPath,
+                        discovery,
+                        scope: scope('owner-b'),
+                    });
+                    useInvokeOwnerScopeStore.getState().setOperation({
+                        id: Symbol('accepted preparation'),
+                        origin: 'user',
+                        rootPath: draft.invokeAiPath,
+                        targetLabel: 'Oscar',
+                        phase: 'preparing',
+                        viewCommitted: false,
+                        progress: { current: 0, total: 0 },
+                        cancel: vi.fn(),
+                    });
+                    options.onAccepted?.();
+                });
+                expect(screen.queryByRole('button', { name: 'Close Settings' })).toBeNull();
+                expect(screen.getByRole('heading', { name: 'Preparing view — Oscar' })).toBeTruthy();
+                expect(screen.queryByTestId('app-layout')).toBeNull();
+
+                await act(async () => {
+                    mocks.settings = { ...mocks.settings, ...draft };
+                    useInvokeOwnerScopeStore
+                        .getState()
+                        .setOwnerScopeState({ status: 'ready', rootPath: draft.invokeAiPath, discovery, scope: scope('owner-b') });
+                    useInvokeOwnerScopeStore
+                        .getState()
+                        .setOperation((current) => current && { ...current, phase: 'completed', viewCommitted: true });
+                    pending.resolve({ status: 'completed', viewCommitted: true });
+                });
+                expect(screen.getByTestId('app-layout')).toBeTruthy();
+            }
+        );
+
+        it('exposes Cancel on the actual App gate and restores the previous gallery only after preparation cancellation settles', async () => {
+            prepareJourney();
+            const previousSettings = mocks.settings;
+            const pending = createDeferred<InvokeConnectionApplyOutcome>();
+            mocks.applyInvokeConnection.mockReturnValue(pending.promise);
+            render(<App />);
+            await showPendingOwner();
+            expect(screen.getByRole('button', { name: 'Close Settings' })).toBeTruthy();
+            const [draft, options] = mocks.applyInvokeConnection.mock.calls[0] as [InvokeConnectionDraft, ApplyInvokeConnectionOptions];
+            let cancel!: ReturnType<typeof acceptPreparation>;
+            act(() => {
+                cancel = acceptPreparation(draft, options);
+            });
+            await waitFor(() => expect(screen.queryByRole('button', { name: 'Close Settings' })).toBeNull());
+            await screen.findByRole('heading', { name: 'Preparing view — Oscar' });
+            expect(screen.queryByRole('button', { name: 'Close Settings' })).toBeNull();
+            expect(screen.queryByTestId('app-layout')).toBeNull();
+            fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+            expect(cancel).toHaveBeenCalledTimes(1);
+            expect((screen.getByRole('button', { name: 'Cancelling…' }) as HTMLButtonElement).disabled).toBe(true);
+            expect(screen.queryByTestId('app-layout')).toBeNull();
+
+            await act(async () => {
+                mocks.settings = previousSettings;
+                useInvokeOwnerScopeStore
+                    .getState()
+                    .setOwnerScopeState({ status: 'ready', rootPath: 'D:/Invoke', discovery, scope: scope('owner-a') });
+                useInvokeOwnerScopeStore
+                    .getState()
+                    .setOperation((current) => current && { ...current, phase: 'cancelled', retry: vi.fn() });
+                pending.resolve({ status: 'aborted', viewCommitted: false });
+            });
+            expect(screen.queryByTestId('invoke-owner-scope-gate')).toBeNull();
+            expect(screen.getByTestId('app-layout')).toBe(document.activeElement);
+            expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+        });
+
+        it('shows a neutral result after first-connection cancellation and keeps the unprepared gallery hidden', async () => {
+            prepareJourney(false);
+            const pending = createDeferred<InvokeConnectionApplyOutcome>();
+            mocks.applyInvokeConnection.mockReturnValue(pending.promise);
+            render(<App />);
+            await showPendingOwner(false);
+            const [draft, options] = mocks.applyInvokeConnection.mock.calls[0] as [InvokeConnectionDraft, ApplyInvokeConnectionOptions];
+            act(() => {
+                acceptPreparation(draft, options);
+            });
+            await screen.findByRole('heading', { name: 'Preparing view — Oscar' });
+            fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+            expect(screen.queryByTestId('app-layout')).toBeNull();
+
+            const retry = vi.fn();
+            await act(async () => {
+                useInvokeOwnerScopeStore.getState().setOwnerScopeState({
+                    status: 'error',
+                    rootPath: 'D:/Invoke',
+                    discovery,
+                    failure: { kind: 'preparation_cancelled', details: 'Preparation cancelled.' },
+                });
+                useInvokeOwnerScopeStore.getState().setOperation((current) => current && { ...current, phase: 'cancelled', retry });
+                pending.resolve({ status: 'aborted', viewCommitted: false });
+            });
+            expect(screen.getByRole('heading', { name: 'InvokeAI preparation cancelled' })).toBe(document.activeElement);
+            expect(screen.queryByTestId('app-layout')).toBeNull();
+            expect(screen.queryByText('InvokeAI library preparation failed')).toBeNull();
+            expect(retry).not.toHaveBeenCalled();
+            fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+            expect(retry).toHaveBeenCalledTimes(1);
+            fireEvent.click(screen.getByRole('button', { name: 'Open Settings' }));
+            expect(await screen.findByRole('button', { name: 'Close Settings' })).toBeTruthy();
+            expect(mocks.applyInvokeConnection).toHaveBeenCalledTimes(1);
+        });
+
+        it.each([false, true])(
+            'opens the prepared gallery while synchronization is still pending (existing connection: %s)',
+            async (connected) => {
+                prepareJourney(connected);
+                const pending = createDeferred<InvokeConnectionApplyOutcome>();
+                mocks.applyInvokeConnection.mockReturnValue(pending.promise);
+                render(<App />);
+                await showPendingOwner(connected);
+                const [draft, options] = mocks.applyInvokeConnection.mock.calls[0] as [InvokeConnectionDraft, ApplyInvokeConnectionOptions];
+                let cancel!: ReturnType<typeof acceptPreparation>;
+                act(() => {
+                    cancel = acceptPreparation(draft, options);
+                });
+                await screen.findByRole('heading', { name: 'Preparing view — Oscar' });
+                act(() => {
+                    useInvokeOwnerScopeStore
+                        .getState()
+                        .setOwnerScopeState({ status: 'ready', rootPath: 'D:/Invoke', discovery, scope: scope('owner-b') });
+                    useInvokeOwnerScopeStore.getState().setOperation(
+                        (current) =>
+                            current && {
+                                ...current,
+                                phase: 'syncing',
+                                viewCommitted: true,
+                                progress: { current: 1, total: 3, message: 'Processing images: 1/3' },
+                            }
+                    );
+                });
+                expect(screen.queryByTestId('invoke-owner-scope-gate')).toBeNull();
+                expect(screen.getByTestId('app-layout')).toBe(document.activeElement);
+                expect(screen.getByText('InvokeAI · Oscar')).toBeTruthy();
+                const browse = screen.getByRole('button', { name: 'Browse gallery' });
+                browse.focus();
+                fireEvent.click(browse);
+                expect(mocks.browseGallery).toHaveBeenCalledTimes(1);
+                act(() =>
+                    useInvokeOwnerScopeStore.getState().setOperation(
+                        (current) =>
+                            current && {
+                                ...current,
+                                progress: { current: 2, total: 3, message: 'Processing images: 2/3' },
+                            }
+                    )
+                );
+                expect(document.activeElement).toBe(browse);
+                fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+                expect(cancel).toHaveBeenCalledTimes(1);
+                expect(screen.getByTestId('app-layout')).toBeTruthy();
+                expect((screen.getByRole('button', { name: 'Cancelling…' }) as HTMLButtonElement).disabled).toBe(true);
+                await act(async () => {
+                    useInvokeOwnerScopeStore
+                        .getState()
+                        .setOperation((current) => current && { ...current, phase: 'cancelled', imported: 1, retry: vi.fn() });
+                    pending.resolve({ status: 'aborted', viewCommitted: true });
+                });
+                expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+                expect(screen.getByText('1 added')).toBeTruthy();
+                expect(document.activeElement).toBe(browse);
+            }
+        );
+
+        it('keeps current-owner preparation cancellable inside Settings without focusing the gate behind it', async () => {
+            prepareJourney();
+            const pending = createDeferred<InvokeConnectionApplyOutcome>();
+            mocks.applyInvokeConnection.mockReturnValue(pending.promise);
+            render(<App />);
+            fireEvent.click(screen.getByRole('button', { name: 'Open InvokeAI Settings' }));
+            const sync = await screen.findByRole('button', { name: 'Sync now' });
+            sync.focus();
+            fireEvent.click(sync);
+            expect(mocks.applyInvokeConnection.mock.calls[0]).toHaveLength(1);
+            const cancel = vi.fn(() =>
+                useInvokeOwnerScopeStore.getState().setOperation((current) => current && { ...current, phase: 'cancelling' })
+            );
+            act(() => {
+                useInvokeOwnerScopeStore
+                    .getState()
+                    .setOwnerScopeState({ status: 'applying', rootPath: 'D:/Invoke', discovery, scope: scope('owner-a') });
+                useInvokeOwnerScopeStore.getState().setOperation({
+                    id: Symbol('current owner'),
+                    origin: 'user',
+                    rootPath: 'D:/Invoke',
+                    targetLabel: 'Alex',
+                    phase: 'preparing',
+                    viewCommitted: false,
+                    progress: { current: 1, total: 2 },
+                    cancel,
+                });
+            });
+            const heading = await screen.findByRole('heading', { name: 'Preparing view — Alex' });
+            expect(document.activeElement).not.toBe(heading);
+            expect(screen.getByRole('button', { name: 'Close Settings' })).toBeTruthy();
+            fireEvent.click(screen.getByRole('button', { name: 'Cancel sync' }));
+            expect(cancel).toHaveBeenCalledTimes(1);
+            fireEvent.click(screen.getByRole('button', { name: 'Close Settings' }));
+            await waitFor(() => expect(document.activeElement).toBe(heading));
+            expect((screen.getByRole('button', { name: 'Cancelling…' }) as HTMLButtonElement).disabled).toBe(true);
+            await act(async () => {
+                useInvokeOwnerScopeStore
+                    .getState()
+                    .setOwnerScopeState({ status: 'ready', rootPath: 'D:/Invoke', discovery, scope: scope('owner-a') });
+                useInvokeOwnerScopeStore
+                    .getState()
+                    .setOperation((current) => current && { ...current, phase: 'cancelled', retry: vi.fn() });
+                pending.resolve({ status: 'aborted', viewCommitted: false });
+            });
+            expect(screen.getByTestId('app-layout')).toBe(document.activeElement);
+        });
+
+        it('keeps a rejected replacement in Settings for correction', async () => {
+            prepareJourney();
+            mocks.applyInvokeConnection.mockResolvedValue({
+                status: 'source_unavailable',
+                message: 'InvokeAI source unavailable.',
+                viewCommitted: false,
+            });
+            render(<App />);
+            await showPendingOwner();
+            await screen.findByText('InvokeAI source unavailable.');
+            expect(screen.getByRole('button', { name: 'Close Settings' })).toBeTruthy();
+            expect(screen.queryByTestId('invoke-owner-scope-gate')).toBeNull();
+        });
     });
 
     it('waits for settings and collections before rendering the application shell', () => {
@@ -603,12 +1010,14 @@ describe('App orchestration', () => {
         expect(requireProbe(captured.appLayout, 'AppLayout').scopeName).toBe('Library');
         expect(requireProbe(captured.appLayout, 'AppLayout').scopeTotal).toBe(7);
         expect(staticLoader.style.opacity).toBe('0');
-        expect(mocks.folderMonitor).toHaveBeenCalledWith(expect.objectContaining({
-            isLoaded: true,
-            monitoredFolders: mocks.settings.monitoredFolders,
-            addToast: mocks.addToast,
-            refreshMetadata: mocks.refreshMetadata
-        }));
+        expect(mocks.folderMonitor).toHaveBeenCalledWith(
+            expect.objectContaining({
+                isLoaded: true,
+                monitoredFolders: mocks.settings.monitoredFolders,
+                addToast: mocks.addToast,
+                refreshMetadata: mocks.refreshMetadata,
+            })
+        );
         expect(mocks.shortcuts).toHaveBeenCalledWith(expect.objectContaining({ viewMode: 'grid' }));
 
         await act(async () => {
@@ -621,6 +1030,31 @@ describe('App orchestration', () => {
         expect(mocks.setOrdinaryCountsReady).toHaveBeenLastCalledWith(true);
     });
 
+    it('holds collection counts while the owner cache repairs, then reads them', async () => {
+        // The count scans would hold pool connections the background repair needs.
+        vi.useFakeTimers();
+        const staticLoader = document.createElement('div');
+        staticLoader.id = 'static-loading';
+        document.body.appendChild(staticLoader);
+        useLibraryStore.setState({ isOwnerCacheRepairing: true });
+
+        render(<App />);
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(5000);
+        });
+        expect(document.getElementById('static-loading')).toBeNull();
+        expect(mocks.setOrdinaryCountsReady).not.toHaveBeenCalledWith(true);
+        // Metadata refresh writes would get the repair's commit refused (#552).
+        expect(mocks.metadataRefresh).toHaveBeenLastCalledWith(true);
+        expect(mocks.metadataRefreshPause).toHaveBeenLastCalledWith(true);
+
+        await act(async () => {
+            useLibraryStore.setState({ isOwnerCacheRepairing: false });
+        });
+        expect(mocks.setOrdinaryCountsReady).toHaveBeenLastCalledWith(true);
+        expect(mocks.metadataRefreshPause).toHaveBeenLastCalledWith(false);
+    });
+
     it('keeps a fatal bootstrap fallback and does not admit background startup work', async () => {
         vi.useFakeTimers();
         const staticLoader = document.createElement('div');
@@ -628,7 +1062,9 @@ describe('App orchestration', () => {
         staticLoader.dataset.ambitFatal = 'true';
         document.body.appendChild(staticLoader);
         render(<App />);
-        await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(20_000);
+        });
         expect(document.getElementById('static-loading')).toBe(staticLoader);
         expect(staticLoader.dataset.ambitDismissed).toBeUndefined();
         expect(mocks.thumbnailQueue).toHaveBeenLastCalledWith(mocks.addToast, false);
@@ -643,7 +1079,9 @@ describe('App orchestration', () => {
         document.body.appendChild(staticLoader);
         render(<App />);
         staticLoader.dataset.ambitFatal = 'true';
-        await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(500);
+        });
         expect(document.getElementById('static-loading')).toBe(staticLoader);
     });
 
@@ -737,6 +1175,58 @@ describe('App orchestration', () => {
         await act(async () => {
             await vi.advanceTimersByTimeAsync(1);
         });
+        expect(requireProbe(captured.appLayout, 'AppLayout').forcePrivacyProtectionGate).toBe(false);
+    });
+
+    it('ends sustained startup privacy preparation when the first page fails, and Retry does not bring it back (#491)', async () => {
+        // Privacy preparation waits for a safe first page; a failed one would otherwise hold it forever
+        // and hide the load error with its Retry. The mask index is ready: only the page is missing.
+        vi.useFakeTimers();
+        const staticLoader = document.createElement('div');
+        staticLoader.id = 'static-loading';
+        document.body.appendChild(staticLoader);
+        mocks.privacyEnabled = true;
+        mocks.privacyExposureBlocked = true;
+
+        const view = render(<App />);
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(700);
+        });
+        expect(requireProbe(captured.appLayout, 'AppLayout').forcePrivacyProtectionGate).toBe(true);
+
+        // SearchContext still withholds every image and count, and reports the load error.
+        mocks.imagesFailed = true;
+        view.rerender(<App />);
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(500);
+        });
+        expect(requireProbe(captured.appLayout, 'AppLayout').forcePrivacyProtectionGate).toBe(false);
+        expect(mocks.thumbnailQueue).toHaveBeenLastCalledWith(expect.any(Function), false);
+
+        // While Retry runs, the grid shows its loading state, not the startup gate again.
+        mocks.imagesFailed = false;
+        view.rerender(<App />);
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(700);
+        });
+        expect(requireProbe(captured.appLayout, 'AppLayout').forcePrivacyProtectionGate).toBe(false);
+    });
+
+    it('dismisses the splash without a privacy gate when the first page fails quickly (#491)', async () => {
+        vi.useFakeTimers();
+        const staticLoader = document.createElement('div');
+        staticLoader.id = 'static-loading';
+        document.body.appendChild(staticLoader);
+        mocks.privacyEnabled = true;
+        mocks.privacyExposureBlocked = true;
+        mocks.imagesFailed = true;
+
+        render(<App />);
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(700);
+        });
+
+        expect(staticLoader.style.opacity).toBe('0');
         expect(requireProbe(captured.appLayout, 'AppLayout').forcePrivacyProtectionGate).toBe(false);
     });
 
@@ -947,6 +1437,45 @@ describe('App orchestration', () => {
         expect(view.container.querySelector('[data-testid="app-layout"]')).toBeNull();
     });
 
+    // A metadata refresh batch written during the switch's cache build gets its commit refused (#552).
+    it('pauses metadata refresh while an owner switch applies, with no repair running', async () => {
+        vi.useFakeTimers();
+        const staticLoader = document.createElement('div');
+        staticLoader.id = 'static-loading';
+        document.body.appendChild(staticLoader);
+        mocks.settings = createDefaultAppSettings({
+            hasCompletedOnboarding: true,
+            invokeAiPath: 'D:/Invoke',
+        });
+        mocks.images = [image('previous-owner-image')];
+        mocks.invokeOwnerScopeState = { status: 'ready', rootPath: 'D:/Invoke' };
+        const view = render(<App />);
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(5000);
+        });
+        expect(mocks.metadataRefresh).toHaveBeenLastCalledWith(true);
+        expect(mocks.metadataRefreshPause).toHaveBeenLastCalledWith(false);
+
+        mocks.invokeOwnerScopeState = {
+            status: 'applying',
+            rootPath: 'D:/Invoke',
+            scope: {
+                dbPath: 'D:/Invoke/databases/invokeai.db',
+                imagesRoot: 'D:/Invoke',
+                mode: 'owner',
+                ownerId: 'owner-b',
+            },
+        };
+        view.rerender(<App />);
+        expect(useLibraryStore.getState().isOwnerCacheRepairing).toBe(false);
+        expect(mocks.metadataRefresh).toHaveBeenLastCalledWith(false);
+        expect(mocks.metadataRefreshPause).toHaveBeenLastCalledWith(true);
+
+        mocks.invokeOwnerScopeState = { status: 'ready', rootPath: 'D:/Invoke' };
+        view.rerender(<App />);
+        expect(mocks.metadataRefreshPause).toHaveBeenLastCalledWith(false);
+    });
+
     it('never shows the gate for a switch that completes within the grace period', async () => {
         vi.useFakeTimers();
         const previousImage = image('previous-owner-image');
@@ -993,6 +1522,196 @@ describe('App orchestration', () => {
         });
         expect(view.container.querySelector('[data-testid="invoke-owner-scope-gate"]')).toBeNull();
     });
+
+    // #478: the kept previous view is drawn while selection counts positions in the current list, so a
+    // drag or Shift-click range would pick cards other than the ones on screen. Selection by position
+    // waits until the kept view goes; the switch clears any selection when it ends.
+    it('does not select by position while a kept previous view is drawn', async () => {
+        vi.useFakeTimers();
+        const previousImage = image('previous-owner-image');
+        const nextImage = image('next-owner-image');
+        mocks.settings = createDefaultAppSettings({ hasCompletedOnboarding: true, invokeAiPath: 'D:/Invoke' });
+        mocks.images = [previousImage];
+        mocks.invokeOwnerScopeState = { status: 'ready', rootPath: 'D:/Invoke' };
+        const view = render(<App />);
+
+        mocks.images = [nextImage];
+        mocks.invokeOwnerScopeState = {
+            status: 'applying',
+            rootPath: 'D:/Invoke',
+            scope: { dbPath: 'D:/Invoke/databases/invokeai.db', imagesRoot: 'D:/Invoke', mode: 'owner', ownerId: 'owner-b' },
+        };
+        view.rerender(<App />);
+        const retained = requireProbe(captured.appLayout, 'AppLayout');
+        expect(retained.images).toEqual([previousImage]);
+
+        const shiftClick = { shiftKey: true, stopPropagation: vi.fn() } as unknown as React.MouseEvent;
+        act(() => {
+            retained.handleRangeSelection([0], false);
+            retained.handleImageClick(shiftClick, previousImage.id, 0, retained.setSelectedImageIndex);
+        });
+        expect(mocks.handleRangeSelection).not.toHaveBeenCalled();
+        expect(mocks.handleImageClick).not.toHaveBeenCalled();
+
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(100);
+        });
+        mocks.invokeOwnerScopeState = { status: 'ready', rootPath: 'D:/Invoke' };
+        view.rerender(<App />);
+        const current = requireProbe(captured.appLayout, 'AppLayout');
+        expect(current.images).toEqual([nextImage]);
+        act(() => {
+            current.handleRangeSelection([0], false);
+            current.handleImageClick(shiftClick, nextImage.id, 0, current.setSelectedImageIndex);
+        });
+        expect(mocks.handleRangeSelection).toHaveBeenCalledWith([0], false);
+        expect(mocks.handleImageClick).toHaveBeenCalledTimes(1);
+    });
+
+    // #527: a user switch between owners of the admitted root keeps the previous owner browsable.
+    describe('user owner switch', () => {
+        const ownerScope = (ownerId: string) => ({
+            dbPath: 'D:/Invoke/databases/invokeai.db',
+            imagesRoot: 'D:/Invoke/outputs/images',
+            mode: 'owner' as const,
+            ownerId,
+        });
+        const freyaImage = image('freya-image');
+        const oscarImage = image('oscar-image');
+
+        const renderFreya = () => {
+            mocks.settings = createDefaultAppSettings({ hasCompletedOnboarding: true, invokeAiPath: 'D:/Invoke' });
+            mocks.images = [freyaImage];
+            mocks.invokeOwnerScopeState = { status: 'ready', rootPath: 'D:/Invoke', scope: ownerScope('freya') };
+            return render(<App />);
+        };
+
+        const startSwitch = (view: ReturnType<typeof render>) => {
+            act(() => startOwnerSwitchForTest());
+            mocks.images = [];
+            mocks.invokeOwnerScopeState = { status: 'applying', rootPath: 'D:/Invoke', scope: ownerScope('oscar') };
+            view.rerender(<App />);
+        };
+
+        const admitOscar = (view: ReturnType<typeof render>) => {
+            mocks.images = [oscarImage];
+            mocks.invokeOwnerScopeState = { status: 'ready', rootPath: 'D:/Invoke', scope: ownerScope('oscar') };
+            view.rerender(<App />);
+        };
+
+        afterEach(() => endOwnerSwitchForTest());
+
+        it('keeps the previous owner on screen and browsable instead of the gate for the whole preparation', async () => {
+            vi.useFakeTimers();
+            const view = renderFreya();
+            startSwitch(view);
+            await act(async () => {
+                await vi.advanceTimersByTimeAsync(1000);
+            });
+
+            expect(view.container.querySelector('[data-testid="invoke-owner-scope-gate"]')).toBeNull();
+            expect(view.container.querySelector('[data-testid="app-layout"]')).not.toBeNull();
+            expect(view.container.querySelector('[data-owner-scope-transition="retained"]')?.hasAttribute('inert')).toBe(false);
+            expect(requireProbe(captured.appLayout, 'AppLayout').images).toEqual([freyaImage]);
+        });
+
+        // Q2: the swap never pulls an open image out from under the user; closing the viewer swaps.
+        it('holds the previous owner while the viewer is open after admission, and swaps when it closes', async () => {
+            const view = renderFreya();
+            act(() => requireProbe(captured.appLayout, 'AppLayout').setSelectedImageIndex(0));
+            await waitFor(() => expect(captured.viewer?.image.id).toBe(freyaImage.id));
+            const clearFiltersCalls = mocks.clearAllFilters.mock.calls.length;
+            startSwitch(view);
+            admitOscar(view);
+
+            expect(captured.viewer?.image.id).toBe(freyaImage.id);
+            expect(requireProbe(captured.appLayout, 'AppLayout').images).toEqual([freyaImage]);
+            expect(useInvokeOwnerScopeStore.getState().retainedOwnerScope).not.toBeNull();
+            expect(mocks.clearAllFilters).toHaveBeenCalledTimes(clearFiltersCalls);
+
+            act(() => requireProbe(captured.viewer, 'ImageViewer').onClose());
+
+            await waitFor(() => expect(useInvokeOwnerScopeStore.getState().retainedOwnerScope).toBeNull());
+            expect(mocks.clearAllFilters).toHaveBeenCalledTimes(clearFiltersCalls + 1);
+            expect(requireProbe(captured.appLayout, 'AppLayout').images).toEqual([oscarImage]);
+        });
+
+        it('swaps on "Switch now" even with the viewer open, and closes the viewer', async () => {
+            const view = renderFreya();
+            act(() => requireProbe(captured.appLayout, 'AppLayout').setSelectedImageIndex(0));
+            await waitFor(() => expect(captured.viewer?.image.id).toBe(freyaImage.id));
+            startSwitch(view);
+            admitOscar(view);
+            const retained = useInvokeOwnerScopeStore.getState().retainedOwnerScope;
+            if (!retained) throw new Error('expected a retained owner');
+
+            act(() => useInvokeOwnerScopeStore.getState().requestOwnerSwitchSwap(retained.operationId));
+
+            await waitFor(() => expect(useInvokeOwnerScopeStore.getState().retainedOwnerScope).toBeNull());
+            expect(view.container.querySelector('[data-testid="image-viewer"]')).toBeNull();
+            expect(requireProbe(captured.appLayout, 'AppLayout').images).toEqual([oscarImage]);
+        });
+
+        // A cancelled or failed switch returns to where the user was: viewer, selection and filters stay.
+        it('keeps the viewer, selection and filters when the switch returns to the previous owner', async () => {
+            const view = renderFreya();
+            act(() => requireProbe(captured.appLayout, 'AppLayout').setSelectedImageIndex(0));
+            await waitFor(() => expect(captured.viewer?.image.id).toBe(freyaImage.id));
+            const clearFiltersCalls = mocks.clearAllFilters.mock.calls.length;
+            const clearSelectionCalls = mocks.clearSelection.mock.calls.length;
+            startSwitch(view);
+            const retained = useInvokeOwnerScopeStore.getState().retainedOwnerScope;
+            if (!retained) throw new Error('expected a retained owner');
+
+            mocks.images = [freyaImage];
+            mocks.invokeOwnerScopeState = { status: 'ready', rootPath: 'D:/Invoke', scope: ownerScope('freya') };
+            view.rerender(<App />);
+            act(() => useInvokeOwnerScopeStore.getState().releaseRetainedOwnerScope(retained.operationId));
+
+            expect(captured.viewer?.image.id).toBe(freyaImage.id);
+            expect(mocks.clearAllFilters).toHaveBeenCalledTimes(clearFiltersCalls);
+            expect(mocks.clearSelection).toHaveBeenCalledTimes(clearSelectionCalls);
+        });
+
+        // S2 of the owner smoke: an image tile clicked in the kept gallery opens the viewer on that image while
+        // Privacy Mode's mask index is rebuilt for the target owner. ImageViewer's own half is in its tests.
+        it('opens an image tile from the kept gallery during the switch, with Privacy Mode on', async () => {
+            mocks.privacyEnabled = true;
+            const view = renderFreya();
+            act(() => startOwnerSwitchForTest());
+            // The search store keeps Freya's pages until the swap; only the mask index follows Oscar.
+            mocks.privacyMaskIndexStatus = 'pending';
+            mocks.invokeOwnerScopeState = { status: 'applying', rootPath: 'D:/Invoke', scope: ownerScope('oscar') };
+            view.rerender(<App />);
+            mocks.handleImageClick.mockImplementationOnce(
+                (_event: React.MouseEvent, _id: string, index: number, callback: (nextIndex: number) => void) => callback(index)
+            );
+
+            const layout = requireProbe(captured.appLayout, 'AppLayout');
+            expect(layout.images).toEqual([freyaImage]);
+            act(() => layout.handleImageClick({} as React.MouseEvent, freyaImage.id, 0, layout.setSelectedImageIndex));
+
+            await waitFor(() => expect(captured.viewer?.image.id).toBe(freyaImage.id));
+            expect(view.container.querySelector('[data-testid="image-viewer"]')).not.toBeNull();
+        });
+
+        // The full record and references come from owner-scoped views that already follow the target owner.
+        it('refuses to open a referenced image during the switch without reading it', async () => {
+            const view = renderFreya();
+            act(() => requireProbe(captured.appLayout, 'AppLayout').setSelectedImageIndex(0));
+            await waitFor(() => expect(captured.viewer?.image.id).toBe(freyaImage.id));
+            startSwitch(view);
+
+            await act(async () => {
+                expect(await requireProbe(captured.viewer, 'ImageViewer').onOpenReferencedImage('elsewhere')).toBe(false);
+            });
+
+            expect(mocks.getImageWithFullMetadata).not.toHaveBeenCalled();
+            expect(mocks.addToast).toHaveBeenCalledWith('Full details return after the switch.', 'info');
+            expect(captured.viewer?.image.id).toBe(freyaImage.id);
+        });
+    });
+
     it('shows collection catch-up only for startup or foreground InvokeAI board synchronization', () => {
         mocks.settings = createDefaultAppSettings({
             hasCompletedOnboarding: true,
@@ -1012,7 +1731,7 @@ describe('App orchestration', () => {
 
         mocks.settings = { ...mocks.settings, invokeSyncBoards: true, syncBoardsToCollections: false };
         view.rerender(<App />);
-        expect(requireProbe(captured.appLayout, 'AppLayout').isInvokeCollectionCatchupPending).toBe(false);
+        expect(requireProbe(captured.appLayout, 'AppLayout').isInvokeCollectionCatchupPending).toBe(true);
 
         mocks.settings = { ...mocks.settings, syncBoardsToCollections: true };
         useLibraryStore.setState({ isStartupCatchupPending: false });
@@ -1034,7 +1753,7 @@ describe('App orchestration', () => {
             imageIds: ['one'],
             count: 1,
             createdAt: 1,
-            source: 'ambit'
+            source: 'ambit',
         };
         const smart: SmartCollection = {
             id: 'smart-a',
@@ -1043,7 +1762,7 @@ describe('App orchestration', () => {
             count: 2,
             createdAt: 2,
             source: 'ambit',
-            filters: createDefaultFilters({ searchQuery: 'portrait' })
+            filters: createDefaultFilters({ searchQuery: 'portrait' }),
         };
         mocks.collections = [active, smart];
         mocks.filters = createDefaultFilters({ collectionId: 'collection-a' });
@@ -1095,14 +1814,16 @@ describe('App orchestration', () => {
     });
 
     it('keeps the selection when bulk collection removal does not persist', async () => {
-        mocks.collections = [{
-            id: 'collection-a',
-            name: 'Collection A',
-            imageIds: ['one'],
-            count: 1,
-            createdAt: 1,
-            source: 'ambit'
-        }];
+        mocks.collections = [
+            {
+                id: 'collection-a',
+                name: 'Collection A',
+                imageIds: ['one'],
+                count: 1,
+                createdAt: 1,
+                source: 'ambit',
+            },
+        ];
         mocks.filters = createDefaultFilters({ collectionId: 'collection-a' });
         mocks.selectedIds = new Set(['one']);
         mocks.removeImagesFromCollection.mockResolvedValueOnce(false);
@@ -1177,9 +1898,18 @@ describe('App orchestration', () => {
         expect(requireProbe(captured.importModal, 'ImportModal').isOpen).toBe(false);
 
         (window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
-        vi.mocked(open).mockResolvedValue(['C:/a.png', 'C:/b.webp']);
+        vi.mocked(pickLibraryFiles).mockResolvedValue(['C:/a.png', 'C:/b.webp']);
         await act(async () => requireProbe(captured.importModal, 'ImportModal').onImportFiles());
-        expect(mocks.handleImportPaths).toHaveBeenCalledWith(['C:/a.png', 'C:/b.webp']);
+        expect(mocks.handleImportPaths).toHaveBeenCalledWith(['C:/a.png', 'C:/b.webp'], undefined, { mediaKind: 'images' });
+    });
+
+    it('imports picked videos as videos so the Activity Dock names them', async () => {
+        render(<App />);
+        vi.mocked(pickLibraryFiles).mockResolvedValue(['C:/clip.mp4']);
+
+        await act(async () => requireProbe(captured.importModal, 'ImportModal').onImportVideos());
+
+        expect(mocks.handleImportPaths).toHaveBeenCalledWith(['C:/clip.mp4'], undefined, { mediaKind: 'videos' });
     });
 
     it('closes an untouched setup-guide replay without rewriting settings', async () => {
@@ -1209,12 +1939,14 @@ describe('App orchestration', () => {
         const onboarding = requireProbe(captured.onboarding, 'OnboardingWizard');
         await act(async () => onboarding.onComplete({ promptMaskingEnabled: false }));
 
-        expect(mocks.settings).toEqual(expect.objectContaining({
-            hasCompletedOnboarding: true,
-            promptMaskingEnabled: false,
-            maskedKeywords: ['custom-private'],
-            maskingMode: 'hide',
-        }));
+        expect(mocks.settings).toEqual(
+            expect.objectContaining({
+                hasCompletedOnboarding: true,
+                promptMaskingEnabled: false,
+                maskedKeywords: ['custom-private'],
+                maskingMode: 'hide',
+            })
+        );
         expect(mocks.flushSettings).toHaveBeenCalledWith();
         expect(mocks.modals.closeModal).toHaveBeenCalledWith('onboarding');
         expect(mocks.addToast).toHaveBeenCalledWith('Setup guide settings updated', 'success');
@@ -1234,15 +1966,19 @@ describe('App orchestration', () => {
             maskingMode: 'hide',
             maskedKeywords: ['saved-while-guide-open'],
         };
-        await act(async () => requireProbe(captured.onboarding, 'OnboardingWizard').onComplete({
-            promptMaskingEnabled: false,
-        }));
+        await act(async () =>
+            requireProbe(captured.onboarding, 'OnboardingWizard').onComplete({
+                promptMaskingEnabled: false,
+            })
+        );
 
-        expect(mocks.settings).toEqual(expect.objectContaining({
-            promptMaskingEnabled: false,
-            maskingMode: 'hide',
-            maskedKeywords: ['saved-while-guide-open'],
-        }));
+        expect(mocks.settings).toEqual(
+            expect.objectContaining({
+                promptMaskingEnabled: false,
+                maskingMode: 'hide',
+                maskedKeywords: ['saved-while-guide-open'],
+            })
+        );
         expect(mocks.flushSettings).toHaveBeenCalledWith();
     });
 
@@ -1313,29 +2049,35 @@ describe('App orchestration', () => {
         rollbackFlush.resolve();
         await act(async () => expect(completion).rejects.toThrow('disk full'));
         await expect(drain).rejects.toBeInstanceOf(AggregateError);
-        expect(mocks.settings).toEqual(expect.objectContaining({
-            hasCompletedOnboarding: false,
-            enableAI: false,
-            promptMaskingEnabled: true,
-            maskedKeywords: ['existing-private'],
-            maskingMode: 'hide',
-            thumbnailSize: 320,
-        }));
+        expect(mocks.settings).toEqual(
+            expect.objectContaining({
+                hasCompletedOnboarding: false,
+                enableAI: false,
+                promptMaskingEnabled: true,
+                maskedKeywords: ['existing-private'],
+                maskingMode: 'hide',
+                thumbnailSize: 320,
+            })
+        );
         expect(mocks.flushSettings).toHaveBeenCalledTimes(2);
-        expect(mocks.flushSettings).toHaveBeenLastCalledWith(expect.objectContaining({
-            hasCompletedOnboarding: false,
-            enableAI: false,
-            promptMaskingEnabled: true,
-            maskedKeywords: ['existing-private'],
-            maskingMode: 'hide',
-            thumbnailSize: 320,
-        }));
-        expect(durableSettings).toEqual(expect.objectContaining({
-            hasCompletedOnboarding: false,
-            promptMaskingEnabled: true,
-            maskedKeywords: ['existing-private'],
-            thumbnailSize: 320,
-        }));
+        expect(mocks.flushSettings).toHaveBeenLastCalledWith(
+            expect.objectContaining({
+                hasCompletedOnboarding: false,
+                enableAI: false,
+                promptMaskingEnabled: true,
+                maskedKeywords: ['existing-private'],
+                maskingMode: 'hide',
+                thumbnailSize: 320,
+            })
+        );
+        expect(durableSettings).toEqual(
+            expect.objectContaining({
+                hasCompletedOnboarding: false,
+                promptMaskingEnabled: true,
+                maskedKeywords: ['existing-private'],
+                thumbnailSize: 320,
+            })
+        );
         expect(requireProbe(captured.importModal, 'ImportModal').isOpen).toBe(false);
         expect(document.activeElement).not.toBe(view.container.querySelector('[data-testid="app-layout"]'));
         expect(mocks.addToast).not.toHaveBeenCalledWith('Setup complete!', 'success');
@@ -1381,11 +2123,13 @@ describe('App orchestration', () => {
         mocks.updater.isDialogOpen = true;
         render(<App />);
         await waitFor(() => {
-            expect(captured.updateDialog).toEqual(expect.objectContaining({
-                isOpen: true,
-                currentVersion: '1.0.0',
-                availableVersion: '2.0.0'
-            }));
+            expect(captured.updateDialog).toEqual(
+                expect.objectContaining({
+                    isOpen: true,
+                    currentVersion: '1.0.0',
+                    availableVersion: '2.0.0',
+                })
+            );
         });
 
         act(() => requireProbe(captured.appLayout, 'AppLayout').setSelectedImageIndex(0));
@@ -1434,12 +2178,9 @@ describe('App orchestration', () => {
             { ...image('one'), userMasked: true },
             { ...image('two'), userMasked: true },
         ];
-        mocks.handleImageClick.mockImplementationOnce((
-            _event: React.MouseEvent,
-            _id: string,
-            index: number,
-            callback: (nextIndex: number) => void,
-        ) => callback(index));
+        mocks.handleImageClick.mockImplementationOnce(
+            (_event: React.MouseEvent, _id: string, index: number, callback: (nextIndex: number) => void) => callback(index)
+        );
         render(<App />);
 
         const layout = requireProbe(captured.appLayout, 'AppLayout');
@@ -1463,6 +2204,80 @@ describe('App orchestration', () => {
         expect(requireProbe(captured.viewer, 'ImageViewer').isMasked).toBe(true);
     });
 
+    // #456: a card's position can be counted against a list other than the one the viewer opens
+    // on. The image the owner clicked must open, and next/previous must step from it.
+    it('opens the clicked image when its grid position points at another image', async () => {
+        const passThroughClick = (_event: React.MouseEvent, _id: string, index: number, callback: (nextIndex: number) => void) =>
+            callback(index);
+        mocks.handleImageClick.mockImplementationOnce(passThroughClick).mockImplementationOnce(passThroughClick);
+        // Entering a collection keeps the Library page on screen until the collection's first page
+        // loads, so pinned images are not first. The pinned shelf still counts a grid card's position
+        // as grid index + pinned count: 'unpinned-a' (grid index 0, one pinned) arrives as 1.
+        mocks.filters = createDefaultFilters({ collectionId: 'collection-a' });
+        mocks.images = [image('unpinned-a'), { ...image('pinned'), isPinned: true }, image('unpinned-b')];
+        const view = render(<App />);
+
+        const layout = requireProbe(captured.appLayout, 'AppLayout');
+        act(() => layout.handleImageClick({} as React.MouseEvent, 'unpinned-a', 1, layout.setSelectedImageIndex));
+        await waitFor(() => expect(captured.viewer?.image.id).toBe('unpinned-a'));
+        act(() => requireProbe(captured.viewer, 'ImageViewer').onNext());
+        await waitFor(() => expect(captured.viewer?.image.id).toBe('pinned'));
+        act(() => requireProbe(captured.viewer, 'ImageViewer').onClose());
+
+        // A refresh reorders the list after the grid counted the card's position.
+        const staleLayout = requireProbe(captured.appLayout, 'AppLayout');
+        mocks.images = [image('imported'), image('unpinned-b'), image('unpinned-a')];
+        view.rerender(<App />);
+        act(() => staleLayout.handleImageClick({} as React.MouseEvent, 'unpinned-b', 2, staleLayout.setSelectedImageIndex));
+        await waitFor(() => expect(captured.viewer?.image.id).toBe('unpinned-b'));
+
+        // A refresh while the viewer is open does not move it or its next/previous order.
+        mocks.images = [image('unpinned-a'), image('imported'), image('unpinned-b')];
+        view.rerender(<App />);
+        expect(captured.viewer?.image.id).toBe('unpinned-b');
+        act(() => requireProbe(captured.viewer, 'ImageViewer').onNext());
+        await waitFor(() => expect(captured.viewer?.image.id).toBe('unpinned-a'));
+        act(() => requireProbe(captured.viewer, 'ImageViewer').onPrev());
+        await waitFor(() => expect(captured.viewer?.image.id).toBe('unpinned-b'));
+    });
+
+    // #461: drag selection counts a grid card as grid index + pinned count and a shelf card by its
+    // shelf index, and Shift-click ranges run between two cards. Both only pick the cards the owner
+    // marked if selection reads the list in the order they are drawn: pinned shelf, then grid.
+    it('gives selection the cards in the order the pinned shelf and grid draw them', () => {
+        mocks.filters = createDefaultFilters({ collectionId: 'collection-a' });
+        mocks.images = [image('unpinned-a'), { ...image('pinned'), isPinned: true }, image('unpinned-b')];
+        const view = render(<App />);
+        expect(mocks.selectionList.map((candidate) => candidate.id)).toEqual(['pinned', 'unpinned-a', 'unpinned-b']);
+        // The first grid card, dragged with one pinned card in the shelf, arrives as index 1.
+        expect(mocks.selectionList[0 + 1].id).toBe('unpinned-a');
+
+        // Without the shelf (the Library, or the pinned-only filter) the grid draws the list as it is.
+        mocks.filters = createDefaultFilters();
+        view.rerender(<App />);
+        expect(mocks.selectionList.map((candidate) => candidate.id)).toEqual(['unpinned-a', 'pinned', 'unpinned-b']);
+        mocks.filters = createDefaultFilters({ collectionId: 'collection-a', pinnedOnly: true });
+        view.rerender(<App />);
+        expect(mocks.selectionList.map((candidate) => candidate.id)).toEqual(['unpinned-a', 'pinned', 'unpinned-b']);
+    });
+
+    // #461 review: the timeline draws day groups newest first, pinned images first in each group,
+    // then the sort order. Shift-click ranges and drag positions must follow that order too.
+    it('gives selection the cards in the order the timeline draws them', () => {
+        mocks.filters = createDefaultFilters({ collectionId: 'collection-a' });
+        mocks.images = [image('u1'), image('u2'), { ...image('p1'), isPinned: true }];
+        const view = render(<App />);
+        act(() => requireProbe(captured.appLayout, 'AppLayout').changeViewMode('timeline'));
+        // Ctrl-click p1 then Shift-click u1 must not reach u2.
+        expect(mocks.selectionList.map((candidate) => candidate.id)).toEqual(['p1', 'u1', 'u2']);
+
+        mocks.filters = createDefaultFilters();
+        mocks.sortOption = 'name_asc';
+        mocks.images = [image('b'), image('c'), image('a')];
+        view.rerender(<App />);
+        expect(mocks.selectionList.map((candidate) => candidate.id)).toEqual(['a', 'b', 'c']);
+    });
+
     it('opens a referenced asset outside the current query without changing gallery results', async () => {
         const hiddenAsset = {
             ...image('hidden-control'),
@@ -1479,11 +2294,13 @@ describe('App orchestration', () => {
         });
 
         await waitFor(() => expect(captured.viewer?.image.id).toBe(hiddenAsset.id));
-        expect(requireProbe(captured.viewer, 'ImageViewer')).toEqual(expect.objectContaining({
-            canNavigateNext: false,
-            canNavigatePrevious: false,
-        }));
-        expect(mocks.images.map(candidate => candidate.id)).toEqual(['one', 'two']);
+        expect(requireProbe(captured.viewer, 'ImageViewer')).toEqual(
+            expect.objectContaining({
+                canNavigateNext: false,
+                canNavigatePrevious: false,
+            })
+        );
+        expect(mocks.images.map((candidate) => candidate.id)).toEqual(['one', 'two']);
         expect(mocks.getImageWithFullMetadata).toHaveBeenCalledWith(hiddenAsset.id);
     });
 
@@ -1650,7 +2467,7 @@ describe('App orchestration', () => {
 
         expect(view.container.querySelector('[data-testid="app-layout"]')).not.toBeNull();
         expect(view.container.querySelector('[data-testid="invoke-owner-offline-banner"]')).not.toBeNull();
-        expect(requireProbe(captured.appLayout, 'AppLayout').images.map(candidate => candidate.id)).toEqual([
+        expect(requireProbe(captured.appLayout, 'AppLayout').images.map((candidate) => candidate.id)).toEqual([
             'local-image',
             'invoke-image',
         ]);
@@ -1658,7 +2475,7 @@ describe('App orchestration', () => {
 
         fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
         await waitFor(() => expect(mocks.retryInvokeOwnerScope).toHaveBeenCalledTimes(1));
-        await waitFor(() => expect(mocks.startInvokeSync).toHaveBeenCalledWith({ mode: 'startup' }));
+        expect(mocks.startInvokeSync).not.toHaveBeenCalled();
         fireEvent.click(screen.getByRole('button', { name: 'Open Settings' }));
         expect(mocks.modals.setInitialSettingsTab).toHaveBeenCalledWith('invokeai');
         expect(mocks.modals.openModal).toHaveBeenCalledWith('settings');
@@ -1689,11 +2506,11 @@ describe('App orchestration', () => {
     it('does not treat differently cased POSIX InvokeAI roots as the same installation', () => {
         mocks.settings = createDefaultAppSettings({
             hasCompletedOnboarding: true,
-            invokeAiPath: '/home/Artemis/Invoke/databases',
+            invokeAiPath: '/home/alex/Invoke/databases',
         });
         mocks.invokeOwnerScopeState = {
             status: 'ready',
-            rootPath: '/home/artemis/Invoke',
+            rootPath: '/home/Alex/Invoke',
         };
 
         const view = render(<App />);
@@ -1782,10 +2599,7 @@ describe('App orchestration', () => {
         });
 
         await waitFor(() => expect(captured.viewer?.image.id).toBe('off-query-reference'));
-        expect(mocks.addToast).not.toHaveBeenCalledWith(
-            'The referenced image is hidden by Privacy Mode.',
-            'warning'
-        );
+        expect(mocks.addToast).not.toHaveBeenCalledWith('The referenced image is hidden by Privacy Mode.', 'warning');
     });
 
     it('does not reopen the viewer when a reference lookup finishes after close', async () => {
@@ -1823,10 +2637,12 @@ describe('App orchestration', () => {
             navigation = requireProbe(captured.viewer, 'ImageViewer').onOpenReferencedImage('private-reference');
         });
         mocks.privacyEnabled = true;
-        await act(async () => deferred.resolve({
-            ...image('private-reference'),
-            userMasked: true,
-        }));
+        await act(async () =>
+            deferred.resolve({
+                ...image('private-reference'),
+                userMasked: true,
+            })
+        );
 
         await expect(navigation).resolves.toBe(false);
         expect(captured.viewer?.image.id).toBe('one');
@@ -1935,7 +2751,7 @@ describe('App orchestration', () => {
             .mockImplementationOnce((ids, _collectionId, onPersisted?: () => void) => {
                 persistenceCallbacks.push(() => {
                     onPersisted?.();
-                    mocks.images = mocks.images.filter(candidate => !ids.includes(candidate.id));
+                    mocks.images = mocks.images.filter((candidate) => !ids.includes(candidate.id));
                     rerenderApp();
                 });
                 return firstRemoval.promise;
@@ -1943,7 +2759,7 @@ describe('App orchestration', () => {
             .mockImplementationOnce((ids, _collectionId, onPersisted?: () => void) => {
                 persistenceCallbacks.push(() => {
                     onPersisted?.();
-                    mocks.images = mocks.images.filter(candidate => !ids.includes(candidate.id));
+                    mocks.images = mocks.images.filter((candidate) => !ids.includes(candidate.id));
                     rerenderApp();
                 });
                 return secondRemoval.promise;
@@ -2042,7 +2858,10 @@ describe('App orchestration', () => {
             },
             {
                 ...image('three'),
-                metadata: { ...image('three').metadata, positivePrompt: 'a, this prompt token is deliberately much longer than forty characters' },
+                metadata: {
+                    ...image('three').metadata,
+                    positivePrompt: 'a, this prompt token is deliberately much longer than forty characters',
+                },
             },
         ];
         render(<App />);
@@ -2062,10 +2881,10 @@ describe('App orchestration', () => {
         expect(mocks.modals.setSourceCollectionId).not.toHaveBeenCalledWith(expect.any(String));
 
         (window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
-        vi.mocked(open).mockResolvedValueOnce('C:/single.png');
+        vi.mocked(pickLibraryFiles).mockResolvedValueOnce(['C:/single.png']);
         await act(async () => requireProbe(captured.importModal, 'ImportModal').onImportFiles());
-        expect(mocks.handleImportPaths).toHaveBeenCalledWith(['C:/single.png']);
-        vi.mocked(open).mockResolvedValueOnce(null);
+        expect(mocks.handleImportPaths).toHaveBeenCalledWith(['C:/single.png'], undefined, { mediaKind: 'images' });
+        vi.mocked(pickLibraryFiles).mockResolvedValueOnce([]);
         await act(async () => requireProbe(captured.importModal, 'ImportModal').onImportFiles());
 
         act(() => layout.setSelectedImageIndex(0));
@@ -2082,17 +2901,25 @@ describe('App orchestration', () => {
     it('derives fallback collection totals, onboarding visibility, and guarded prompt tags', async () => {
         vi.useFakeTimers();
         mocks.settings.hasCompletedOnboarding = false;
-        mocks.collections = [{
-            id: 'collection-a',
-            name: 'Collection A',
-            imageIds: ['one', 'two'],
-            createdAt: 1,
-            source: 'ambit',
-        }];
+        mocks.collections = [
+            {
+                id: 'collection-a',
+                name: 'Collection A',
+                imageIds: ['one', 'two'],
+                createdAt: 1,
+                source: 'ambit',
+            },
+        ];
         mocks.filters = createDefaultFilters({ collectionId: 'collection-a' });
         mocks.images = [
             { ...image('one'), metadata: { ...image('one').metadata, positivePrompt: 42 as unknown as string } },
-            { ...image('two'), metadata: { ...image('two').metadata, positivePrompt: 'a, this prompt token is deliberately much longer than forty characters' } },
+            {
+                ...image('two'),
+                metadata: {
+                    ...image('two').metadata,
+                    positivePrompt: 'a, this prompt token is deliberately much longer than forty characters',
+                },
+            },
         ];
 
         render(<App />);
@@ -2109,15 +2936,9 @@ describe('App orchestration', () => {
 
         const dragOptions = requireProbe(mocks.dragDropOptions, 'Drag-drop options');
         const file = new File(['image'], 'drop.png', { type: 'image/png' });
-        const files = {
-            0: file,
-            length: 1,
-            item: (index: number) => index === 0 ? file : null
-        } as unknown as FileList;
-        dragOptions.onImportFiles(files);
+        // Outside the desktop runtime a drop is imported in memory (browser mock mode).
+        dragOptions.onDropFiles([file]);
         expect(mocks.handleImportFiles).toHaveBeenCalledWith([file]);
-        dragOptions.onImportPaths(['C:/drop.png']);
-        expect(mocks.handleImportPaths).toHaveBeenCalledWith(['C:/drop.png']);
 
         const monitorOptions = mocks.folderMonitor.mock.calls[0][0] as {
             onScan: (folders: AppSettings['monitoredFolders'], options: { forceRescan: boolean }) => void;
@@ -2157,10 +2978,9 @@ describe('App orchestration', () => {
         expect(updatedShortcuts.isViewerOpen).toBe(true);
     });
 
-    it('falls back to the browser file input when the native picker fails', async () => {
-        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    it('reports a failed native picker on desktop instead of opening the path-less file input (#493)', async () => {
         (window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
-        vi.mocked(open).mockRejectedValueOnce(new Error('picker unavailable'));
+        vi.mocked(pickLibraryFiles).mockRejectedValueOnce(new Error('picker unavailable'));
         render(<App />);
         const input = mocks.fileInputRef.current;
         if (!input) throw new Error('File input was not attached');
@@ -2168,11 +2988,8 @@ describe('App orchestration', () => {
 
         await act(async () => requireProbe(captured.importModal, 'ImportModal').onImportFiles());
 
-        expect(errorSpy).toHaveBeenCalledWith(
-            '[App] Native file picker import failed, falling back to file input.',
-            expect.any(Error)
-        );
-        expect(clickSpy).toHaveBeenCalled();
+        expect(mocks.addToast).toHaveBeenCalledWith('Image import failed: Error: picker unavailable', 'error');
+        expect(clickSpy).not.toHaveBeenCalled();
     });
 
     it('derives smart collection scope labels and counts', () => {
@@ -2183,7 +3000,7 @@ describe('App orchestration', () => {
             count: 12,
             createdAt: 1,
             source: 'ambit',
-            filters: createDefaultFilters({ searchQuery: 'portrait' })
+            filters: createDefaultFilters({ searchQuery: 'portrait' }),
         };
         mocks.collections = [smart];
         mocks.filters = createDefaultFilters({ collectionId: 'smart-a' });
