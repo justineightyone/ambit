@@ -133,7 +133,7 @@ Use **Actions > experimental-unix-builds > Run workflow** when Linux or macOS co
 - Linux currently builds AppImage and Debian packages on `ubuntu-22.04`.
 - macOS currently builds an unsigned, non-notarized DMG on `macos-latest`.
 
-Keep tester instructions in `docs/experimental-unix-builds.md`. Do not treat successful experimental packaging as official platform support until install, launch, data path, keyring, file-open, thumbnail, and updater behavior have explicit platform evidence.
+Keep tester instructions in `docs/experimental-unix-builds.md`. Do not treat successful experimental packaging as official platform support until install, launch, data path, file-open, thumbnail, and updater behavior have explicit platform evidence.
 
 ## Startup-Failure Recovery
 

@@ -89,7 +89,7 @@ export const AIResultModal: React.FC<AIResultModalProps> = ({ isOpen, onClose, t
                                     <h3 className="font-bold text-gray-900 dark:text-white text-sm">
                                         {type === 'analysis' ? 'Prompt Analysis' : 'Creative Variations'}
                                     </h3>
-                                    <p className="text-[10px] font-medium uppercase tracking-wider text-gray-400">Gemini AI</p>
+                                    <p className="text-[10px] font-medium uppercase tracking-wider text-gray-400">Local AI</p>
                                 </div>
                             </div>
 

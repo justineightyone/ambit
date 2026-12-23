@@ -15,7 +15,7 @@ import { useToast } from '../../../hooks/useToast';
 import type { PromptHighlightSpec } from '../utils/searchHighlights';
 import { isOsOpenUnavailable, openFileInDefaultApp } from '../../../services/osOpen';
 import { copyImageToClipboard } from '../../../services/imageClipboard';
-import { getEffectiveAiModel, getEffectiveAiThinkingMode, getEffectiveSystemPrompts } from '../../../utils/settingsUtils';
+import { getEffectiveSystemPrompts } from '../../../utils/settingsUtils';
 import { MaskedViewerGate } from './MaskedViewerGate';
 import { useViewerKeyboard } from '../hooks/useViewerKeyboard';
 import { useMetadataDisclosureState } from '../hooks/useMetadataDisclosureState';
@@ -278,8 +278,6 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
     const { palette, isLoading: isPaletteLoading } = usePalette(mediaExposureBlocked ? null : displayImage.url);
     const { addToast } = useToast();
     const ai = useImageAI({
-        aiModel: getEffectiveAiModel(settings),
-        aiThinkingMode: getEffectiveAiThinkingMode(settings),
         enableAI: settings.enableAI,
         prompts: getEffectiveSystemPrompts(settings),
         onError: (msg) => addToast(msg, 'error'),

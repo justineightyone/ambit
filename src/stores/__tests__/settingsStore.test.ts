@@ -1,7 +1,6 @@
 import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest';
 import { useSettingsStore } from '../settingsStore';
 import { appRepository } from '../../services/repository';
-import { commands } from '../../bindings';
 import type { AppSettings } from '../../types';
 import type { AppState } from '../../services/repository';
 import { settingsPersistenceCoordinator } from '../../utils/settingsPersistenceCoordinator';
@@ -33,9 +32,6 @@ vi.mock('../../services/repository', () => ({
 
 vi.mock('../../bindings', () => ({
     commands: {
-        saveApiKey: vi.fn().mockResolvedValue({ status: 'ok' }),
-        loadApiKey: vi.fn().mockResolvedValue({ status: 'ok', data: null }),
-        deleteApiKey: vi.fn().mockResolvedValue({ status: 'ok' }),
         registerLibraryPath: vi.fn().mockResolvedValue({ status: 'ok' }),
     },
 }));
@@ -60,9 +56,6 @@ describe('SettingsStore', () => {
         mocks.waitForLibraryGrants.mockResolvedValue(undefined);
         mocks.requestLibraryFolderGrant.mockResolvedValue(true);
         mocks.revokeLibraryGrant.mockResolvedValue(undefined);
-        vi.mocked(commands.saveApiKey).mockResolvedValue({ status: 'ok', data: null });
-        vi.mocked(commands.loadApiKey).mockResolvedValue({ status: 'ok', data: null });
-        vi.mocked(commands.deleteApiKey).mockResolvedValue({ status: 'ok', data: null });
         vi.mocked(appRepository.load).mockResolvedValue({ settings: null } as unknown as AppState);
         vi.mocked(appRepository.save).mockResolvedValue(undefined);
         vi.mocked(appRepository.update).mockImplementation(async (updater) => updater(await appRepository.load()));
@@ -75,7 +68,6 @@ describe('SettingsStore', () => {
             privacyMaskIndexStatus: 'pending',
             privacyMaskIndexError: null,
             privacyMaskIndexRetryToken: 0,
-            geminiApiKey: null,
             settings: {
                 hasCompletedOnboarding: false,
                 theme: 'dark',
@@ -103,7 +95,6 @@ describe('SettingsStore', () => {
         await useSettingsStore.getState().initialize();
 
         expect(useSettingsStore.getState().isLoaded).toBe(true);
-        expect(useSettingsStore.getState().geminiApiKey).toBeNull();
     });
 
     it.each([true, false, undefined])(
@@ -146,15 +137,6 @@ describe('SettingsStore', () => {
         }
     );
 
-    it('should load API key from keyring on initialize', async () => {
-        vi.mocked(appRepository.load).mockResolvedValue(appState({} as AppSettings));
-        vi.mocked(commands.loadApiKey).mockResolvedValue({ status: 'ok', data: 'secure-key' });
-
-        await useSettingsStore.getState().initialize();
-
-        expect(useSettingsStore.getState().geminiApiKey).toBe('secure-key');
-    });
-
     it('should default high quality thumbnail upgrades to off', async () => {
         vi.mocked(appRepository.load).mockResolvedValue(appState({} as AppSettings));
 
@@ -162,7 +144,6 @@ describe('SettingsStore', () => {
 
         expect(useSettingsStore.getState().settings.enableAutoThumbnailHealing).toBe(true);
         expect(useSettingsStore.getState().settings.enforceHighQualityThumbnails).toBe(false);
-        expect(useSettingsStore.getState().settings.aiThinkingMode).toBe('default');
     });
 
     it('should default gallery layout mode to masonry', async () => {
@@ -251,29 +232,39 @@ describe('SettingsStore', () => {
         expect(useSettingsStore.getState().settings.libraryLayoutMode).toBe('justified');
     });
 
-    it('should migrate legacy API key from library.json to keyring', async () => {
+    // Fork (local-ai): settings saved by builds with a cloud AI provider are cleaned on load.
+    it('removes retired cloud AI settings on load and saves the cleaned settings', async () => {
+        const retiredKeys = ['googleGeminiApiKey', 'aiProvider', 'aiModel', 'aiThinkingMode'];
         const legacySettings = {
             googleGeminiApiKey: 'legacy-key',
+            aiProvider: 'gemini',
+            aiModel: 'retired-model',
+            aiThinkingMode: 'low',
             theme: 'light',
             monitoredFolders: [],
         };
         vi.mocked(appRepository.load).mockResolvedValue(appState(legacySettings as unknown as AppSettings));
-        vi.mocked(commands.loadApiKey).mockResolvedValue({ status: 'ok', data: null });
 
         await useSettingsStore.getState().initialize();
 
-        // Should have called saveApiKey with the legacy key
-        expect(commands.saveApiKey).toHaveBeenCalledWith('legacy-key');
+        const loaded = useSettingsStore.getState().settings as unknown as Record<string, unknown>;
+        for (const key of retiredKeys) expect(loaded).not.toHaveProperty(key);
+        expect(loaded.theme).toBe('light');
 
-        // Should have cleared legacy key from settings
-        expect(useSettingsStore.getState().settings.googleGeminiApiKey).toBeUndefined();
-        expect(useSettingsStore.getState().geminiApiKey).toBe('legacy-key');
-
-        // Should have triggered a save to cleanup library.json
-        expect(appRepository.update).toHaveBeenCalled();
+        const updater = vi.mocked(appRepository.update).mock.calls.at(-1)?.[0];
+        const persisted = updater?.(appState(legacySettings as unknown as AppSettings)).settings as unknown as Record<string, unknown>;
+        for (const key of retiredKeys) expect(persisted).not.toHaveProperty(key);
     });
 
-    it('hydrates loaded settings when best-effort legacy API key cleanup fails', async () => {
+    it('does not rewrite settings on load when there are no retired AI settings', async () => {
+        vi.mocked(appRepository.load).mockResolvedValue(appState({ theme: 'light', monitoredFolders: [] } as unknown as AppSettings));
+
+        await useSettingsStore.getState().initialize();
+
+        expect(appRepository.update).not.toHaveBeenCalled();
+    });
+
+    it('hydrates loaded settings when best-effort retired AI settings cleanup fails', async () => {
         const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
         vi.mocked(appRepository.load).mockResolvedValue(
             appState({
@@ -283,7 +274,6 @@ describe('SettingsStore', () => {
                 maskedKeywords: ['private'],
             } as unknown as AppSettings)
         );
-        vi.mocked(commands.loadApiKey).mockResolvedValue({ status: 'ok', data: 'secure-key' });
         vi.mocked(appRepository.update).mockRejectedValueOnce(new Error('disk full'));
 
         await useSettingsStore.getState().initialize();
@@ -291,57 +281,17 @@ describe('SettingsStore', () => {
         expect(useSettingsStore.getState()).toEqual(
             expect.objectContaining({
                 isLoaded: true,
-                geminiApiKey: 'secure-key',
                 settings: expect.objectContaining({
                     theme: 'light',
                     maskedKeywords: ['private'],
                 }),
             })
         );
-        expect(useSettingsStore.getState().settings.googleGeminiApiKey).toBeUndefined();
-        expect(error).toHaveBeenCalledWith('[SettingsStore] Failed to remove legacy API key from persisted settings:', expect.any(Error));
-        error.mockRestore();
-    });
-
-    it('should update API key via setGeminiApiKey', async () => {
-        const store = useSettingsStore.getState();
-
-        await store.setGeminiApiKey('new-key');
-
-        expect(commands.saveApiKey).toHaveBeenCalledWith('new-key');
-        expect(useSettingsStore.getState().geminiApiKey).toBe('new-key');
-    });
-
-    it('should delete API key via setGeminiApiKey(null)', async () => {
-        const store = useSettingsStore.getState();
-
-        await store.setGeminiApiKey(null);
-
-        expect(commands.deleteApiKey).toHaveBeenCalled();
-        expect(useSettingsStore.getState().geminiApiKey).toBeNull();
-    });
-
-    it('stores API keys in memory only in browser mock mode', async () => {
-        mocks.browserMockMode = true;
-
-        await useSettingsStore.getState().setGeminiApiKey('browser-key');
-        expect(useSettingsStore.getState().geminiApiKey).toBe('browser-key');
-        expect(commands.saveApiKey).not.toHaveBeenCalled();
-    });
-
-    it.each([
-        ['save', 'key'],
-        ['delete', null],
-    ] as const)('rejects %s API key command errors', async (operation, key) => {
-        const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-        if (operation === 'save') {
-            vi.mocked(commands.saveApiKey).mockResolvedValueOnce({ status: 'error', error: 'save failed' });
-        } else {
-            vi.mocked(commands.deleteApiKey).mockResolvedValueOnce({ status: 'error', error: 'delete failed' });
-        }
-
-        await expect(useSettingsStore.getState().setGeminiApiKey(key)).rejects.toThrow(`${operation} failed`);
-        expect(error).toHaveBeenCalledWith('[SettingsStore] Failed to save/delete API key:', expect.any(Error));
+        expect(useSettingsStore.getState().settings).not.toHaveProperty('googleGeminiApiKey');
+        expect(error).toHaveBeenCalledWith(
+            '[SettingsStore] Failed to remove retired AI settings from persisted settings:',
+            expect.any(Error)
+        );
         error.mockRestore();
     });
 
@@ -549,28 +499,7 @@ describe('SettingsStore', () => {
         expect(updater?.(appState(useSettingsStore.getState().settings)).settings.maskedKeywords).toEqual(['saved-new']);
     });
 
-    it('contains keyring load and legacy migration failures', async () => {
-        const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-        vi.mocked(commands.loadApiKey).mockRejectedValueOnce(new Error('keyring failed'));
-        vi.mocked(commands.saveApiKey).mockRejectedValueOnce(new Error('migration failed'));
-        vi.mocked(appRepository.load).mockResolvedValue(
-            appState({
-                ...useSettingsStore.getState().settings,
-                googleGeminiApiKey: 'legacy',
-            })
-        );
-
-        await useSettingsStore.getState().initialize();
-
-        expect(error).toHaveBeenCalledWith('[SettingsStore] Failed to load API key from keyring:', expect.any(Error));
-        expect(error).toHaveBeenCalledWith('[SettingsStore] Migration failed:', expect.any(Error));
-        expect(useSettingsStore.getState().geminiApiKey).toBeNull();
-        error.mockRestore();
-    });
-
-    it('prefers the environment key and preserves an explicit development mode', async () => {
-        vi.stubEnv('API_KEY', 'environment-key');
-        vi.mocked(commands.loadApiKey).mockResolvedValueOnce({ status: 'error', error: 'unavailable' });
+    it('preserves an explicit development mode', async () => {
         vi.mocked(appRepository.load).mockResolvedValue(
             appState({
                 ...useSettingsStore.getState().settings,
@@ -580,7 +509,6 @@ describe('SettingsStore', () => {
 
         await useSettingsStore.getState().initialize();
 
-        expect(useSettingsStore.getState().geminiApiKey).toBe('environment-key');
         expect(useSettingsStore.getState().settings.devMode).toBe(false);
     });
 
@@ -609,13 +537,12 @@ describe('SettingsStore', () => {
         expect(useSettingsStore.getState().isLoaded).toBe(true);
     });
 
-    it('initializes in browser mode without keyring access', async () => {
+    it('initializes in browser mode', async () => {
         mocks.browserMockMode = true;
         vi.mocked(appRepository.load).mockResolvedValue(appState({} as AppSettings));
 
         await useSettingsStore.getState().initialize();
 
-        expect(commands.loadApiKey).not.toHaveBeenCalled();
         expect(useSettingsStore.getState().isLoaded).toBe(true);
     });
 

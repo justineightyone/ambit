@@ -147,7 +147,6 @@ export default function App() {
     const settings = useSettingsStore((s) => s.settings);
     const privacyMaskIndexStatus = useSettingsStore((s) => s.privacyMaskIndexStatus);
     const isStartupCatchupPending = useLibraryStore((s) => s.isStartupCatchupPending);
-    const _geminiApiKey = useSettingsStore((s) => s.geminiApiKey);
     const setSettings = useSettingsStore((s) => s.setSettings);
     const flushSettings = useSettingsStore((s) => s.flushSettings);
 

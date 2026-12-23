@@ -47,10 +47,6 @@ updates:
     commit-message:
       prefix: "chore"
       include: "scope"
-    ignore:
-      - dependency-name: "keyring"
-        update-types:
-          - "version-update:semver-major"
     groups:
       cargo-safe-patch-minor:
         patterns:
@@ -62,7 +58,6 @@ updates:
           - "image"
           - "webp"
           - "sha2"
-          - "keyring"
           - "rusqlite"
           - "dirs"
           - "notify"

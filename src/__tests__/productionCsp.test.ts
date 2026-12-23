@@ -20,16 +20,15 @@ describe('production content security policy', () => {
     // `ipc:` and `http://ipc.localhost` let invoke use Tauri's custom-protocol IPC. Without them
     // WebView2 blocks it, Tauri answers every invoke through webview.eval, and the renderer retains
     // each evaluated response, so release builds grew by the size of every SQL result.
-    // Gemini stays the only external origin, so the list is exact: a wildcard such as `*`,
-    // `https:` or `data:` would widen the product's network paths and must fail here.
-    // Fork (local-ai): loopback-only origins are added for the local OpenAI-compatible server
-    // (LM Studio / Ollama). They stay limited to this machine, so the list is still exact.
-    it('allows only self, Tauri IPC, the documented Gemini origin and loopback AI servers for connections', () => {
+    // The list is exact: a wildcard such as `*`, `https:` or `data:` would widen the product's
+    // network paths and must fail here.
+    // Fork (local-ai): there is no cloud AI origin. Loopback-only origins are allowed for the local
+    // OpenAI-compatible server (LM Studio / Ollama), so AI traffic stays on this machine.
+    it('allows only self, Tauri IPC and loopback AI servers for connections', () => {
         expect(directive(productionConfig.app.security.csp, 'connect-src')).toEqual([
             "'self'",
             'ipc:',
             'http://ipc.localhost',
-            'https://generativelanguage.googleapis.com',
             'http://localhost:*',
             'http://127.0.0.1:*',
         ]);

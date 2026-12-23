@@ -64,7 +64,7 @@ The Positive Prompt section can show:
 - the current saved prompt
 - an Original toggle when Ambit has the imported prompt and the saved prompt differs
 - Copy for the displayed prompt
-- AI Prompt Recovery when Gemini intelligence features are configured
+- AI Prompt Recovery when local AI features are enabled
 - Revert when local metadata edits can be restored to the imported original
 
 The Negative Prompt field supports viewing and editing negative prompt data.
@@ -177,7 +177,7 @@ Ambit remembers your wire shape, width, moving dots, colours and whether the map
 
 ## Video Playback And Metadata
 
-Videos open with playback controls and start muted. Space toggles playback; J and L seek backward or forward by ten seconds. Previous/Next navigates the current result set. Open in Default App remains available when the Windows media runtime cannot decode a cataloged file. Export Original copies the original video without transcoding. Image comparison, image versions, slideshows, and Gemini image recovery are image-only.
+Videos open with playback controls and start muted. Space toggles playback; J and L seek backward or forward by ten seconds. Previous/Next navigates the current result set. Open in Default App remains available when the Windows media runtime cannot decode a cataloged file. Export Original copies the original video without transcoding. Image comparison, image versions, slideshows, and AI Prompt Recovery are image-only.
 
 Grid and timeline cards use static posters or a generic placeholder. A masked video does not create a player or play audio until revealed; re-enabling privacy protection stops playback and restores the gate.
 
@@ -189,15 +189,15 @@ Ambit reads embedded ComfyUI evidence and an exact sibling sidecar: for `clip.mp
 
 When an image has stack entries or related versions, the viewer shows a version strip near the bottom. Versions are ordered from the smaller base image toward larger versions. The active version is highlighted, larger or upscaled versions can show an upscale marker, and switching versions updates the preview and metadata.
 
-## Optional Gemini Actions
+## Optional Local AI Actions
 
-If Gemini-powered intelligence features are enabled, the Metadata tab can show Creative Assistant actions:
+If local AI features are enabled, the Metadata tab can show Creative Assistant actions:
 
 - Prompt Analysis: opens an analysis result and, when available, an Applied Example prompt
 - Variations: generates variation ideas with tabs for each result
 - View last result: reopens the most recent AI result for the image
 
-AI result views include copy actions such as Copy, Copy All, or Copy This Variation depending on the result type. These actions contact Gemini only when you run them. For setup, key storage, and network behavior, see [Settings And Privacy](settings-and-privacy.md).
+AI result views include copy actions such as Copy, Copy All, or Copy This Variation depending on the result type. These actions contact your local AI server only when you run them. For setup and network behavior, see [Settings And Privacy](settings-and-privacy.md).
 
 ## Troubleshooting Metadata
 
@@ -206,7 +206,7 @@ If metadata is missing or looks wrong:
 1. Inspect Metadata and, for generated images, Internal Metadata to see what Ambit parsed.
 2. Open Workflow to check whether workflow JSON exists or can be loaded from file headers.
 3. Refresh metadata for the folder if the source file has newer metadata.
-4. Use AI Prompt Recovery only when you intentionally want Gemini to infer a prompt from the image.
+4. Use AI Prompt Recovery only when you intentionally want your local AI model to infer a prompt from the image.
 5. Use Revert when you want to restore locally edited prompt or generation fields to the imported original.
 
 Metadata quality depends on what the generator embedded in the file.

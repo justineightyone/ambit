@@ -22,4 +22,4 @@ We will acknowledge valid reports as quickly as practical, investigate the issue
 
 Ambit is local-first desktop software. High-priority reports include unsafe filesystem access, path-scope bypasses, updater/signing problems, secret handling issues, and vulnerabilities that expose local image libraries or metadata.
 
-Optional network integrations, such as Gemini analysis and model-hash lookups, should never send data unless the user has configured or triggered that feature.
+Optional integrations, such as local AI analysis and model-hash lookups, should never send data unless the user has configured or triggered that feature.

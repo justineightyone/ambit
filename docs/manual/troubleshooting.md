@@ -36,7 +36,7 @@ Useful checks:
 - open the image viewer and inspect the Metadata tab, its Internal Metadata inspector for images, and the Workflow tab
 - check whether the image came from a supported generator output
 - refresh metadata for the folder
-- use AI Prompt Recovery only when you intentionally want Gemini to infer a prompt from the image
+- use AI Prompt Recovery only when you intentionally want your local AI model to infer a prompt from the image
 - use Untagged maintenance to find records that need review
 - use Online Model Hash Resolution only when you intentionally want CivitAI lookup for unresolved model hashes
 
@@ -75,17 +75,19 @@ Try:
 - Reset All to clear hidden filter state
 - Help, Search Syntax for the full operator list
 
-## Gemini Features Do Not Work
+## AI Features Do Not Work
 
 Confirm that:
 
 - Intelligence features are enabled
-- your Gemini API key is saved
-- key verification succeeds
+- your local AI server (for example LM Studio or Ollama) is running
+- **Connect** in Settings > Intelligence lists your models
+- a Text Model (and, for prompt recovery, a Vision Model) is selected
 - you are running an explicit AI action
-- your network allows the request
 
-Gemini is not required for core Ambit browsing, search, metadata parsing, or maintenance.
+The first request after loading a large model can be slow. Ambit waits up to five minutes for a reply.
+
+AI is not required for core Ambit browsing, search, metadata parsing, or maintenance.
 
 ## Online Model Resolution Is Disabled Or Busy
 

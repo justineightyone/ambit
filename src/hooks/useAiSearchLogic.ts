@@ -2,8 +2,7 @@ import * as React from 'react';
 import { useState, useRef, useEffect } from 'react';
 import { FilterState, AppSettings } from '../types';
 import { useToast } from './useToast';
-import { useSettingsStore } from '../stores/settingsStore';
-import { getEffectiveAiModel, getEffectiveAiThinkingMode, getEffectiveSystemPrompts } from '../utils/settingsUtils';
+import { getEffectiveSystemPrompts } from '../utils/settingsUtils';
 
 interface UseSearchProps {
     filters: FilterState;
@@ -76,18 +75,11 @@ export const useAiSearchLogic = ({
             if (isAiRequestActiveRef.current) return;
             isAiRequestActiveRef.current = true;
             setRecentSearches((prev) => [trimmed, ...prev.filter((s) => s !== trimmed)].slice(0, 8));
-            const apiKey = useSettingsStore.getState().geminiApiKey;
             setIsSearchingAi(true);
-            const { generateFiltersFromQuery, isLocalProvider } = await import('../services/aiService');
-            addToast(isLocalProvider() ? 'Local AI is analyzing your request...' : 'Gemini is analyzing your request...', 'info');
+            addToast('Local AI is analyzing your request...', 'info');
             try {
-                const aiFilters = await generateFiltersFromQuery(
-                    trimmed,
-                    apiKey ?? '',
-                    getEffectiveAiModel(settings),
-                    getEffectiveSystemPrompts(settings),
-                    getEffectiveAiThinkingMode(settings)
-                );
+                const { generateFiltersFromQuery } = await import('../services/aiService');
+                const aiFilters = await generateFiltersFromQuery(trimmed, getEffectiveSystemPrompts(settings));
                 const aiDateRange = aiFilters.dateFrom || aiFilters.dateTo ? 'custom' : aiFilters.dateRange || 'all';
                 setFilters((prev) => ({
                     ...prev,
@@ -102,7 +94,7 @@ export const useAiSearchLogic = ({
                 addToast('Filters updated by AI', 'success');
                 inputRef.current?.blur();
             } catch {
-                addToast('AI Search failed. Check API Key.', 'error');
+                addToast('AI Search failed. Check that your local AI server is running.', 'error');
                 inputRef.current?.focus();
             } finally {
                 isAiRequestActiveRef.current = false;

@@ -230,7 +230,7 @@ const isPersistedSettings = (value: unknown): boolean => {
         'enforceHighQualityThumbnails',
         'promptMaskingEnabled',
     ];
-    const stringKeys = ['googleGeminiApiKey', 'aiModel', 'invokeAiPath', 'a1111Path', 'comfyUiPath'];
+    const stringKeys = ['invokeAiPath', 'a1111Path', 'comfyUiPath'];
 
     return (
         booleanKeys.every((key) => hasValidOptionalValue(value, key, (item) => typeof item === 'boolean')) &&
@@ -239,9 +239,6 @@ const isPersistedSettings = (value: unknown): boolean => {
         hasValidOptionalValue(value, 'thumbnailSize', (item) => typeof item === 'number') &&
         hasValidOptionalValue(value, 'maskedKeywords', isStringArray) &&
         hasValidOptionalValue(value, 'maskingMode', (item) => item === 'blur' || item === 'hide') &&
-        hasValidOptionalValue(value, 'aiThinkingMode', (item) =>
-            ['default', 'minimal', 'low', 'medium', 'high', 'off', 'dynamic'].includes(String(item))
-        ) &&
         hasValidOptionalValue(value, 'lastSyncedAt', (item) => item === null || typeof item === 'number') &&
         hasValidOptionalValue(value, 'starredAs', (item) => ['favorite', 'pin', 'both', 'none'].includes(String(item))) &&
         hasValidOptionalValue(value, 'libraryLayoutMode', (item) => ['grid', 'masonry', 'justified'].includes(String(item))) &&

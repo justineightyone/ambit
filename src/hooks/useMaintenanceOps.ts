@@ -5,7 +5,6 @@ import { AIImage, AppSettings, RecoveryStyle } from '../types';
 import { useToast } from './useToast';
 import { imageToAnalysisBase64 } from '../services/imageService';
 import { useLibraryStore } from '../stores/libraryStore';
-import { useSettingsStore } from '../stores/settingsStore';
 import {
     getImagesByIds,
     refreshFacetCacheForResourcesStrict,
@@ -13,7 +12,7 @@ import {
     updateImageMetadataFields,
 } from '../services/db/imageRepo';
 import { removeImagesFromQueryCaches, updateImagesQueryCaches } from '../utils/imageQueryCache';
-import { getEffectiveAiModel, getEffectiveAiThinkingMode, getEffectiveSystemPrompts } from '../utils/settingsUtils';
+import { getEffectiveSystemPrompts } from '../utils/settingsUtils';
 import type { ActiveImageStateAdapter } from './activeImageState';
 import { invalidateInvokeReferenceQueries } from '../services/db/invokeReferenceRepo';
 import { refuseWriteDuringOwnerSwitch } from '../services/invoke/ownerSwitchGuard';
@@ -31,8 +30,6 @@ export const useMaintenanceOps = ({ images, setImages, refreshCollections, setti
     const queryClient = useQueryClient();
     const [isRecoveringMetadata, setIsRecoveringMetadata] = useState(false);
     const incrementFacetCacheVersion = useLibraryStore((state) => state.incrementFacetCacheVersion);
-    const effectiveAiModel = getEffectiveAiModel(settings);
-    const effectiveAiThinkingMode = getEffectiveAiThinkingMode(settings);
     const effectiveSystemPrompts = getEffectiveSystemPrompts(settings);
 
     const deleteImages = useCallback(
@@ -103,18 +100,8 @@ export const useMaintenanceOps = ({ images, setImages, refreshCollections, setti
                 }
 
                 const base64 = await imageToAnalysisBase64(img.id);
-                const apiKey = useSettingsStore.getState().geminiApiKey;
-                const { recoverImageMetadata, isLocalProvider } = await import('../services/aiService');
-                if (!apiKey && !isLocalProvider()) throw new Error('No API Key');
-
-                const recoveredMeta = await recoverImageMetadata(
-                    base64,
-                    style,
-                    apiKey ?? '',
-                    effectiveAiModel,
-                    effectiveSystemPrompts,
-                    effectiveAiThinkingMode
-                );
+                const { recoverImageMetadata } = await import('../services/aiService');
+                const recoveredMeta = await recoverImageMetadata(base64, style, effectiveSystemPrompts);
                 const recoveredPrompt = recoveredMeta.positivePrompt ?? '';
 
                 const updatedImg = {
@@ -144,7 +131,7 @@ export const useMaintenanceOps = ({ images, setImages, refreshCollections, setti
                 setIsRecoveringMetadata(false);
             }
         },
-        [images, effectiveAiModel, effectiveAiThinkingMode, effectiveSystemPrompts, setImages, addToast, queryClient, activeImageState]
+        [images, effectiveSystemPrompts, setImages, addToast, queryClient, activeImageState]
     );
 
     return {

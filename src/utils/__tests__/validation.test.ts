@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { GeneratorTool } from '../../types';
-import { GeminiFilterResponseSchema, isValidGeneratorTool, parseOrThrow } from '../validation';
+import { AiFilterResponseSchema, isValidGeneratorTool, parseOrThrow } from '../validation';
 
-describe('GeminiFilterResponseSchema', () => {
+describe('AiFilterResponseSchema', () => {
     it('accepts real optional date inputs', () => {
-        const result = GeminiFilterResponseSchema.safeParse({
+        const result = AiFilterResponseSchema.safeParse({
             dateRange: 'custom',
             dateFrom: '2026-04-30',
             dateTo: '2026-04-30',
@@ -19,13 +19,13 @@ describe('GeminiFilterResponseSchema', () => {
 
     it('rejects impossible optional date inputs', () => {
         expect(
-            GeminiFilterResponseSchema.safeParse({
+            AiFilterResponseSchema.safeParse({
                 dateRange: 'custom',
                 dateFrom: '2026-02-30',
             }).success
         ).toBe(false);
         expect(
-            GeminiFilterResponseSchema.safeParse({
+            AiFilterResponseSchema.safeParse({
                 dateRange: 'custom',
                 dateTo: '2026-13-01',
             }).success
@@ -33,7 +33,7 @@ describe('GeminiFilterResponseSchema', () => {
     });
 
     it('normalizes empty optional date inputs to undefined', () => {
-        const result = GeminiFilterResponseSchema.safeParse({
+        const result = AiFilterResponseSchema.safeParse({
             dateRange: 'custom',
             dateFrom: '',
             dateTo: '',
@@ -47,12 +47,12 @@ describe('GeminiFilterResponseSchema', () => {
     });
 
     it('parses valid data or throws the original Zod validation error', () => {
-        expect(parseOrThrow(GeminiFilterResponseSchema, { searchQuery: 'sunset' })).toMatchObject({
+        expect(parseOrThrow(AiFilterResponseSchema, { searchQuery: 'sunset' })).toMatchObject({
             searchQuery: 'sunset',
             models: [],
             tools: [],
         });
-        expect(() => parseOrThrow(GeminiFilterResponseSchema, { models: 'not-an-array' })).toThrow();
+        expect(() => parseOrThrow(AiFilterResponseSchema, { models: 'not-an-array' })).toThrow();
     });
 
     it('recognizes only declared generator tool values', () => {

@@ -2,7 +2,6 @@ import { create } from 'zustand';
 import { devtools } from 'zustand/middleware';
 import { AppSettings, AppSettingsUpdate } from '../types';
 import { appRepository } from '../services/repository';
-import { commands } from '../bindings';
 import { requestLibraryFolderGrant, revokeLibraryGrant, waitForLibraryGrants } from '../services/assetScope';
 import { isBrowserMockMode } from '../services/runtime';
 import { createDefaultAppSettings } from '../constants/defaultSettings';
@@ -11,6 +10,22 @@ import { settingsPersistenceCoordinator, type SettingsPersistencePermit } from '
 
 type SettingsInitializationStatus = 'loading' | 'ready' | 'failed';
 export type PrivacyMaskIndexStatus = 'pending' | 'ready' | 'failed';
+
+// Fork (local-ai): keys that settings files from builds with a cloud AI provider can still
+// carry. They are dropped on load and the cleaned settings are saved back.
+const RETIRED_SETTING_KEYS = ['googleGeminiApiKey', 'aiProvider', 'aiModel', 'aiThinkingMode'] as const;
+
+const removeRetiredSettings = (settings: AppSettings): boolean => {
+    const record = settings as unknown as Record<string, unknown>;
+    let removed = false;
+    for (const key of RETIRED_SETTING_KEYS) {
+        if (key in record) {
+            delete record[key];
+            removed = true;
+        }
+    }
+    return removed;
+};
 
 const normalizePrivacyKeywords = (keywords: string[]): string =>
     keywords
@@ -27,12 +42,10 @@ interface SettingsState {
     privacyMaskIndexRetryToken: number;
     initializationStatus: SettingsInitializationStatus;
     isLoaded: boolean;
-    geminiApiKey: string | null;
 
     // Actions
     setSettings: (settings: AppSettingsUpdate) => void;
     rollbackSettings: (permit: SettingsPersistencePermit, settings: AppSettingsUpdate) => AppSettings | null;
-    setGeminiApiKey: (key: string | null) => Promise<void>;
     setPrivacyEnabled: (enabled: boolean) => void;
     setPrivacyMaskIndexState: (status: PrivacyMaskIndexStatus, error?: string | null) => void;
     retryPrivacyMaskIndex: () => void;
@@ -69,29 +82,6 @@ export const useSettingsStore = create<SettingsState>()(
             privacyMaskIndexRetryToken: 0,
             initializationStatus: 'loading',
             isLoaded: false,
-            geminiApiKey: null,
-
-            setGeminiApiKey: async (key: string | null) => {
-                if (isBrowserMockMode()) {
-                    set({ geminiApiKey: key });
-                    return;
-                }
-
-                try {
-                    if (key) {
-                        const result = await commands.saveApiKey(key);
-                        if (result.status === 'error') throw new Error(result.error);
-                        set({ geminiApiKey: key });
-                    } else {
-                        const result = await commands.deleteApiKey();
-                        if (result.status === 'error') throw new Error(result.error);
-                        set({ geminiApiKey: null });
-                    }
-                } catch (e) {
-                    console.error('[SettingsStore] Failed to save/delete API key:', e);
-                    throw e;
-                }
-            },
 
             setSettings: (update) => {
                 if (!settingsPersistenceCoordinator.isAccepting()) return;
@@ -250,19 +240,6 @@ export const useSettingsStore = create<SettingsState>()(
                 initializePromise = (async () => {
                     try {
                         const state = await appRepository.load();
-                        let apiKey: string | null = null;
-
-                        // 1. Try to load from secure keyring first
-                        if (!isBrowserMockMode()) {
-                            try {
-                                const keyResult = await commands.loadApiKey();
-                                if (keyResult.status === 'ok') {
-                                    apiKey = keyResult.data;
-                                }
-                            } catch (e) {
-                                console.error('[SettingsStore] Failed to load API key from keyring:', e);
-                            }
-                        }
 
                         // The app shows the library once settings are loaded. Rust grants
                         // the folders the user granted before at every start; wait for it,
@@ -274,21 +251,8 @@ export const useSettingsStore = create<SettingsState>()(
                             // even if user's saved settings file is from an older version
                             const mergedSettings = createDefaultAppSettings(state.settings);
 
-                            // 2. Handle Migration: If legacy key exists in JSON but not in keyring
-                            if (!isBrowserMockMode() && mergedSettings.googleGeminiApiKey && !apiKey) {
-                                console.log('[SettingsStore] Migrating API key to secure keyring...');
-                                try {
-                                    await commands.saveApiKey(mergedSettings.googleGeminiApiKey);
-                                    apiKey = mergedSettings.googleGeminiApiKey;
-                                } catch (e) {
-                                    console.error('[SettingsStore] Migration failed:', e);
-                                }
-                            }
-
-                            // 3. Clear legacy key from settings object (always, if it exists)
-                            if (mergedSettings.googleGeminiApiKey) {
-                                delete mergedSettings.googleGeminiApiKey;
-                                // Trigger a save to cleanup library.json
+                            // Drop retired AI settings and save, so library.json is cleaned too.
+                            if (removeRetiredSettings(mergedSettings)) {
                                 try {
                                     await settingsPersistenceCoordinator.run(() =>
                                         appRepository.update((currentState) => ({
@@ -297,13 +261,9 @@ export const useSettingsStore = create<SettingsState>()(
                                         }))
                                     );
                                 } catch (e) {
-                                    console.error('[SettingsStore] Failed to remove legacy API key from persisted settings:', e);
+                                    console.error('[SettingsStore] Failed to remove retired AI settings from persisted settings:', e);
                                 }
                             }
-
-                            // Ensure API key from env takes precedence if present
-                            const envKey = process.env.API_KEY;
-                            if (envKey && envKey !== 'undefined') apiKey = envKey;
 
                             // NEW: Enable devMode by default in development environment if not already set
                             if (import.meta.env.DEV && mergedSettings.devMode === undefined) {
@@ -312,13 +272,11 @@ export const useSettingsStore = create<SettingsState>()(
 
                             set({
                                 settings: mergedSettings,
-                                geminiApiKey: apiKey ?? null,
                                 initializationStatus: 'ready',
                                 isLoaded: true,
                             });
                         } else {
                             set({
-                                geminiApiKey: apiKey ?? null,
                                 initializationStatus: 'ready',
                                 isLoaded: true,
                             });

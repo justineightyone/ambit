@@ -224,9 +224,6 @@ vi.mock('../../services/repository', () => ({
 
 vi.mock('../../bindings', () => ({
     commands: {
-        loadApiKey: vi.fn().mockResolvedValue({ status: 'ok', data: null }),
-        saveApiKey: vi.fn().mockResolvedValue({ status: 'ok', data: null }),
-        deleteApiKey: vi.fn().mockResolvedValue({ status: 'ok', data: null }),
         refreshPrivacyMaskIndex: vi.fn().mockResolvedValue({ status: 'ok', data: { changed: false, updated: 0 } }),
         getMainDatabaseUrl: vi.fn().mockResolvedValue({ status: 'ok', data: 'sqlite:test.db' }),
         registerLibraryPath: vi.fn().mockResolvedValue({ status: 'ok', data: null }),

@@ -21,9 +21,7 @@ import {
 } from 'lucide-react';
 import { AppSettings } from '../../types';
 import { APP_NAME } from '../../constants/app';
-import { useToast } from '../../hooks/useToast';
 import { useSettingsStore } from '../../stores/settingsStore';
-import { ApiKeyInput } from './ApiKeyInput';
 
 type OnboardingSettingsTab = 'folders' | 'invokeai' | 'comfyui' | 'a1111';
 export type OnboardingSettingsUpdate = Partial<Pick<AppSettings, 'enableAI' | 'promptMaskingEnabled'>>;
@@ -51,19 +49,11 @@ const FOCUSABLE_SELECTOR = [
 export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({ isOpen, mode, onComplete, onClose, onOpenSettings }) => {
     const brandGlyphSrc = '/branding/ambit-glyph.svg';
     const settings = useSettingsStore((state) => state.settings);
-    const geminiApiKey = useSettingsStore((state) => state.geminiApiKey);
-    const setGeminiApiKey = useSettingsStore((state) => state.setGeminiApiKey);
-    const isEnvKey = !!process.env.API_KEY;
-    const { addToast } = useToast();
 
     const [step, setStep] = useState(1);
-    const [apiKey, setApiKey] = useState(() => geminiApiKey || '');
     const [enableAIDraft, setEnableAIDraft] = useState<boolean | undefined>(undefined);
     const [promptMaskingDraft, setPromptMaskingDraft] = useState<boolean | undefined>(undefined);
-    const [isVerifying, setIsVerifying] = useState(false);
     const [isCompleting, setIsCompleting] = useState(false);
-    const [verificationStatus, setVerificationStatus] = useState<'idle' | 'success' | 'error'>('idle');
-    const [verificationError, setVerificationError] = useState<string | null>(null);
 
     const dialogRef = useRef<HTMLDivElement>(null);
     const headingRef = useRef<HTMLHeadingElement>(null);
@@ -72,13 +62,8 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({ isOpen, mode
 
     const enableAI = enableAIDraft ?? settings.enableAI;
     const promptMaskingEnabled = promptMaskingDraft ?? settings.promptMaskingEnabled;
-    const trimmedApiKey = apiKey.trim();
-    const hasStoredKey = !isEnvKey && !!geminiApiKey && trimmedApiKey === geminiApiKey;
-    const apiKeyInputStatus = verificationStatus === 'idle' && hasStoredKey ? 'configured' : verificationStatus;
-    const hasConfiguredAiKey = hasStoredKey || verificationStatus === 'success';
-    const needsAiSetup = step === 3 && enableAI && !hasConfiguredAiKey;
-    const canContinue = !needsAiSetup && !isVerifying && !isCompleting;
-    const canDismiss = mode === 'replay' && !isVerifying && !isCompleting;
+    const canContinue = !isCompleting;
+    const canDismiss = mode === 'replay' && !isCompleting;
 
     useLayoutEffect(() => {
         if (!isOpen) return;
@@ -136,40 +121,6 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({ isOpen, mode
         }
     };
 
-    const handleVerifyKey = async (overrideKey?: string) => {
-        const keyToVerify = (overrideKey || apiKey).trim();
-        setIsVerifying(true);
-        setVerificationStatus('idle');
-        setVerificationError(null);
-
-        try {
-            const { verifyApiKey } = await import('../../services/geminiService');
-            const result = await verifyApiKey(keyToVerify);
-
-            if (!result.valid) {
-                const message = result.error || 'Verification failed';
-                setVerificationStatus('error');
-                setVerificationError(message);
-                addToast(message, 'error');
-                return;
-            }
-
-            if (!overrideKey) {
-                await setGeminiApiKey(keyToVerify);
-            }
-
-            setVerificationStatus('success');
-            addToast(overrideKey ? 'Environment API key verified' : 'API key verified and saved securely', 'success');
-        } catch (error) {
-            const message = error instanceof Error ? error.message : 'Unknown error';
-            setVerificationStatus('error');
-            setVerificationError(message);
-            addToast(message, 'error');
-        } finally {
-            setIsVerifying(false);
-        }
-    };
-
     const handleNext = async () => {
         if (step < TOTAL_STEPS) {
             setStep((current) => Math.min(TOTAL_STEPS, current + 1));
@@ -192,13 +143,6 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({ isOpen, mode
 
     const handleBack = () => {
         setStep((current) => Math.max(1, current - 1));
-    };
-
-    const handleSetUpLater = () => {
-        setEnableAIDraft(false);
-        setVerificationStatus('idle');
-        setVerificationError(null);
-        setStep(4);
     };
 
     if (!isOpen) {
@@ -376,10 +320,11 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({ isOpen, mode
                                                 tabIndex={-1}
                                                 className="mb-3 text-3xl font-bold tracking-tight text-gray-900 outline-none dark:text-white"
                                             >
-                                                Optional Gemini features
+                                                Optional local AI features
                                             </h2>
                                             <p className="text-sm leading-relaxed text-gray-500 dark:text-gray-400">
-                                                Use Gemini on demand for natural-language filtering and prompt tools.
+                                                Use an AI server on your own computer, such as LM Studio or Ollama, for natural-language
+                                                filtering and prompt tools.
                                             </p>
                                         </div>
 
@@ -411,7 +356,6 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({ isOpen, mode
                                             role="switch"
                                             aria-label="Enable AI features"
                                             aria-checked={enableAI}
-                                            disabled={isVerifying}
                                             onClick={() => setEnableAIDraft(!enableAI)}
                                             className={`mb-5 flex w-full items-center gap-4 rounded-2xl border p-4 text-left transition-all duration-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amethyst-500 disabled:cursor-not-allowed disabled:opacity-50 ${enableAI ? 'border-amethyst-500/50 bg-amethyst-500/5' : 'border-gray-200 dark:border-white/10'}`}
                                         >
@@ -424,41 +368,10 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({ isOpen, mode
                                             <span className="flex-1">
                                                 <span className="block font-bold text-gray-900 dark:text-white">Enable AI features</span>
                                                 <span className="text-xs text-gray-500">
-                                                    Gemini is contacted only when you verify the key or run an AI action.
+                                                    Choose your server and models later in Settings &gt; Intelligence.
                                                 </span>
                                             </span>
                                         </button>
-
-                                        {enableAI ? (
-                                            <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="space-y-3">
-                                                <ApiKeyInput
-                                                    value={apiKey}
-                                                    onChange={(value) => {
-                                                        setApiKey(value);
-                                                        setVerificationStatus('idle');
-                                                        setVerificationError(null);
-                                                    }}
-                                                    onVerify={() => handleVerifyKey()}
-                                                    isVerifying={isVerifying}
-                                                    status={apiKeyInputStatus}
-                                                    error={verificationError}
-                                                    isEnvKey={isEnvKey}
-                                                    onTestEnvKey={() => {
-                                                        void handleVerifyKey(process.env.API_KEY);
-                                                    }}
-                                                />
-                                                <p className="text-xs leading-relaxed text-gray-500 dark:text-gray-400">
-                                                    {isEnvKey
-                                                        ? 'Ambit reads this API key from your environment and does not save it. Gemini requests are handled by Google under your AI Studio plan. A free tier is available for eligible accounts and regions; limits apply.'
-                                                        : 'Stored in your OS keyring. Gemini requests are handled by Google under your AI Studio plan. A free tier is available for eligible accounts and regions; limits apply.'}
-                                                </p>
-                                                {needsAiSetup ? (
-                                                    <p role="status" className="text-xs font-medium text-ember-600 dark:text-ember-300">
-                                                        Verify your key to continue, or set up Gemini later.
-                                                    </p>
-                                                ) : null}
-                                            </motion.div>
-                                        ) : null}
                                     </div>
                                 ) : null}
 
@@ -481,8 +394,8 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({ isOpen, mode
                                                 />
                                                 <PrivacyRow
                                                     icon={<FileJson className="h-6 w-6" />}
-                                                    title="Gemini requests"
-                                                    description="Images or prompts are sent to Google only when you verify the key or run an AI action."
+                                                    title="Local AI requests"
+                                                    description="Prompts and images go only to the AI server you set up, and only when you run an AI action."
                                                 />
                                                 <PrivacyRow
                                                     icon={<Link2 className="h-6 w-6" />}
@@ -541,20 +454,10 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({ isOpen, mode
                                 <button
                                     type="button"
                                     onClick={handleBack}
-                                    disabled={isVerifying || isCompleting}
+                                    disabled={isCompleting}
                                     className="rounded-xl px-4 py-2.5 text-sm font-bold text-gray-400 transition-all hover:bg-gray-50 hover:text-gray-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sage-500 disabled:cursor-not-allowed disabled:opacity-50 dark:hover:bg-white/5 dark:hover:text-white"
                                 >
                                     Back
-                                </button>
-                            ) : null}
-                            {needsAiSetup ? (
-                                <button
-                                    type="button"
-                                    onClick={handleSetUpLater}
-                                    disabled={isVerifying || isCompleting}
-                                    className="rounded-xl px-4 py-2.5 text-sm font-bold text-sage-600 transition-all hover:bg-sage-500/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sage-500 disabled:cursor-not-allowed disabled:opacity-50 dark:text-sage-400"
-                                >
-                                    Set up later
                                 </button>
                             ) : null}
                             <button

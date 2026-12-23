@@ -3,6 +3,29 @@
 Status: Current
 Last reviewed: 2026-11-16
 
+## Local AI fork verification (2026-12-22)
+
+The `local-ai` fork at version `0.17.0` routes AI features to loopback OpenAI-compatible servers, removes the Gemini SDK and keyring commands, retains separate text and vision model selection, and removes retired cloud AI settings on load. Production HTTP permissions and CSP retain the local server origins. The isolated frontend output contains no Gemini SDK, Gemini API endpoint, or retired keyring command references.
+
+- The complete frontend suite passed on the declared Node 24 major version (329 files, 4,744 tests passed, one skipped). The first run on Node 25 encountered Web Storage compatibility failures. The rerun on installed Node 24 passed without changes to the tests.
+- The focused local AI suite passed 196 tests across 12 files. Five additional isolated smoke checks with mocked HTTP passed for endpoint discovery, text routing, structured-output retry, vision routing, and unavailable-server handling.
+- TypeScript, ESLint, Stylelint, Prettier, Rust formatting, generated Specta binding consistency, version consistency, MediaInfo integrity, frontend production build, and the offline no-bundle Tauri production build passed. The frontend was built to a temporary directory and reused for the Tauri check.
+- Rust binary tests passed (18 tests). The Rust library suite reported 1,276 passed, nine failed, and 33 ignored. All nine failures occurred during Windows junction or symlink fixture creation (`mklink /J` access denied or Windows error 1314), before the intended filesystem-security assertions. These tests remain unverified and require a rerun on a Windows host with junction creation available. No tests were disabled or changed.
+
+The nine sandbox-blocked Rust library tests were
+
+- `db::migrations::sql_plugin_tests::count_read_only_probe::campaign::redirected_ancestors_and_sidecars_are_rejected`
+- `db::migrations::tests::generated_benchmark_cleanup_rejects_directory_redirection_without_touching_target`
+- `library_grants::tests::a_file_picked_through_another_spelling_is_recorded_as_resolved`
+- `library_grants::tests::a_revoke_keeps_the_folder_that_replaces_it_however_it_is_spelled`
+- `library_grants::tests::a_snapshot_uses_the_folders_the_start_resolved_without_the_disk`
+- `library_grants::tests::library_access_allows_only_granted_folders_and_files`
+- `library_grants::tests::register_grants_only_folders_inside_a_recorded_grant`
+- `scanner::traversal::tests::traversal_skips_linked_outside_directories_for_all_scanners`
+- `scanner::utils::tests::a_missing_file_under_a_linked_root_is_reported_missing_not_refused`
+
+The desktop application was built without launching it or connecting to a live AI server. This is local development verification. The complete release gate and native interaction acceptance remain outstanding.
+
 ## Current Baseline
 
 - The owner accepts the final single-choice scope visuals: subdued Media (All Media, All Images, Videos) and Image Kind (Generated Images, Photos, Other Images) headings use whitespace and one active checkmark. This supersedes remembered-kind restoration: All Images clears the subtype; All Media/Videos and collection entry/update clear dormant kind state. Saved image scopes and legacy kind-only preferences restore compatibly. Smart-rule intersections, conflicting-Update protection, privacy, independent counts and keyboard safeguards remain. The prior isolated-browser journey passed in both themes at 1280/1600/2048 and compact 1100 px, including Photos → Videos → All Images, keyboard navigation and virtualized scrolling; console errors/warnings were zero. Neutral headings measured 4.8:1/5.7:1 light/dark contrast. Browser artifacts remain outside the repository in `C:/Users/<user>/AppData/Local/Temp/ambit-scope-sections-qa-20261008/`. This shipped in `v0.14.0` without recorded native interaction acceptance; the separately tracked browser-only limitations remain. See `docs/plans/library-scope-single-choice.md`.
@@ -27,7 +50,7 @@ Last reviewed: 2026-11-16
 ## Current Constraints
 
 - Specta binding generation is explicit. Do not expect a debug Tauri launch to update `src/bindings.ts`; run `pnpm run bindings:generate`, then `pnpm run bindings:check`.
-- Desktop persistence is intentionally split: SQLite stores image records and heavy metadata under Local AppData, `library.json` stores lightweight app settings and recent searches, and the OS keyring stores sensitive API keys.
+- Desktop persistence is intentionally split: SQLite stores image records and heavy metadata under Local AppData, `library.json` stores lightweight app settings and recent searches. This fork stores no API keys.
 - `src/services/repository.ts` selects `TauriFsRepository` in Tauri and `BrowserMockRepository` outside Tauri. Plain Vite development uses deterministic browser mocks; it is not the desktop persistence path. The separate exported `LocalStorageRepository` has tests but is not selected by the application singleton.
 - Exact duplicate detection is a global SHA-256 scan. Cleanup merges safe keeper state and collection memberships, moves redundant records through the Removed flow, and does not delete files by default.
 - `docs/plans/viewer-settings-ux-followup.md` records the completed post-palette interaction closure: rounded Gallery privacy clipping, a single formatted prompt read/edit surface, responsive Workflow anchors with collapsed in-flow developer diagnostics, flicker-free Settings navigation with reduced-motion support, and stable Settings category selection borders and consistent focus presentation for the Gallery workspace. Automated verification and owner desktop smoke are complete; the change merged in PR #302 before the 0.13.0 version bump.

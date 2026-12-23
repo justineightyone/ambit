@@ -28,7 +28,7 @@ Ambit is a local-first desktop app for organizing large AI-generated image libra
 *   **Generation-aware metadata**: Parse prompts, workflows, resources, dimensions, hashes, and model references from common AI image outputs.
 *   **Fast search and filtering**: Use SQLite-backed queries, facets, collections, and saved search state to stay responsive across large libraries.
 *   **Performance-focused browsing**: Virtualized grids, thumbnail handling, and minimized IPC keep day-to-day browsing usable as collections grow.
-*   **Optional intelligence tools**: Gemini-backed actions are available only when you configure your own key and explicitly run an AI feature.
+*   **Optional local intelligence tools**: AI actions run on an AI server on your own computer (LM Studio, Ollama, or any OpenAI-compatible server) and only when you explicitly run an AI feature. There is no cloud AI.
 *   **Privacy-conscious by default**: Core browsing, search, metadata parsing, thumbnails, and settings work locally without telemetry.
 
 ## Technology Stack
@@ -44,7 +44,7 @@ Ambit is local-first. Core library management, browsing, search, metadata parsin
 The public beta has a small set of disclosed network paths:
 
 *   Automatic update checks contact GitHub Releases when enabled. Updates are downloaded and installed only after you confirm the prompt.
-*   Gemini features are optional. Requests are sent only when you configure a key and run an AI action or key verification.
+*   AI features are optional and local. Requests go only to the AI server URL you set in Settings > Intelligence (normally `localhost`), and only when you run an AI action or test the connection.
 *   CivitAI model-hash resolution is optional. It runs only after you confirm Resolve Online and sends unresolved model hash strings, not image files.
 *   GitHub Sponsors, Ko-fi, and project links open only when clicked.
 

@@ -50,9 +50,6 @@ const commandCases: CommandCase[] = [
         payload: { message: 'careful' },
         returnsResult: false,
     },
-    { name: 'saveApiKey', invokeName: 'save_api_key', args: ['key'], payload: { key: 'key' }, returnsResult: true },
-    { name: 'loadApiKey', invokeName: 'load_api_key', args: [], returnsResult: true },
-    { name: 'deleteApiKey', invokeName: 'delete_api_key', args: [], returnsResult: true },
     { name: 'saveImagesBatch', invokeName: 'save_images_batch', args: [[]], payload: { images: [] }, returnsResult: true },
     {
         name: 'reconcileInvokeOwnerInventory',

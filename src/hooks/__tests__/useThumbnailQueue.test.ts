@@ -34,9 +34,6 @@ vi.mock('../../bindings', () => ({
         setThumbnailOptimizationThrottled: mocks.setThumbnailOptimizationThrottled,
         cancelModelDiscovery: vi.fn().mockResolvedValue(undefined),
         cancelImageFileHashBackfill: vi.fn().mockResolvedValue(undefined),
-        saveApiKey: vi.fn().mockResolvedValue({ status: 'ok', data: null }),
-        deleteApiKey: vi.fn().mockResolvedValue({ status: 'ok', data: null }),
-        loadApiKey: vi.fn().mockResolvedValue({ status: 'ok', data: null }),
     },
 }));
 

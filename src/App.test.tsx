@@ -173,7 +173,6 @@ const mocks = vi.hoisted(() => ({
     settingsLoaded: true,
     privacyEnabled: false,
     privacyMaskIndexStatus: 'ready' as 'pending' | 'ready' | 'failed',
-    geminiApiKey: null as string | null,
     setSettings: vi.fn(),
     rollbackSettings: vi.fn(),
     flushSettings: vi.fn().mockResolvedValue(undefined),
@@ -343,7 +342,6 @@ vi.mock('./stores/settingsStore', () => {
         settings: mocks.settings,
         privacyEnabled: mocks.privacyEnabled,
         privacyMaskIndexStatus: mocks.privacyMaskIndexStatus,
-        geminiApiKey: mocks.geminiApiKey,
         setSettings: mocks.setSettings,
         rollbackSettings: mocks.rollbackSettings,
         flushSettings: mocks.flushSettings,
@@ -354,7 +352,6 @@ vi.mock('./stores/settingsStore', () => {
             settings: mocks.settings,
             privacyEnabled: mocks.privacyEnabled,
             privacyMaskIndexStatus: mocks.privacyMaskIndexStatus,
-            geminiApiKey: mocks.geminiApiKey,
             setSettings: mocks.setSettings,
             rollbackSettings: mocks.rollbackSettings,
             flushSettings: mocks.flushSettings,
@@ -619,7 +616,6 @@ describe('App orchestration', () => {
         mocks.settingsLoaded = true;
         mocks.privacyEnabled = false;
         mocks.privacyMaskIndexStatus = 'ready';
-        mocks.geminiApiKey = null;
         mocks.collectionsLoaded = true;
         mocks.collections = [];
         mocks.privacyExposureBlocked = false;

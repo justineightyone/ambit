@@ -423,18 +423,12 @@ export interface AppSettings {
     maskedKeywords: string[];
     maskingMode: 'blur' | 'hide';
     enableAI: boolean;
-    /** AI backend: local OpenAI-compatible server (Ollama/LM Studio) or Gemini API. Undefined = gemini (upstream behavior). */
-    aiProvider?: 'local' | 'gemini';
     /** Base URL of the local OpenAI-compatible server, e.g. http://localhost:11434/v1 */
     localAiBaseUrl?: string;
     /** Local model used for text tasks (analysis, variations, titles, NL search) */
     localAiModel?: string;
     /** Local model used for image-based metadata recovery; falls back to localAiModel */
     localAiVisionModel?: string;
-    /** @deprecated Moved to OS Secure Keyring. See geminiApiKey in SettingsState. */
-    googleGeminiApiKey?: string;
-    aiModel?: string;
-    aiThinkingMode?: AiThinkingMode;
     invokeAiPath?: string; // Root path to InvokeAI (containing databases/invokeai.db)
     a1111Path?: string; // New: Root path to Stable Diffusion WebUI (A1111)
     comfyUiPath?: string; // New: Root path to ComfyUI output (used for output discovery)
@@ -465,8 +459,6 @@ export interface AppSettings {
     logLevel?: LogLevel; // Console log severity level
     workflowGraph?: WorkflowGraphPrefs; // Workflow graph view preferences
 }
-
-export type AiThinkingMode = 'default' | 'minimal' | 'low' | 'medium' | 'high' | 'off' | 'dynamic';
 
 export type AppSettingsUpdate = Partial<AppSettings> | ((prev: AppSettings) => Partial<AppSettings>);
 

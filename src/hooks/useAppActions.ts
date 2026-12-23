@@ -532,11 +532,11 @@ export const useAppActions = ({
         }
 
         const currentSettings = useSettingsStore.getState();
-        if (!currentSettings.settings.enableAI || !currentSettings.geminiApiKey) {
+        if (!currentSettings.settings.enableAI) {
             pendingMetadataRecoveryRef.current = null;
             modals.setInitialSettingsTab?.('intelligence');
             openModal('settings');
-            addToast('Enable AI features and configure a Gemini API key in Settings to use Prompt Recovery.', 'info');
+            addToast('Enable AI features in Settings to use Prompt Recovery.', 'info');
             return;
         }
 
@@ -554,12 +554,12 @@ export const useAppActions = ({
         }
 
         const currentSettings = useSettingsStore.getState();
-        if (!currentSettings.settings.enableAI || !currentSettings.geminiApiKey) {
+        if (!currentSettings.settings.enableAI) {
             pendingMetadataRecoveryRef.current = null;
             closeModal('recovery');
             modals.setInitialSettingsTab?.('intelligence');
             openModal('settings');
-            addToast('Enable AI features and configure a Gemini API key in Settings to use Prompt Recovery.', 'info');
+            addToast('Enable AI features in Settings to use Prompt Recovery.', 'info');
             return;
         }
 

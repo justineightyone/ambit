@@ -134,9 +134,7 @@ describe('DevTab', () => {
         fireEvent.click(screen.getByRole('button', { name: /tools/i }));
 
         fireEvent.click(screen.getByRole('button', { name: 'Reset onboarding' }));
-        expect(
-            screen.getByText(/does not delete library data, prompt keywords, masking behavior, API keys, or other settings/i)
-        ).not.toBeNull();
+        expect(screen.getByText(/does not delete library data, prompt keywords, masking behavior, or other settings/i)).not.toBeNull();
         fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
         expect(onResetFirstRunOnboarding).not.toHaveBeenCalled();
 

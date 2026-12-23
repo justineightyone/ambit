@@ -81,7 +81,6 @@ vi.mock('../../../../stores/settingsStore', () => ({
         selector({
             settings: {
                 enableAI: true,
-                aiModel: 'gemini-3.1-flash-lite',
                 aiThinkingMode: 'default',
             },
             isLoaded: true,

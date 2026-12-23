@@ -172,7 +172,7 @@ export const SearchBar = React.memo(
 
         const statusMessage = React.useMemo(() => {
             if (queryIssue) return null;
-            if (searchProps.isSearchingAi) return 'Analyzing with Gemini…';
+            if (searchProps.isSearchingAi) return 'Analyzing with local AI…';
             if (!trimmedValue) return null;
             if (searchProps.isAiSearchEnabled || submitNavigatesToGrid) return triggerGuidance;
             if (isDraftPending || isFiltering) return `Searching ${scopeName}…`;

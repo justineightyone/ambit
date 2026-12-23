@@ -2,7 +2,7 @@
  * Zod validation schemas for external data sources.
  *
  * These schemas validate data entering the application from:
- * - Gemini AI API responses
+ * - Local AI server responses
  * - CivitAI API responses  
  * - External file metadata
  */
@@ -12,18 +12,18 @@ import { GeneratorTool } from '../types';
 import { isValidDateInput } from './dateFilters';
 
 // ============================================================================
-// Gemini API Schemas
+// AI Response Schemas
 // ============================================================================
 
 /**
- * Schema for Gemini's generateFiltersFromQuery response
+ * Schema for the AI generateFiltersFromQuery response
  */
 const OptionalDateInputSchema = z.preprocess(
     (value) => (value === '' ? undefined : value),
     z.string().refine(isValidDateInput, 'Expected a real YYYY-MM-DD date').optional()
 );
 
-export const GeminiFilterResponseSchema = z.object({
+export const AiFilterResponseSchema = z.object({
     searchQuery: z.string().optional().default(''),
     models: z.array(z.string()).optional().default([]),
     tools: z.array(z.string()).optional().default([]),
@@ -35,12 +35,12 @@ export const GeminiFilterResponseSchema = z.object({
     minCfg: z.number().optional(),
 });
 
-export type GeminiFilterResponse = z.infer<typeof GeminiFilterResponseSchema>;
+export type AiFilterResponse = z.infer<typeof AiFilterResponseSchema>;
 
 /**
- * Schema for Gemini's recoverImageMetadata response
+ * Schema for the AI recoverImageMetadata response
  */
-export const GeminiMetadataResponseSchema = z.object({
+export const AiMetadataResponseSchema = z.object({
     positivePrompt: z.string(),
     negativePrompt: z.string().optional().default(''),
     cfg: z.number().optional().default(0),
@@ -50,7 +50,7 @@ export const GeminiMetadataResponseSchema = z.object({
     tool: z.string().optional().default('Unknown'),
 });
 
-export type GeminiMetadataResponse = z.infer<typeof GeminiMetadataResponseSchema>;
+export type AiMetadataResponse = z.infer<typeof AiMetadataResponseSchema>;
 
 /**
  * Schema for prompt variations response (array of strings)
@@ -97,7 +97,7 @@ export type CivitAIModel = z.infer<typeof CivitAIModelSchema>;
  * Returns the parsed data or null if validation fails.
  *
  * @example
- * const filters = safeParse(GeminiFilterResponseSchema, apiResponse);
+ * const filters = safeParse(AiFilterResponseSchema, apiResponse);
  * if (filters) {
  *   // Use validated filters
  * }

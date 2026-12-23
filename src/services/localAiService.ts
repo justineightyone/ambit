@@ -2,11 +2,11 @@
  * Local AI service — talks to any OpenAI-compatible chat completions server
  * (Ollama, LM Studio, llama.cpp server, vLLM) running on localhost.
  *
- * Mirrors the geminiService function surface so aiService can route between them.
+ * aiService wraps these functions with the server settings from Settings > Intelligence.
  */
 import { FilterState, RecoveryStyle, ImageMetadata } from '../types';
 import { AI_PROMPTS, AIPromptKey, RECOVERY_STYLES } from '../constants/aiPrompts';
-import { GeminiFilterResponseSchema, GeminiMetadataResponseSchema, PromptVariationsSchema, safeParse } from '../utils/validation';
+import { AiFilterResponseSchema, AiMetadataResponseSchema, PromptVariationsSchema, safeParse } from '../utils/validation';
 import { formatDateInputValue } from '../utils/dateFilters';
 
 export interface LocalAiConfig {
@@ -288,7 +288,7 @@ export const generateFiltersFromQuery = async (
             },
         });
 
-        const parsed = safeParse(GeminiFilterResponseSchema, JSON.parse(extractJsonText(text)));
+        const parsed = safeParse(AiFilterResponseSchema, JSON.parse(extractJsonText(text)));
         if (parsed) {
             return parsed as Partial<FilterState>;
         }
@@ -342,12 +342,12 @@ export const recoverImageMetadata = async (
     );
 
     const rawData: unknown = JSON.parse(extractJsonText(text));
-    const validated = safeParse(GeminiMetadataResponseSchema, rawData);
+    const validated = safeParse(AiMetadataResponseSchema, rawData);
     if (!validated) {
         throw new Error('Failed to validate local AI response');
     }
 
-    // SCOPE REDUCTION: Only return positivePrompt (matches geminiService behavior).
+    // SCOPE REDUCTION: Only return positivePrompt.
     return {
         positivePrompt: validated.positivePrompt,
     };

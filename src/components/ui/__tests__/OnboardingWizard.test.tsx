@@ -7,11 +7,8 @@ import { OnboardingWizard } from '../OnboardingWizard';
 
 const mocks = vi.hoisted(() => ({
     addToast: vi.fn(),
-    setGeminiApiKey: vi.fn(),
-    verifyApiKey: vi.fn(),
     state: {
         settings: null as unknown as AppSettings,
-        geminiApiKey: null as string | null,
     },
 }));
 
@@ -64,17 +61,7 @@ vi.mock('../../../hooks/useToast', () => ({
 }));
 
 vi.mock('../../../stores/settingsStore', () => ({
-    useSettingsStore: (
-        selector: (state: { settings: AppSettings; geminiApiKey: string | null; setGeminiApiKey: typeof mocks.setGeminiApiKey }) => unknown
-    ) =>
-        selector({
-            ...mocks.state,
-            setGeminiApiKey: mocks.setGeminiApiKey,
-        }),
-}));
-
-vi.mock('../../../services/geminiService', () => ({
-    verifyApiKey: mocks.verifyApiKey,
+    useSettingsStore: (selector: (state: { settings: AppSettings }) => unknown) => selector({ ...mocks.state }),
 }));
 
 const renderWizard = (mode: 'firstRun' | 'replay' = 'firstRun') => {
@@ -104,11 +91,7 @@ describe('OnboardingWizard', () => {
     beforeEach(() => {
         vi.clearAllMocks();
         vi.unstubAllEnvs();
-        vi.stubEnv('API_KEY', '');
         mocks.state.settings = { ...DEFAULT_APP_SETTINGS };
-        mocks.state.geminiApiKey = null;
-        mocks.setGeminiApiKey.mockResolvedValue(undefined);
-        mocks.verifyApiKey.mockResolvedValue({ valid: true });
     });
 
     it('renders a labelled modal with announced progress and focuses the current heading', () => {
@@ -256,8 +239,7 @@ describe('OnboardingWizard', () => {
         unmount();
     });
 
-    it('enables AI from an environment key without requiring a stored key', () => {
-        vi.stubEnv('API_KEY', 'environment-key');
+    it('shows AI as enabled when it is already on', () => {
         mocks.state.settings = { ...DEFAULT_APP_SETTINGS, enableAI: true };
         renderWizard();
         continueToIntelligence();
@@ -286,7 +268,7 @@ describe('OnboardingWizard', () => {
         expect(document.activeElement).toBe(heading);
     });
 
-    it('does not translate the Gemini panel vertically inside the scroll region', () => {
+    it('does not translate the AI step vertically inside the scroll region', () => {
         renderWizard();
         continueToIntelligence();
 
@@ -304,179 +286,34 @@ describe('OnboardingWizard', () => {
         expect(onComplete).toHaveBeenCalledWith({});
     });
 
-    it('requires a new enabled key to verify and save before continuing', async () => {
-        renderWizard();
+    // Fork (local-ai): AI needs no key, so enabling it never blocks the wizard.
+    it('enables local AI and continues without asking for any key', () => {
+        const { onComplete } = renderWizard();
         continueToIntelligence();
 
+        expect(screen.getByRole('heading', { name: 'Optional local AI features' })).not.toBeNull();
         fireEvent.click(screen.getByRole('switch', { name: 'Enable AI features' }));
-        const continueButton = screen.getByRole('button', { name: 'Continue' });
-        expect((continueButton as HTMLButtonElement).disabled).toBe(true);
-
-        fireEvent.change(screen.getByLabelText('Gemini API key'), { target: { value: 'new-key' } });
-        fireEvent.click(screen.getByRole('button', { name: 'Verify' }));
-
-        await waitFor(() => {
-            expect(mocks.verifyApiKey).toHaveBeenCalledWith('new-key');
-            expect(mocks.setGeminiApiKey).toHaveBeenCalledWith('new-key');
-            expect((continueButton as HTMLButtonElement).disabled).toBe(false);
-            expect(screen.getByRole('status').textContent).toContain('API key verified and saved');
-            expect((screen.getByRole('button', { name: 'Verified' }) as HTMLButtonElement).disabled).toBe(true);
-        });
-    });
-
-    it('prevents leaving AI setup while verification or secure storage is pending', async () => {
-        let finishStorage: (() => void) | undefined;
-        mocks.setGeminiApiKey.mockReturnValueOnce(
-            new Promise<void>((resolve) => {
-                finishStorage = resolve;
-            })
-        );
-        renderWizard();
-        continueToIntelligence();
-
-        const aiSwitch = screen.getByRole('switch', { name: 'Enable AI features' });
-        fireEvent.click(aiSwitch);
-        fireEvent.change(screen.getByLabelText('Gemini API key'), { target: { value: 'new-key' } });
-        fireEvent.click(screen.getByRole('button', { name: 'Verify' }));
-
-        await waitFor(() => {
-            expect(mocks.setGeminiApiKey).toHaveBeenCalledWith('new-key');
-        });
-
-        const backButton = screen.getByRole('button', { name: 'Back' }) as HTMLButtonElement;
-        const deferButton = screen.getByRole('button', { name: 'Set up later' }) as HTMLButtonElement;
-        expect((aiSwitch as HTMLButtonElement).disabled).toBe(true);
-        expect(backButton.disabled).toBe(true);
-        expect(deferButton.disabled).toBe(true);
-
-        fireEvent.click(aiSwitch);
-        fireEvent.click(backButton);
-        fireEvent.click(deferButton);
-
-        expect(aiSwitch.getAttribute('aria-checked')).toBe('true');
-        expect(screen.getByRole('heading', { name: 'Optional Gemini features' })).not.toBeNull();
-        expect(screen.queryByRole('heading', { name: 'Privacy & control' })).toBeNull();
-
-        finishStorage?.();
-        await waitFor(() => {
-            expect(screen.getByRole('status').textContent).toContain('API key verified and saved');
-            expect(screen.queryByRole('button', { name: 'Set up later' })).toBeNull();
-            expect((aiSwitch as HTMLButtonElement).disabled).toBe(false);
-            expect(backButton.disabled).toBe(false);
-        });
-    });
-
-    it('keeps the user on Intelligence when Gemini rejects the key', async () => {
-        mocks.verifyApiKey.mockResolvedValueOnce({ valid: false, error: 'Invalid API key' });
-        renderWizard();
-        continueToIntelligence();
-
-        fireEvent.click(screen.getByRole('switch', { name: 'Enable AI features' }));
-        fireEvent.change(screen.getByLabelText('Gemini API key'), { target: { value: 'invalid-key' } });
-        fireEvent.click(screen.getByRole('button', { name: 'Verify' }));
-
-        expect((await screen.findByRole('alert')).textContent).toContain('Invalid API key');
-        expect(mocks.setGeminiApiKey).not.toHaveBeenCalled();
-        expect(screen.getByRole('heading', { name: 'Optional Gemini features' })).not.toBeNull();
-        expect((screen.getByRole('button', { name: 'Continue' }) as HTMLButtonElement).disabled).toBe(true);
-    });
-
-    it('uses fallback messages for rejection and non-Error storage failures', async () => {
-        mocks.verifyApiKey.mockResolvedValueOnce({ valid: false });
-        const first = renderWizard();
-        continueToIntelligence();
-        fireEvent.click(screen.getByRole('switch', { name: 'Enable AI features' }));
-        fireEvent.change(screen.getByLabelText('Gemini API key'), { target: { value: 'invalid-key' } });
-        fireEvent.click(screen.getByRole('button', { name: 'Verify' }));
-        expect((await screen.findByRole('alert')).textContent).toContain('Verification failed');
-
-        first.unmount();
-        mocks.verifyApiKey.mockResolvedValueOnce({ valid: true });
-        mocks.setGeminiApiKey.mockRejectedValueOnce('keyring unavailable');
-        renderWizard();
-        continueToIntelligence();
-        fireEvent.click(screen.getByRole('switch', { name: 'Enable AI features' }));
-        fireEvent.change(screen.getByLabelText('Gemini API key'), { target: { value: 'new-key' } });
-        fireEvent.click(screen.getByRole('button', { name: 'Verify' }));
-        expect((await screen.findByRole('alert')).textContent).toContain('Unknown error');
-    });
-
-    it('keeps the user on Intelligence when secure key storage fails', async () => {
-        mocks.setGeminiApiKey.mockRejectedValueOnce(new Error('Keyring unavailable'));
-        renderWizard();
-        continueToIntelligence();
-
-        fireEvent.click(screen.getByRole('switch', { name: 'Enable AI features' }));
-        fireEvent.change(screen.getByLabelText('Gemini API key'), { target: { value: 'new-key' } });
-        fireEvent.click(screen.getByRole('button', { name: 'Verify' }));
-
-        expect((await screen.findByRole('alert')).textContent).toContain('Keyring unavailable');
-        expect(screen.getByRole('heading', { name: 'Optional Gemini features' })).not.toBeNull();
-        expect((screen.getByRole('button', { name: 'Continue' }) as HTMLButtonElement).disabled).toBe(true);
-    });
-
-    it('accepts an existing stored key without forcing reverification', () => {
-        mocks.state.settings = { ...DEFAULT_APP_SETTINGS, enableAI: true };
-        mocks.state.geminiApiKey = 'stored-key';
-        renderWizard();
-        continueToIntelligence();
-
-        expect(screen.getByRole('switch', { name: 'Enable AI features' }).getAttribute('aria-checked')).toBe('true');
-        expect(screen.getByRole('status').textContent).toContain('API key configured');
-        expect(screen.getByRole('button', { name: 'Re-verify' })).not.toBeNull();
-        expect((screen.getByRole('button', { name: 'Continue' }) as HTMLButtonElement).disabled).toBe(false);
-
-        fireEvent.change(screen.getByLabelText('Gemini API key'), { target: { value: 'replacement-key' } });
-
-        expect(screen.queryByText('API key configured')).toBeNull();
-        expect(screen.getByRole('button', { name: 'Verify' })).not.toBeNull();
-        expect((screen.getByRole('button', { name: 'Continue' }) as HTMLButtonElement).disabled).toBe(true);
-    });
-
-    it('lets the user defer Gemini setup without deleting an existing key', () => {
-        renderWizard();
-        continueToIntelligence();
-        fireEvent.click(screen.getByRole('switch', { name: 'Enable AI features' }));
-
-        fireEvent.click(screen.getByRole('button', { name: 'Set up later' }));
-
-        expect(screen.getByRole('heading', { name: 'Privacy & control' })).not.toBeNull();
-        expect(mocks.setGeminiApiKey).not.toHaveBeenCalled();
-    });
-
-    it('requires environment keys to verify without claiming Ambit saves them', async () => {
-        vi.stubEnv('API_KEY', 'environment-key');
-        mocks.state.settings = { ...DEFAULT_APP_SETTINGS, enableAI: true };
-        mocks.state.geminiApiKey = 'environment-key';
-        renderWizard();
-        continueToIntelligence();
-
-        expect(screen.getByText(/Ambit reads this API key from your environment and does not save it/)).not.toBeNull();
-        expect(screen.getByText(/Gemini requests are handled by Google/)).not.toBeNull();
-        expect(screen.getByText(/A free tier is available for eligible accounts and regions/)).not.toBeNull();
-        expect(screen.queryByText(/Stored in your OS keyring/)).toBeNull();
-        expect(screen.queryByText('API key configured')).toBeNull();
+        expect(screen.queryByRole('textbox')).toBeNull();
+        expect(screen.queryByRole('button', { name: 'Set up later' })).toBeNull();
 
         const continueButton = screen.getByRole('button', { name: 'Continue' }) as HTMLButtonElement;
-        expect(continueButton.disabled).toBe(true);
+        expect(continueButton.disabled).toBe(false);
+        fireEvent.click(continueButton);
+        expect(screen.getByRole('heading', { name: 'Privacy & control' })).not.toBeNull();
 
-        fireEvent.click(screen.getByRole('button', { name: 'Test environment key' }));
-
-        await waitFor(() => {
-            expect(mocks.verifyApiKey).toHaveBeenCalledWith('environment-key');
-            expect(screen.getByRole('status').textContent).toContain('Environment API key verified');
-            expect(continueButton.disabled).toBe(false);
-        });
-        expect(mocks.setGeminiApiKey).not.toHaveBeenCalled();
+        fireEvent.click(screen.getByRole('button', { name: 'Finish setup' }));
+        expect(onComplete).toHaveBeenCalledWith({ enableAI: true });
     });
 
-    it('retains keyring wording for keys entered through Ambit', () => {
+    it('describes AI and privacy without any cloud provider wording', () => {
         renderWizard();
         continueToIntelligence();
         fireEvent.click(screen.getByRole('switch', { name: 'Enable AI features' }));
+        expect(screen.getByRole('dialog').textContent).not.toMatch(/gemini|google|api key|cloud/i);
 
-        expect(screen.getByText(/Stored in your OS keyring/)).not.toBeNull();
-        expect(screen.queryByText(/reads this API key from your environment/)).toBeNull();
+        fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+        expect(screen.getByRole('dialog').textContent).not.toMatch(/gemini|google|api key|cloud/i);
+        expect(screen.getByText('Local AI requests')).not.toBeNull();
     });
 
     it('does not restore focus behind the next modal after completion', async () => {

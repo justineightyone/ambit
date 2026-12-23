@@ -77,7 +77,6 @@ let mockStoreImages: MockImage[] = [
 let mockStoreFilters = { collectionId: 'col1' as string | null };
 let mockSettings = { confirmDelete: true, enableAI: false, maskingMode: 'blur' };
 let mockPrivacyEnabled = false;
-let mockGeminiApiKey: string | null = null;
 
 vi.mock('../../services/db/imageRepo', () => ({
     flagWriteDeadline: () => mockFlagWriteDeadline(),
@@ -127,7 +126,7 @@ vi.mock('../../stores/settingsStore', () => {
             privacyEnabled: mockPrivacyEnabled,
             setPrivacyEnabled: mockSetPrivacyEnabled,
         });
-    useSettingsStore.getState = () => ({ settings: mockSettings, geminiApiKey: mockGeminiApiKey });
+    useSettingsStore.getState = () => ({ settings: mockSettings });
     return { useSettingsStore };
 });
 
@@ -214,7 +213,6 @@ describe('useAppActions', () => {
         mockStoreFilters = { collectionId: 'col1' };
         mockSettings = { confirmDelete: true, enableAI: false, maskingMode: 'blur' };
         mockPrivacyEnabled = false;
-        mockGeminiApiKey = null;
         mockToggleImageFavorite.mockResolvedValue(undefined);
         mockToggleImagePin.mockResolvedValue(undefined);
         mockSetImageMasks.mockResolvedValue(undefined);
@@ -910,7 +908,7 @@ describe('useAppActions', () => {
         expect(mockAddToast).toHaveBeenCalledWith('Privacy Mode Disabled (Hidden/Blurred items revealed)', 'info');
     });
 
-    it('routes recovery launch to settings when AI configuration is missing', () => {
+    it('routes recovery launch to settings when AI features are disabled', () => {
         const setInitialSettingsTab = vi.fn();
         const recoveryProps = { ...props, modalManager: { ...mockModalManager, setInitialSettingsTab } };
         const { result } = renderHook(() => useAppActions(recoveryProps));
@@ -928,7 +926,6 @@ describe('useAppActions', () => {
 
     it('recovers the current Gallery viewer image before index or selection targets', async () => {
         mockSettings = { ...mockSettings, enableAI: true };
-        mockGeminiApiKey = 'key';
         const recoveredImage = mockStoreImages[0] as AIImage;
         const recoverMetadata = vi.fn().mockResolvedValue(recoveredImage);
         const { result } = renderHook(() =>
@@ -951,7 +948,6 @@ describe('useAppActions', () => {
 
     it('resolves indexed Gallery recovery from the frozen viewer session', async () => {
         mockSettings = { ...mockSettings, enableAI: true };
-        mockGeminiApiKey = 'key';
         const frozenViewerImages = [mockStoreImages[1], mockStoreImages[0]] as AIImage[];
         const recoverMetadata = vi.fn().mockResolvedValue(frozenViewerImages[0]);
         const { result } = renderHook(() =>
@@ -972,7 +968,6 @@ describe('useAppActions', () => {
 
     it('reports unavailable recovery and recovers targets by index then selection', async () => {
         mockSettings = { ...mockSettings, enableAI: true };
-        mockGeminiApiKey = 'key';
         const unavailable = renderHook(() => useAppActions(props));
         act(() => unavailable.result.current.openMetadataRecovery('1'));
         await act(async () => unavailable.result.current.executeMetadataRecovery('sdxl'));
@@ -1009,7 +1004,6 @@ describe('useAppActions', () => {
 
     it('recovers an explicit Maintenance target and publishes the updated image', async () => {
         mockSettings = { ...mockSettings, enableAI: true };
-        mockGeminiApiKey = 'key';
         const recoveredImage = { ...mockStoreImages[0], id: 'maintenance-image' } as AIImage;
         const recoverMetadata = vi.fn().mockResolvedValue(recoveredImage);
         const onRecovered = vi.fn();
@@ -1032,7 +1026,6 @@ describe('useAppActions', () => {
 
     it('keeps recovery retryable when the operation fails', async () => {
         mockSettings = { ...mockSettings, enableAI: true };
-        mockGeminiApiKey = 'key';
         const recoverMetadata = vi.fn().mockResolvedValue(null);
         const onRecovered = vi.fn();
         const { result } = renderHook(() =>

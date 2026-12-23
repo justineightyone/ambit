@@ -35,7 +35,7 @@ flowchart LR
 The public beta has a small set of disclosed network paths:
 
 - Automatic update checks contact GitHub Releases when enabled. Updates install only after you confirm the prompt.
-- Gemini features are optional and use your own key. Requests are sent only when you verify a key or run an AI action.
+- AI features are optional and local. Requests go only to the AI server URL you set in Settings > Intelligence (normally `localhost`), and only when you run an AI action or click Connect.
 - CivitAI model-hash resolution is optional. It runs only after you confirm Resolve Online and sends unresolved model hash strings, not image files.
 - GitHub Sponsors, Ko-fi, repository, and project links open only when clicked.
 
@@ -58,13 +58,15 @@ Reopen setup through **Help & Guide > Setup Guide**. Replay is dismissible and s
 
 ## Intelligence Features
 
-Intelligence features are off unless configured. When enabled, Ambit can use Gemini for tasks such as prompt analysis or variation ideas. These actions are on-demand and depend on your own Gemini API key.
+Intelligence features are off unless enabled. When enabled, Ambit uses an AI server running on your own computer for tasks such as natural-language search, prompt analysis, variation ideas, and prompt recovery. There is no cloud AI and no API key.
 
-Create or view a key in [Google AI Studio](https://aistudio.google.com/apikey). A free tier is available for eligible accounts and regions, with model and usage limits. Keys entered through Ambit are stored in the OS keyring; credentials supplied through the environment are read but not saved by Ambit. Images or prompts are sent to Google only when you verify the key or run a Gemini feature, and Google handles those requests under the terms of your AI Studio plan.
+In **Settings > Intelligence**:
 
-A securely stored key is shown as **API key configured** when you return to onboarding or Settings. **API key verified and saved** confirms a successful verification in the current session; it does not guarantee that Google will continue accepting the key indefinitely.
+- **Server URL**: any OpenAI-compatible server, such as LM Studio (`http://localhost:1234/v1`), Ollama (`http://localhost:11434/v1`), llama.cpp, or vLLM. Click **Connect** to list its models.
+- **Text Model**: used for natural-language search, prompt analysis, variations, and titles.
+- **Vision Model**: used for image-based prompt recovery. Leave it on **Same as text model** if your text model can read images.
 
-If an AI action fails, confirm that the key is saved, the key verifies successfully, and the network is available.
+Prompts and images are sent only to that server, and only when you run an AI action. If an AI action fails, confirm that the server is running, the model is loaded, and **Connect** lists it.
 
 ## Advanced Tools
 

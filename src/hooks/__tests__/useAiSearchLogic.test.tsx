@@ -3,7 +3,6 @@ import { renderHook, act } from '../../test/testUtils';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { useAiSearchLogic } from '../useAiSearchLogic';
 import { AppSettings, FilterState } from '../../types';
-import { DEFAULT_AI_MODEL } from '../../constants/aiModels';
 
 // --- Mocks ---
 const mockAddToast = vi.fn();
@@ -14,15 +13,8 @@ vi.mock('../useToast', () => ({
 }));
 
 const mockGenerateFilters = vi.fn();
-vi.mock('../../services/geminiService', () => ({
+vi.mock('../../services/aiService', () => ({
     generateFiltersFromQuery: (...args: unknown[]) => mockGenerateFilters(...args),
-}));
-
-// Mock useSettingsStore
-vi.mock('../../stores/settingsStore', () => ({
-    useSettingsStore: {
-        getState: () => ({ geminiApiKey: 'test-key' }),
-    },
 }));
 
 describe('useAiSearchLogic', () => {
@@ -117,7 +109,7 @@ describe('useAiSearchLogic', () => {
         expect(blur).toHaveBeenCalledTimes(1);
     });
 
-    it('should call Gemini if AI search is enabled', async () => {
+    it('should call the local AI if AI search is enabled', async () => {
         const { result } = renderHook(() => useAiSearchLogic(props));
         const blur = vi.fn();
         result.current.inputRef.current = { blur } as unknown as HTMLInputElement;
@@ -138,7 +130,7 @@ describe('useAiSearchLogic', () => {
             await result.current.submitSearch('find sunsets');
         });
 
-        expect(mockGenerateFilters).toHaveBeenCalledWith('find sunsets', 'test-key', DEFAULT_AI_MODEL, undefined, 'default');
+        expect(mockGenerateFilters).toHaveBeenCalledWith('find sunsets', undefined);
         expect(mockSetFilters).toHaveBeenCalledTimes(1);
         const aiUpdate = mockSetFilters.mock.calls[0][0] as (prev: FilterState) => FilterState;
         expect(aiUpdate(mockFilters)).toMatchObject({
@@ -179,7 +171,7 @@ describe('useAiSearchLogic', () => {
             await result.current.submitSearch('find portraits');
         });
 
-        expect(mockGenerateFilters).toHaveBeenCalledWith('find portraits', 'test-key', DEFAULT_AI_MODEL, systemPrompts, 'default');
+        expect(mockGenerateFilters).toHaveBeenCalledWith('find portraits', systemPrompts);
     });
 
     it('should handle AI search failure gracefully', async () => {

@@ -11,7 +11,6 @@ const mockImageToAnalysisBase64 = vi.fn();
 const mockRecoverImageMetadata = vi.fn();
 const mockUpdateImageMetadataFields = vi.fn();
 const mockIncrementFacetCacheVersion = vi.fn();
-const mockGetSettingsState = vi.fn();
 const imageRepoMocks = vi.hoisted(() => ({
     getImagesByIds: vi.fn(),
     refreshFacetCacheForResourcesStrict: vi.fn(),
@@ -26,7 +25,7 @@ vi.mock('../../services/imageService', () => ({
     imageToAnalysisBase64: (...args: unknown[]) => mockImageToAnalysisBase64(...args),
 }));
 
-vi.mock('../../services/geminiService', () => ({
+vi.mock('../../services/aiService', () => ({
     recoverImageMetadata: (...args: unknown[]) => mockRecoverImageMetadata(...args),
 }));
 
@@ -40,12 +39,6 @@ vi.mock('../../services/db/imageRepo', () => ({
 vi.mock('../../stores/libraryStore', () => ({
     useLibraryStore: (selector: (state: { incrementFacetCacheVersion: () => void }) => unknown) =>
         selector({ incrementFacetCacheVersion: mockIncrementFacetCacheVersion }),
-}));
-
-vi.mock('../../stores/settingsStore', () => ({
-    useSettingsStore: {
-        getState: () => mockGetSettingsState(),
-    },
 }));
 
 const image: AIImage = {
@@ -88,7 +81,6 @@ describe('useMaintenanceOps metadata recovery', () => {
         mockImageToAnalysisBase64.mockResolvedValue('data:image/webp;base64,sanitized');
         mockRecoverImageMetadata.mockResolvedValue({ positivePrompt: 'Recovered prompt' });
         mockUpdateImageMetadataFields.mockResolvedValue(undefined);
-        mockGetSettingsState.mockReturnValue({ geminiApiKey: 'test-key' });
         imageRepoMocks.getImagesByIds.mockResolvedValue([]);
         imageRepoMocks.refreshFacetCacheForResourcesStrict.mockResolvedValue(undefined);
         imageRepoMocks.removeImagesFromLibrary.mockImplementation(async (ids: string[]) => ({
@@ -127,14 +119,7 @@ describe('useMaintenanceOps metadata recovery', () => {
         });
 
         expect(mockImageToAnalysisBase64).toHaveBeenCalledWith(image.id);
-        expect(mockRecoverImageMetadata).toHaveBeenCalledWith(
-            'data:image/webp;base64,sanitized',
-            'generic',
-            'test-key',
-            'gemini-3.1-flash-lite',
-            undefined,
-            'default'
-        );
+        expect(mockRecoverImageMetadata).toHaveBeenCalledWith('data:image/webp;base64,sanitized', 'generic', undefined);
         expect(mockUpdateImageMetadataFields).toHaveBeenCalledWith(image.id, {
             positivePrompt: 'Recovered prompt',
         });
@@ -206,9 +191,9 @@ describe('useMaintenanceOps metadata recovery', () => {
         expect((recoveredImage as AIImage | null)?.metadata.positivePrompt).toBe('Recovered prompt');
     });
 
-    it('reports missing API credentials and releases recovery state', async () => {
+    it('reports a local AI failure and releases recovery state', async () => {
         const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-        mockGetSettingsState.mockReturnValue({ geminiApiKey: '' });
+        mockRecoverImageMetadata.mockRejectedValue(new Error('Cannot reach local AI server at http://localhost:1234/v1. Is it running?'));
         const queryClient = new QueryClient();
         const wrapper = ({ children }: { children: React.ReactNode }) => (
             <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
@@ -226,7 +211,8 @@ describe('useMaintenanceOps metadata recovery', () => {
 
         await act(async () => result.current.recoverMetadata(image.id, 'generic'));
 
-        expect(mockRecoverImageMetadata).not.toHaveBeenCalled();
+        expect(mockRecoverImageMetadata).toHaveBeenCalledOnce();
+        expect(mockUpdateImageMetadataFields).not.toHaveBeenCalled();
         expect(mockAddToast).toHaveBeenCalledWith('AI Prompt Recovery failed. Please try again.', 'error');
         expect(result.current.isRecoveringMetadata).toBe(false);
         error.mockRestore();
@@ -398,7 +384,7 @@ describe('useMaintenanceOps metadata recovery', () => {
             expect(imageRepoMocks.removeImagesFromLibrary).not.toHaveBeenCalled();
         });
 
-        it('refuses prompt recovery before reading the image or calling Gemini', async () => {
+        it('refuses prompt recovery before reading the image or calling the local AI', async () => {
             const { result } = renderOps();
             let recovered: AIImage | null | undefined;
 

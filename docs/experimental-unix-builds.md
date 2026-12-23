@@ -28,6 +28,5 @@ Please include:
 - Whether thumbnails load in the library.
 - Whether file reveal/open actions work from the app.
 - Whether settings persist after restart.
-- Whether saving and loading a Gemini API key works, if you choose to test keyring behavior.
 
 For failures, include the exact package name, error text, terminal output if launched from a shell, and any screenshot that helps show where startup or packaging failed.

@@ -10,7 +10,7 @@ Use this checklist for staged release testing of Ambit. It is scoped to the curr
 - SQLite-backed image library and metadata
 - `library.json` settings persistence
 - local filesystem folder sync, watcher, thumbnails, search, and viewer flows
-- optional Gemini-backed intelligence features
+- optional local AI features (loopback AI server; no cloud AI)
 
 ## Test Flow
 

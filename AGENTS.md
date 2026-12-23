@@ -33,6 +33,7 @@ Start here for common tasks:
 - Rust commands, DB migrations, and metadata extraction: `src-tauri/src/lib.rs`, `src-tauri/src/db/`, `src-tauri/src/metadata/`, `src-tauri/src/scanner/`
 - Thumbnail generation and background optimization: `src-tauri/src/thumb/`, `src/services/thumbnailService.ts`, `src/hooks/useThumbnailQueue.ts`, `src/hooks/useThumbnailOps.ts`
 - Video probing, posters, and metadata: `src-tauri/src/media.rs`, `src-tauri/src/metadata/video.rs`, `src/services/videoService.ts`, `src/features/viewer/components/VideoViewer.tsx`
+- Local AI routing, server settings, and model selection: `src/services/aiService.ts`, `src/services/localAiService.ts`, `src/features/settings/components/IntelligenceTab.tsx`, and `src/stores/settingsStore.ts`. The loopback network boundary is defined in `src-tauri/capabilities/default.json` and `src-tauri/tauri.conf.json`.
 - Release automation and versioning: `docs/WORKFLOW_SETUP.md`, `.github/workflows/`
 
 ## Sources of Truth
@@ -68,7 +69,7 @@ Production app builds run `verify:release` before `tauri build --ci`.
 - Use React Query for async backend data and Zustand for transient UI state.
 - Keep business logic in hooks or feature modules rather than growing component bodies when practical.
 - Preserve virtualization for large library views; do not replace `VirtualGrid`-style flows with eager full renders.
-- Keep the product local-first. Preserve only the documented network paths: enabled updater checks, user-triggered Gemini actions/key verification, confirmed CivitAI hash resolution, and user-clicked external links. New network behavior requires an explicit product decision.
+- Keep the product local-first. Preserve only the documented network paths: enabled updater checks, user-triggered local AI actions (loopback AI server only; this fork has no cloud AI), confirmed CivitAI hash resolution, and user-clicked external links. New network behavior requires an explicit product decision.
 - Committed fixtures and test data are synthetic or come from a documented upstream example, never data from a real image library (prompts, seeds, file names, paths, user names, screenshots). Private support bundles stay out of the repository. See `docs/comfyui-support-workflow.md`.
 - Respect Tauri filesystem scope registration and `APPLOCALDATA` or resource-safe access patterns.
 - For SQLite filters and sorts, prefer equality-friendly predicates when semantics allow.
@@ -79,12 +80,13 @@ Production app builds run `verify:release` before `tauri build --ci`.
 - Run the narrowest relevant script from `package.json` for the area you touched.
 - If you change Rust command signatures or Rust-backed types, make sure `src/bindings.ts` is regenerated or explain why not.
 - If you touch search, filtering, or library rendering, verify that virtualized browsing still works for large result sets.
+- For local AI changes, cover text and vision model selection, unavailable-server errors, structured response validation, retired AI setting cleanup, and the loopback-only production network policy. Use mocked server responses and synthetic metadata for automated tests.
 - If you cannot run checks, say so explicitly.
 
 ## Risky Areas
 - `src/App.tsx` and `src/contexts/SearchContext.tsx`: cross-feature coordination and mixed state ownership.
 - `src/features/library/components/VirtualGrid.tsx`: performance-sensitive rendering path for large libraries.
-- `src/stores/settingsStore.ts` and `src/services/TauriFsRepository.ts`: settings persistence, keyring migration, and path scope registration.
+- `src/stores/settingsStore.ts` and `src/services/TauriFsRepository.ts`: settings persistence, retired AI setting cleanup, and path scope registration.
 - `src-tauri/src/db/`: migrations, PRAGMAs, and query behavior affect data integrity and large-library performance.
 - `src-tauri/src/metadata/comfyui/`: heuristic parsing with a broad regression-test surface.
 - `src-tauri/src/thumb/` and `src/hooks/useThumbnailQueue.ts`: cancellable background work, SQLite writes, cache recovery, and foreground-activity throttling interact.

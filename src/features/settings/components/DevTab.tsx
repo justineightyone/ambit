@@ -472,7 +472,7 @@ export const DevTab: React.FC<DevTabProps> = ({ onResetFirstRunOnboarding }) => 
             <ConfirmDialog
                 isOpen={isResetOnboardingConfirmOpen}
                 title="Reset First-Run Onboarding?"
-                message="This opens the non-dismissible first-run wizard. It does not delete library data, prompt keywords, masking behavior, API keys, or other settings."
+                message="This opens the non-dismissible first-run wizard. It does not delete library data, prompt keywords, masking behavior, or other settings."
                 confirmLabel="Reset & Open"
                 onConfirm={() => {
                     setIsResetOnboardingConfirmOpen(false);

@@ -121,7 +121,6 @@ jobs:
           - OS version, distro, desktop environment, and package used.
           - Whether the app installs and launches.
           - Whether folder import, thumbnail loading, file reveal/open, and settings persistence work.
-          - Whether saving/loading a Gemini API key works if you choose to test keyring behavior.
           EOF
 
       - name: upload experimental artifacts

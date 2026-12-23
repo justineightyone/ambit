@@ -20,7 +20,6 @@ mod library_grants;
 mod media;
 mod metadata;
 mod scanner;
-mod security;
 mod sql_guard;
 mod startup;
 mod startup_log;
@@ -67,10 +66,6 @@ const LOG_ROTATED_FILES_KEPT: usize = 4;
 pub fn create_builder() -> tauri_specta::Builder<tauri::Wry> {
     tauri_specta::Builder::<tauri::Wry>::new()
         .commands(tauri_specta::collect_commands![
-            // security commands
-            security::save_api_key,
-            security::load_api_key,
-            security::delete_api_key,
             // db commands
             db::commands::image_commands::save_images_batch,
             db::commands::image_commands::reconcile_invoke_owner_inventory,

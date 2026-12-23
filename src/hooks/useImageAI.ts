@@ -1,54 +1,38 @@
 import { useState } from 'react';
-import { useSettingsStore } from '../stores/settingsStore';
-import { isLocalProvider } from '../services/aiService';
-import type { AiThinkingMode } from '../types';
 
 /**
- * Parses an AI provider error into a user-friendly message.
+ * Turns a local AI error into a user-facing message. The local AI service already
+ * writes readable messages (server unreachable, timed out, no model selected), so
+ * those are shown as they are.
  */
-function parseGeminiError(error: unknown): string {
+function parseAiError(error: unknown): string {
     const msg = error instanceof Error ? error.message : String(error);
     const lowerMsg = msg.toLowerCase();
 
-    if (lowerMsg.includes('local ai') || lowerMsg.includes('no local model')) {
+    if (lowerMsg.includes('local ai') || lowerMsg.includes('local model')) {
         return msg;
     }
-    if (lowerMsg.includes('quota') || lowerMsg.includes('resource exhausted') || lowerMsg.includes('429')) {
-        return 'AI quota exceeded. Please try again later.';
-    }
-    if (lowerMsg.includes('rate') || lowerMsg.includes('too many requests')) {
-        return 'Too many requests. Please wait a moment.';
-    }
-    if (lowerMsg.includes('no api key') || lowerMsg.includes('missing')) {
-        return 'API key is missing. Add it in Settings > Experiments.';
-    }
-    if (lowerMsg.includes('api key') || lowerMsg.includes('invalid') || lowerMsg.includes('401') || lowerMsg.includes('403')) {
-        return 'Invalid API key. Check your settings.';
-    }
     if (lowerMsg.includes('network') || lowerMsg.includes('fetch')) {
-        return 'Network error. Check your connection.';
+        return 'Cannot reach the local AI server. Check that it is running.';
     }
 
     return 'AI request failed. Please try again.';
 }
 
 interface UseImageAIOptions {
-    aiModel?: string;
-    aiThinkingMode?: AiThinkingMode;
     enableAI?: boolean;
-    prompts?: Record<string, string>; // New: System prompt overrides
+    prompts?: Record<string, string>; // System prompt overrides
     onError?: (message: string) => void;
 }
 
-export const useImageAI = ({ aiModel, aiThinkingMode, enableAI, prompts, onError }: UseImageAIOptions) => {
+export const useImageAI = ({ enableAI, prompts, onError }: UseImageAIOptions) => {
     const [isAnalyzing, setIsAnalyzing] = useState(false);
     const [modalOpen, setModalOpen] = useState(false);
     const [modalType, setModalType] = useState<'analysis' | 'variations'>('analysis');
     const [result, setResult] = useState<string | string[] | null>(null);
 
     const analyzePrompt = async (prompt: string, onOpenSettings: () => void) => {
-        const apiKey = useSettingsStore.getState().geminiApiKey;
-        if (!enableAI || (!apiKey && !isLocalProvider())) {
+        if (!enableAI) {
             onOpenSettings();
             return;
         }
@@ -56,21 +40,20 @@ export const useImageAI = ({ aiModel, aiThinkingMode, enableAI, prompts, onError
         setIsAnalyzing(true);
         try {
             const { analyzePromptAndSuggest } = await import('../services/aiService');
-            const insight = await analyzePromptAndSuggest(prompt, apiKey ?? '', aiModel, prompts, aiThinkingMode);
+            const insight = await analyzePromptAndSuggest(prompt, prompts);
             setResult(insight);
             setModalType('analysis');
             setModalOpen(true);
         } catch (e) {
             console.error('AI Analysis Error:', e);
-            onError?.(parseGeminiError(e));
+            onError?.(parseAiError(e));
         } finally {
             setIsAnalyzing(false);
         }
     };
 
     const generateVariations = async (prompt: string, onOpenSettings: () => void) => {
-        const apiKey = useSettingsStore.getState().geminiApiKey;
-        if (!enableAI || (!apiKey && !isLocalProvider())) {
+        if (!enableAI) {
             onOpenSettings();
             return;
         }
@@ -78,13 +61,13 @@ export const useImageAI = ({ aiModel, aiThinkingMode, enableAI, prompts, onError
         setIsAnalyzing(true);
         try {
             const { generatePromptVariations } = await import('../services/aiService');
-            const vars = await generatePromptVariations(prompt, apiKey ?? '', aiModel, prompts, aiThinkingMode);
+            const vars = await generatePromptVariations(prompt, prompts);
             setResult(vars);
             setModalType('variations');
             setModalOpen(true);
         } catch (e) {
             console.error('AI Variations Error:', e);
-            onError?.(parseGeminiError(e));
+            onError?.(parseAiError(e));
         } finally {
             setIsAnalyzing(false);
         }
