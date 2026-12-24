@@ -46,6 +46,7 @@ interface ChatMessage {
 }
 
 interface ChatOptions {
+    maxTokens?: number;
     schema?: Record<string, unknown>;
     schemaName?: string;
 }
@@ -149,6 +150,9 @@ const chatCompletion = async (
     const model = requireModel(config, vision);
 
     const baseBody: Record<string, unknown> = { model, messages, stream: false };
+    if (options.maxTokens) {
+        baseBody.max_tokens = options.maxTokens;
+    }
 
     let response: Response;
     try {
@@ -235,10 +239,9 @@ export const generatePromptVariations = async (
     const template = resolvePrompt('VARIATIONS', prompts);
     const prompt = template.replace('{{prompt}}', currentPrompt);
 
-    const text = await chatCompletion(config, [{ role: 'user', content: prompt }], {
-        schemaName: 'prompt_variations',
-        schema: { type: 'array', items: { type: 'string' } },
-    });
+    // LM Studio can stall on array-root schemas. The prompt requests JSON
+    // and the response is validated below for both supported shapes.
+    const text = await chatCompletion(config, [{ role: 'user', content: prompt }], { maxTokens: 1024 });
 
     const parsedJson: unknown = JSON.parse(extractJsonText(text));
     // Some servers force an object root; accept {"variations": [...]} too.
