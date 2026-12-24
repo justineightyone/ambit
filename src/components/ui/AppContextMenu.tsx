@@ -9,13 +9,10 @@ import { AIImage, ContextMenuState, FilterState, getDetectedSourceKind, getEffec
 import { useQueryClient } from '@tanstack/react-query';
 import { isBrowserMockMode } from '../../services/runtime';
 import { isOsOpenUnavailable, openFileInDefaultApp, showPathInFolder } from '../../services/osOpen';
-import { toggleImageIntermediate } from '../../services/db/imageRepo';
 import { copyImageToClipboard } from '../../services/imageClipboard';
 import { invoke } from '@tauri-apps/api/core';
 import type { useAppActions } from '../../hooks/useAppActions';
 import type { useCollectionOperations } from '../../hooks/useCollectionOperations';
-import type { useModalManager } from '../../hooks/useModalManager';
-import { refuseWriteDuringOwnerSwitch } from '../../services/invoke/ownerSwitchGuard';
 import { isOwnerSwitchPending, useInvokeOwnerScopeStore } from '../../stores/invokeOwnerScopeStore';
 
 interface AppContextMenuProps {
@@ -25,8 +22,9 @@ interface AppContextMenuProps {
     actions: ReturnType<typeof useAppActions>;
     fileOps: unknown;
     colOps: ReturnType<typeof useCollectionOperations>;
+    onAddToCollection: () => void;
     onMoveToCollection: () => void;
-    modals: ReturnType<typeof useModalManager>;
+    onSetIntermediate: (ids: string[], isIntermediate: boolean) => Promise<boolean>;
     filters: FilterState;
 }
 
@@ -37,8 +35,9 @@ export const AppContextMenu: React.FC<AppContextMenuProps> = ({
     actions,
     fileOps: _fileOps,
     colOps,
+    onAddToCollection,
     onMoveToCollection,
-    modals,
+    onSetIntermediate,
     filters,
 }) => {
     const { addToast } = useToast();
@@ -57,6 +56,8 @@ export const AppContextMenu: React.FC<AppContextMenuProps> = ({
 
     const activeImage = images.find((i) => i.id === contextMenu.imageId);
     const isGenerated = activeImage ? getEffectiveSourceKind(activeImage) === 'generated' : false;
+    // Maintenance > Intermediates lists only images, so a marked video would be hard to find again. Unmarking stays possible.
+    const canToggleIntermediate = isGenerated && !!activeImage && (!isVideoAsset(activeImage) || !!activeImage.metadata.isIntermediate);
     const collectionId = filters.collectionId;
     const activeCollection = collectionId
         ? collections.find((c) => c.id === collectionId) || smartCollections.find((c) => c.id === collectionId)
@@ -150,12 +151,7 @@ export const AppContextMenu: React.FC<AppContextMenuProps> = ({
                 }
                 onClose();
             }}
-            onAddToCollection={() => {
-                modals.setAddToCollectionMode('add');
-                modals.setSourceCollectionId(null);
-                modals.openModal('addToCollection');
-                onClose();
-            }}
+            onAddToCollection={onAddToCollection}
             onMoveToCollection={onMoveToCollection}
             onRemoveFromCollection={() => {
                 if (filters.collectionId && contextMenu.imageId) {
@@ -183,15 +179,11 @@ export const AppContextMenu: React.FC<AppContextMenuProps> = ({
                 onClose();
             }}
             onToggleIntermediate={
-                isGenerated
+                canToggleIntermediate
                     ? async () => {
-                          if (contextMenu.imageId && !refuseWriteDuringOwnerSwitch(addToast)) {
-                              await toggleImageIntermediate(contextMenu.imageId, !activeImage?.metadata?.isIntermediate);
-                              // We might need to refresh state here, but let's assume watchers handle it
-                              addToast(
-                                  activeImage?.metadata?.isIntermediate ? 'Unmarked as intermediate' : 'Marked as intermediate',
-                                  'info'
-                              );
+                          const isIntermediate = !activeImage?.metadata?.isIntermediate;
+                          if (contextMenu.imageId && (await onSetIntermediate([contextMenu.imageId], isIntermediate))) {
+                              addToast(isIntermediate ? 'Marked as intermediate' : 'Unmarked as intermediate', 'info');
                           }
                           onClose();
                       }

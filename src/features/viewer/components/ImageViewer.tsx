@@ -17,6 +17,7 @@ import { isOsOpenUnavailable, openFileInDefaultApp } from '../../../services/osO
 import { copyImageToClipboard } from '../../../services/imageClipboard';
 import { getEffectiveSystemPrompts } from '../../../utils/settingsUtils';
 import { MaskedViewerGate } from './MaskedViewerGate';
+import { useViewerFocus } from '../hooks/useViewerFocus';
 import { useViewerKeyboard } from '../hooks/useViewerKeyboard';
 import { useMetadataDisclosureState } from '../hooks/useMetadataDisclosureState';
 import { getImageViewerTabs } from '../hooks/viewerTabAvailability';
@@ -44,7 +45,8 @@ interface ImageViewerProps {
     onToggleFavorite?: (id: string) => void;
     onTogglePin?: (id: string, isPinned: boolean) => void;
     onRecoverMetadata?: () => void;
-    onRevertMetadata?: (imageId: string) => void;
+    /** Settles once the revert is saved; the viewer then reads the full record again. */
+    onRevertMetadata?: (imageId: string) => void | Promise<void>;
     onOpenSettings: () => void;
     onDelete?: (id: string) => void;
     isOpen: boolean;
@@ -159,6 +161,9 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
     const mediaExposureBlocked = privacyExposureBlocked || itemExposureBlocked;
     const collections = useCollectionStore((s) => s.collections);
     const [fullImage, setFullImage] = useState<AIImage | null>(null);
+    // A revert that settles after the user moved on must not read the next image again: that resets its zoom.
+    const [lastRevert, setLastRevert] = useState({ imageId: '', count: 0 });
+    const shownReverts = lastRevert.imageId === image.id ? lastRevert.count : 0;
     // On mount the metadata state starts where the reset below would put it.
     const [isLoadingFull, setIsLoadingFull] = useState(() => !mediaExposureBlocked && !ownerSwitchPending);
     const [settledMetadataId, setSettledMetadataId] = useState<string | null>(() =>
@@ -225,7 +230,16 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
         return () => {
             cancelled = true;
         };
-    }, [image.id, activeVersionId, mediaExposureBlocked, ownerSwitchPending]);
+    }, [image.id, activeVersionId, mediaExposureBlocked, ownerSwitchPending, shownReverts]);
+
+    // The gallery row cannot say that an edit is gone, so the full record from before the revert would keep
+    // showing it (#676). That record stays on screen until the new one arrives.
+    const handleRevertMetadata =
+        onRevertMetadata &&
+        (async (imageId: string) => {
+            await onRevertMetadata(imageId);
+            setLastRevert(({ count }) => ({ imageId, count: count + 1 }));
+        });
 
     const versions = useMemo(() => {
         if (!image.stack || image.stack.length === 0) return [];
@@ -251,7 +265,8 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
                       tool: image.metadata.tool,
                       ...(image.metadata.overrideModel !== undefined ? { overrideModel: image.metadata.overrideModel } : {}),
                   },
-                  originalMetadata: image.originalMetadata ?? fullImage.originalMetadata,
+                  // The gallery row's original is only what an edit there started from, which may be edited already.
+                  originalMetadata: fullImage.originalMetadata ?? image.originalMetadata,
                   originalChunks: image.originalChunks ?? fullImage.originalChunks,
                   originalState: image.originalState ?? fullImage.originalState,
                   photoMetadata: image.photoMetadata ?? fullImage.photoMetadata,
@@ -303,25 +318,25 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
         notes: displayImage.notes,
         positivePrompt: displayImage.metadata.positivePrompt,
         negativePrompt: displayImage.metadata.negativePrompt,
-        originalMetadata: displayImage.originalMetadata,
     });
+    const isOtherImage = handledBuffers.id !== displayImage.id;
     if (
-        handledBuffers.id !== displayImage.id ||
+        isOtherImage ||
         handledBuffers.notes !== displayImage.notes ||
         handledBuffers.positivePrompt !== displayImage.metadata.positivePrompt ||
-        handledBuffers.negativePrompt !== displayImage.metadata.negativePrompt ||
-        handledBuffers.originalMetadata !== displayImage.originalMetadata
+        handledBuffers.negativePrompt !== displayImage.metadata.negativePrompt
     ) {
         setHandledBuffers({
             id: displayImage.id,
             notes: displayImage.notes,
             positivePrompt: displayImage.metadata.positivePrompt,
             negativePrompt: displayImage.metadata.negativePrompt,
-            originalMetadata: displayImage.originalMetadata,
         });
-        setNotes(displayImage.notes || '');
-        setPromptValue(displayImage.metadata.positivePrompt || '');
-        setNegativePromptValue(displayImage.metadata.negativePrompt || '');
+        // Text typed since the last saved value stays: a failed save is put back late (#498).
+        const follow = (draft: string, was = '', now = '') => (isOtherImage || draft === was ? now : draft);
+        setNotes(follow(notes, handledBuffers.notes, displayImage.notes));
+        setPromptValue(follow(promptValue, handledBuffers.positivePrompt, displayImage.metadata.positivePrompt));
+        setNegativePromptValue(follow(negativePromptValue, handledBuffers.negativePrompt, displayImage.metadata.negativePrompt));
     }
 
     // Reset zoom and the AI result when the display image changes
@@ -398,6 +413,12 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
         };
     }, [isSidebarOpen, isTheaterMode, scale]);
 
+    const { viewerRef, isOnVisibleButton } = useViewerFocus({
+        isOpen: isOpen && !privacyExposureBlocked,
+        view: itemExposureBlocked ? 'gate' : 'media',
+        isShortcutBlocked,
+    });
+
     const handleViewerKeyDown = useCallback(
         (e: KeyboardEvent) => {
             if (ai.modalOpen) {
@@ -411,9 +432,10 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
             const key = e.key.toLowerCase();
 
             if (e.key === ' ') {
-                // A focused button on the owner-switch dock above the viewer owns Space. Only the dock's: the grid
-                // card that opened the viewer keeps focus, and Space must still close the viewer then.
-                if (e.target instanceof Element && e.target.closest('[data-activity-dock] button')) return;
+                // A focused button above or beside the viewer owns Space. Space closes the viewer from its own buttons,
+                // and from a grid card behind it, which Tab can still reach.
+                const isInViewer = e.target instanceof Node && viewerRef.current?.contains(e.target);
+                if (!isInViewer && isOnVisibleButton(e.target)) return;
                 e.preventDefault();
                 onClose();
                 return;
@@ -452,6 +474,8 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
             canNavigatePrevious,
             handleToggleFavorite,
             handleTogglePin,
+            isOnVisibleButton,
+            viewerRef,
             onToggleFavorite,
             onTogglePin,
             onToggleSidebar,
@@ -475,12 +499,14 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
     if (itemExposureBlocked) {
         return (
             <motion.div
+                ref={viewerRef}
                 role="dialog"
                 aria-modal="true"
                 aria-label="Hidden image"
+                tabIndex={-1}
                 initial={false}
                 animate={{ opacity: 1 }}
-                className="fixed inset-0 z-[100] flex bg-gray-950/95 backdrop-blur-md"
+                className="fixed inset-0 z-[100] flex bg-gray-950/95 backdrop-blur-md outline-none"
             >
                 <MaskedViewerGate mediaLabel="image" onReveal={() => setRevealedImageId(image.id)} onClose={onClose} />
             </motion.div>
@@ -516,13 +542,15 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
 
     return (
         <motion.div
+            ref={viewerRef}
             role="dialog"
             aria-modal="true"
             aria-label={`Image viewer: ${displayImage.filename}`}
+            tabIndex={-1}
             initial={false}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0, transition: { duration: 0.2 } }}
-            className={`fixed inset-0 z-[100] flex bg-gray-950/95 ${isTheaterMode ? 'bg-black' : 'backdrop-blur-md'}`}
+            className={`fixed inset-0 z-[100] flex bg-gray-950/95 outline-none ${isTheaterMode ? 'bg-black' : 'backdrop-blur-md'}`}
         >
             {/* Left Area: Canvas */}
             <div
@@ -614,7 +642,7 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
                     onSearch={onSearch}
                     onClose={onClose}
                     onRecoverMetadata={onRecoverMetadata}
-                    onRevertMetadata={onRevertMetadata}
+                    onRevertMetadata={handleRevertMetadata}
                     onAIAnalysis={() => ai.analyzePrompt(displayImage.metadata.positivePrompt, onOpenSettings)}
                     onGenerateVariations={() => ai.generateVariations(displayImage.metadata.positivePrompt, onOpenSettings)}
                     isAnalyzing={ai.isAnalyzing}

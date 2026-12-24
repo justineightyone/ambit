@@ -393,6 +393,122 @@ describe('ImageViewer full metadata loading', () => {
         });
     });
 
+    // The gallery row has no original, so an edit there takes the values on screen as the original. After an
+    // earlier edit those are the edited ones, and the Current/Original switch would disappear.
+    it('keeps the stored original when a later edit starts from an already edited gallery row', async () => {
+        const originalMetadata = metadata('Original prompt');
+        const editedRow = { ...lightImage, metadata: metadata('Edited prompt') };
+        mockGetImageWithFullMetadata.mockResolvedValue({ ...editedRow, originalMetadata });
+        const view = renderViewer({ image: editedRow });
+        await waitFor(() => expect(captures.sidebar?.isLoading).toBe(false));
+
+        view.rerender(
+            <ImageViewer
+                {...view.props}
+                image={{
+                    ...editedRow,
+                    metadata: { ...editedRow.metadata, negativePrompt: 'Edited negative' },
+                    originalMetadata: editedRow.metadata,
+                }}
+            />
+        );
+
+        const shown = captures.sidebar?.image as AIImage;
+        expect(shown.metadata.negativePrompt).toBe('Edited negative');
+        expect(shown.originalMetadata?.positivePrompt).toBe('Original prompt');
+    });
+
+    it('shows the original an edit started from when none is stored', async () => {
+        mockGetImageWithFullMetadata.mockResolvedValue(lightImage);
+        const view = renderViewer({ image: lightImage });
+        await waitFor(() => expect(captures.sidebar?.isLoading).toBe(false));
+
+        view.rerender(
+            <ImageViewer
+                {...view.props}
+                image={{ ...lightImage, metadata: metadata('Edited prompt'), originalMetadata: lightImage.metadata }}
+            />
+        );
+
+        expect((captures.sidebar?.image as AIImage).originalMetadata).toEqual(lightImage.metadata);
+    });
+
+    // A refused prompt edit is put back seconds later, when the user may be typing in the next field (#498).
+    it('keeps unsaved text when the saved value of that or another field changes', async () => {
+        const props = {
+            onSetCollectionMembership: vi.fn().mockResolvedValue(true),
+            onClose: vi.fn(),
+            onNext: vi.fn(),
+            onPrev: vi.fn(),
+            onSearch: vi.fn(),
+            onToggleFavorite: vi.fn(),
+            onOpenSettings: vi.fn(),
+            isOpen: true,
+        };
+        const edited = { ...lightImage, metadata: metadata('Edited prompt'), originalMetadata: lightImage.metadata };
+        const view = render(<ImageViewer {...props} image={edited} />);
+        await waitFor(() => expect(captures.sidebar?.isLoading).toBe(false));
+        act(() => {
+            (captures.sidebar?.setNegativePromptValue as (value: string) => void)('half-typed negative');
+            (captures.sidebar?.setNotes as (value: string) => void)('half-typed note');
+        });
+
+        view.rerender(<ImageViewer {...props} image={lightImage} />);
+
+        expect(captures.sidebar).toMatchObject({
+            promptValue: lightImage.metadata.positivePrompt,
+            negativePromptValue: 'half-typed negative',
+            notes: 'half-typed note',
+        });
+
+        act(() => (captures.sidebar?.setPromptValue as (value: string) => void)('newer text'));
+        view.rerender(<ImageViewer {...props} image={edited} />);
+        expect(captures.sidebar?.promptValue).toBe('newer text');
+    });
+
+    // The gallery row does not say that the model was edited; only the full record read on opening does (#676).
+    it('shows the original model after reverting an edit made before the viewer opened', async () => {
+        const original: AIImage = { ...lightImage, metadata: { ...lightImage.metadata, model: 'original-model' } };
+        const edited: AIImage = {
+            ...original,
+            metadata: { ...original.metadata, model: 'edited-model', overrideModel: 'edited-model' },
+            originalMetadata: original.metadata,
+        };
+        const shownMetadata = () => (captures.sidebar?.image as AIImage).metadata;
+        mockGetImageWithFullMetadata.mockResolvedValue(edited);
+        const onRevertMetadata = vi.fn(async () => {
+            mockGetImageWithFullMetadata.mockResolvedValue({ ...original, originalMetadata: original.metadata });
+        });
+        renderViewer({ onRevertMetadata });
+        await waitFor(() => expect(shownMetadata().overrideModel).toBe('edited-model'));
+
+        await act(async () => (captures.sidebar?.onRevertMetadata as (id: string) => Promise<void>)(lightImage.id));
+
+        await waitFor(() => expect(shownMetadata().overrideModel).toBeUndefined());
+        expect(shownMetadata().model).toBe('original-model');
+        expect(onRevertMetadata).toHaveBeenCalledWith(lightImage.id);
+    });
+
+    // Reading it again would reset the zoom of an image the user did not revert.
+    it('does not read the next image again when a revert of the previous one settles late', async () => {
+        const next: AIImage = { ...lightImage, id: 'next-image' };
+        mockGetImageWithFullMetadata.mockImplementation(async (id: string) => (id === next.id ? next : lightImage));
+        let settleRevert: () => void = () => {};
+        const onRevertMetadata = vi.fn(() => new Promise<void>((resolve) => (settleRevert = resolve)));
+        const readsOfNext = () => mockGetImageWithFullMetadata.mock.calls.filter(([id]) => id === next.id).length;
+        const { props, rerender } = renderViewer({ onRevertMetadata });
+        const revert = (captures.sidebar?.onRevertMetadata as (id: string) => Promise<void>)(lightImage.id);
+
+        rerender(<ImageViewer {...props} image={next} />);
+        await waitFor(() => expect(readsOfNext()).toBe(1));
+        await act(async () => {
+            settleRevert();
+            await revert;
+        });
+
+        expect(readsOfNext()).toBe(1);
+    });
+
     it('keeps an Automatic kind reset authoritative over stale full metadata', async () => {
         const staleFullImage: AIImage = {
             ...lightImage,
@@ -577,6 +693,42 @@ describe('ImageViewer full metadata loading', () => {
         expect(space.defaultPrevented).toBe(true);
         expect(onClose).toHaveBeenCalledOnce();
         card.remove();
+    });
+
+    // #668: Enter pressed the card behind the viewer and opened its image again.
+    it.each([
+        ['an image', {}],
+        ['a hidden image', { isMasked: true }],
+    ])('takes the focus from the gallery card for %s and gives it back on close', (_state, overrides) => {
+        const card = document.createElement('button');
+        document.body.appendChild(card);
+        card.focus();
+        const { unmount } = renderViewer(overrides);
+
+        expect(document.activeElement).toBe(screen.getByRole('dialog'));
+        const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+        act(() => card.dispatchEvent(enter));
+        expect(enter.defaultPrevented).toBe(true);
+
+        unmount();
+        expect(document.activeElement).toBe(card);
+        card.remove();
+    });
+
+    // The viewer opened from Maintenance fills only the workspace, so the sidebar beside it stays usable.
+    it('leaves Space to a focused button beside the viewer', () => {
+        const onClose = vi.fn();
+        renderViewer({ onClose });
+        const beside = document.createElement('button');
+        document.body.appendChild(beside);
+        vi.spyOn(screen.getByRole('dialog'), 'getBoundingClientRect').mockReturnValue(new DOMRect(200, 0, 800, 600));
+        vi.spyOn(beside, 'getBoundingClientRect').mockReturnValue(new DOMRect(20, 100, 100, 20));
+
+        const space = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true });
+        act(() => beside.dispatchEvent(space));
+        expect(space.defaultPrevented).toBe(false);
+        expect(onClose).not.toHaveBeenCalled();
+        beside.remove();
     });
 
     it('lets the AI modal own shortcuts and closes it before the viewer on Escape', () => {
@@ -1046,6 +1198,18 @@ describe('ImageViewer first committed frame after a change', () => {
         await act(async () => Promise.resolve());
 
         expect(mockGetImageWithFullMetadata.mock.calls).toEqual([['next']]);
+    });
+
+    // The Workflow tab waits for this state to end, so a load that brings nothing must end it too.
+    it.each([
+        ['fails', () => Promise.reject(new Error('read failed'))],
+        ['finds no record', () => Promise.resolve(null)],
+    ])('stops loading when the full read %s', async (_, read) => {
+        mockGetImageWithFullMetadata.mockImplementation(read);
+        renderWithCommitLog(baseProps(), () => null);
+        expect(captures.sidebar?.isLoading).toBe(true);
+
+        await waitFor(() => expect(captures.sidebar?.isLoading).toBe(false));
     });
 
     it('opens during an owner switch without a loading frame', async () => {

@@ -44,10 +44,6 @@ interface OriginalParsedMetadataRow {
     original_parsed_json: string | null;
 }
 
-interface MetadataJsonRow {
-    metadata_json: string | null;
-}
-
 const SQLITE_PARAM_CHUNK_SIZE = 900;
 
 export const setImageSourceKind = async (imageIds: string[], sourceKindOverride: SourceKind | null): Promise<number> => {
@@ -594,6 +590,23 @@ export const syncCollectionImages = async (ids?: string[]) => {
     });
 };
 
+const EDITABLE_METADATA_FIELDS: VideoMetadataField[] = [
+    'tool',
+    'positivePrompt',
+    'negativePrompt',
+    'model',
+    'overrideModel',
+    'generationType',
+    'generationMode',
+    'isIntermediate',
+];
+
+/** The fields an update of `key` marks as edited, so that a refresh or rescan keeps them (`user_edits.rs`). */
+const editedFieldsOf = (key: string): VideoMetadataField[] => {
+    if (key === 'overrideModel') return ['overrideModel', 'model'];
+    return EDITABLE_METADATA_FIELDS.filter((field) => field === key);
+};
+
 /**
  * Safely updates individual fields within the metadata_json blob without overwriting the entire object.
  * CRITICAL: Prevents data loss when editing from "light" grid view imagery.
@@ -602,29 +615,10 @@ export const updateImageMetadataFields = async (id: string, updates: Record<stri
     if (isBrowserMockMode()) {
         const image = getBrowserMockImages().find((item) => item.id === id);
         if (image) {
-            const fieldSources =
-                image.mediaType === 'video'
-                    ? Object.keys(updates).reduce(
-                          (sources, key) => {
-                              if (
-                                  [
-                                      'tool',
-                                      'positivePrompt',
-                                      'negativePrompt',
-                                      'model',
-                                      'overrideModel',
-                                      'generationType',
-                                      'generationMode',
-                                  ].includes(key)
-                              ) {
-                                  sources[key as VideoMetadataField] = 'user_override';
-                                  if (key === 'overrideModel') sources.model = 'user_override';
-                              }
-                              return sources;
-                          },
-                          { ...image.metadata.fieldSources }
-                      )
-                    : image.metadata.fieldSources;
+            const fieldSources = { ...image.metadata.fieldSources };
+            for (const key of Object.keys(updates)) {
+                for (const field of editedFieldsOf(key)) fieldSources[field] = 'user_override';
+            }
             updateBrowserMockImage(id, { metadata: { ...image.metadata, ...updates, fieldSources } });
         }
         return;
@@ -635,26 +629,22 @@ export const updateImageMetadataFields = async (id: string, updates: Record<stri
         const normalizedId = normalizePath(id);
 
         let query = 'UPDATE images SET metadata_json = ';
-        let jsonSetExpr = 'metadata_json';
+        let jsonSetExpr = "COALESCE(metadata_json, '{}')";
         const params: unknown[] = [];
+        // Number every placeholder: the plugin counts a plain `?` separately from the numbered ones.
+        const bind = (value: unknown) => `$${params.push(value)}`;
 
         Object.entries(updates).forEach(([key, value]) => {
             // CRITICAL: If value is an array or object, it must be serialized and passed via JSON function
             // Otherwise SQLite might store it as a literal string "[object Object]" or similar corruption.
             const previousExpr = jsonSetExpr;
             if (value !== null && typeof value === 'object') {
-                jsonSetExpr = `json_set(${previousExpr}, '$.${key}', json(?))`;
-                params.push(JSON.stringify(value));
+                jsonSetExpr = `json_set(${previousExpr}, '$.${key}', json(${bind(JSON.stringify(value))}))`;
             } else {
-                jsonSetExpr = `json_set(${previousExpr}, '$.${key}', ?)`;
-                params.push(value);
+                jsonSetExpr = `json_set(${previousExpr}, '$.${key}', ${bind(value)})`;
             }
-            if (['tool', 'positivePrompt', 'negativePrompt', 'model', 'overrideModel', 'generationType', 'generationMode'].includes(key)) {
-                let videoExpr = `json_set(${jsonSetExpr}, '$.fieldSources.${key}', 'user_override')`;
-                if (key === 'overrideModel') {
-                    videoExpr = `json_set(${videoExpr}, '$.fieldSources.model', 'user_override')`;
-                }
-                jsonSetExpr = `CASE WHEN media_type = 'video' THEN ${videoExpr} ELSE ${jsonSetExpr} END`;
+            for (const field of editedFieldsOf(key)) {
+                jsonSetExpr = `json_set(${jsonSetExpr}, '$.fieldSources.${field}', 'user_override')`;
             }
         });
 
@@ -662,41 +652,33 @@ export const updateImageMetadataFields = async (id: string, updates: Record<stri
 
         // SPECIAL CASE: 'tool' is a real column, so we must update it too if it's in the updates
         if ('tool' in updates) {
-            query += ', tool = ?';
-            params.push(updates.tool);
+            query += `, tool = ${bind(updates.tool)}`;
         }
 
         if ('positivePrompt' in updates || 'positive_prompt' in updates) {
-            query += ', positive_prompt = ?';
-            params.push((updates.positivePrompt ?? updates.positive_prompt) || null);
+            query += `, positive_prompt = ${bind((updates.positivePrompt ?? updates.positive_prompt) || null)}`;
         }
 
         if ('negativePrompt' in updates || 'negative_prompt' in updates) {
-            query += ', negative_prompt = ?';
-            params.push((updates.negativePrompt ?? updates.negative_prompt) || null);
+            query += `, negative_prompt = ${bind((updates.negativePrompt ?? updates.negative_prompt) || null)}`;
         }
 
         if ('seed' in updates) {
-            query += ', seed = ?';
-            params.push(updates.seed ?? null);
+            query += `, seed = ${bind(updates.seed ?? null)}`;
         }
 
         if ('generationMode' in updates || 'generationType' in updates) {
-            query += ', generation_type = ?';
-            params.push(updates.generationMode ?? updates.generationType ?? null);
+            query += `, generation_type = ${bind(updates.generationMode ?? updates.generationType ?? null)}`;
         }
 
         // SPECIAL CASE: Model name is also denormalized for filtering
         if ('overrideModel' in updates) {
-            query += ', resolved_model_name = ?';
-            params.push(updates.overrideModel);
+            query += `, resolved_model_name = ${bind(updates.overrideModel)}`;
         } else if ('model' in updates) {
-            query += ', resolved_model_name = ?';
-            params.push(updates.model);
+            query += `, resolved_model_name = ${bind(updates.model)}`;
         }
 
-        query += ' WHERE id = ? AND EXISTS (SELECT 1 FROM scoped_images AS scoped WHERE scoped.id = images.id)';
-        params.push(normalizedId);
+        query += ` WHERE id = ${bind(normalizedId)} AND EXISTS (SELECT 1 FROM scoped_images AS scoped WHERE scoped.id = images.id)`;
 
         const result = await db.execute(query, params);
         assertMutationMatched(result, normalizedId, 'Updating metadata');
@@ -1006,9 +988,14 @@ export const getImageWithFullMetadata = async (id: string): Promise<AIImage | nu
         try {
             const deepScan = await scanImageNative(id, '', true, true);
             if (deepScan && deepScan.metadata.rawParameters) {
+                const stored = image.metadata;
+                const editedFields = EDITABLE_METADATA_FIELDS.filter((field) => stored.fieldSources?.[field] === 'user_override');
                 image.metadata = {
-                    ...image.metadata,
+                    ...stored,
                     ...deepScan.metadata,
+                    // The file does not know the user's edits.
+                    ...Object.fromEntries(editedFields.map((field) => [field, stored[field]])),
+                    ...(stored.fieldSources ? { fieldSources: stored.fieldSources } : {}),
                     rawParameters: deepScan.metadata.rawParameters,
                 };
                 // We DON'T persist back to DB here to avoid "magic" DB writes
@@ -1172,7 +1159,7 @@ export const toggleImageIntermediate = async (id: string, isIntermediate: boolea
     const normalizedId = normalizePath(id);
 
     const result = await db.execute(
-        "UPDATE images SET metadata_json = json_set(metadata_json, '$.isIntermediate', $1) WHERE id = $2 AND EXISTS (SELECT 1 FROM scoped_images AS scoped WHERE scoped.id = images.id)",
+        "UPDATE images SET metadata_json = json_set(COALESCE(metadata_json, '{}'), '$.isIntermediate', $1, '$.fieldSources.isIntermediate', 'user_override') WHERE id = $2 AND EXISTS (SELECT 1 FROM scoped_images AS scoped WHERE scoped.id = images.id)",
         [isIntermediate ? 1 : 0, normalizedId]
     );
     assertMutationMatched(result, normalizedId, 'Updating intermediate status');
@@ -1297,24 +1284,11 @@ export const updateImageWorkflow = async (id: string, workflowJson: string): Pro
 
     const db = await getDb();
     const normalizedId = normalizePath(id);
-    const rows = await db.select<MetadataJsonRow[]>('SELECT metadata_json FROM scoped_images WHERE id = ?', [normalizedId]);
-    if (rows.length === 0) {
-        throw new Error(`Updating workflow failed because the asset was not found: ${normalizedId}`);
-    }
-
-    let metadata: Partial<ImageMetadata>;
-    try {
-        metadata = JSON.parse(rows[0].metadata_json || '{}') as Partial<ImageMetadata>;
-    } catch (error) {
-        console.error('[DB] Failed to parse workflow metadata for image', normalizedId, error);
-        return;
-    }
-    metadata.workflowJson = workflowJson;
-    metadata.hasWorkflowHint = true;
-
+    // One statement: a read and a later write would undo a metadata edit saved in between (#692).
     const result = await db.execute(
-        'UPDATE images SET metadata_json = ? WHERE id = ? AND EXISTS (SELECT 1 FROM scoped_images AS scoped WHERE scoped.id = images.id)',
-        [JSON.stringify(metadata), normalizedId]
+        `UPDATE images SET metadata_json = json_set(COALESCE(metadata_json, '{}'), '$.workflowJson', $1, '$.hasWorkflowHint', json('true'))
+         WHERE id = $2 AND EXISTS (SELECT 1 FROM scoped_images AS scoped WHERE scoped.id = images.id)`,
+        [workflowJson, normalizedId]
     );
     assertMutationMatched(result, normalizedId, 'Updating workflow');
 };
@@ -1332,23 +1306,11 @@ export const updateImageWorkflowHint = async (id: string, hasWorkflow: boolean):
 
     const db = await getDb();
     const normalizedId = normalizePath(id);
-    const rows = await db.select<MetadataJsonRow[]>('SELECT metadata_json FROM scoped_images WHERE id = ?', [normalizedId]);
-    if (rows.length === 0) {
-        throw new Error(`Updating workflow hint failed because the asset was not found: ${normalizedId}`);
-    }
-
-    let metadata: Partial<ImageMetadata>;
-    try {
-        metadata = JSON.parse(rows[0].metadata_json || '{}') as Partial<ImageMetadata>;
-    } catch (error) {
-        console.error('[DB] Failed to parse workflow hint metadata for image', normalizedId, error);
-        return;
-    }
-    metadata.hasWorkflowHint = hasWorkflow;
-
+    // One statement, as in updateImageWorkflow.
     const result = await db.execute(
-        'UPDATE images SET metadata_json = ? WHERE id = ? AND EXISTS (SELECT 1 FROM scoped_images AS scoped WHERE scoped.id = images.id)',
-        [JSON.stringify(metadata), normalizedId]
+        `UPDATE images SET metadata_json = json_set(COALESCE(metadata_json, '{}'), '$.hasWorkflowHint', json($1))
+         WHERE id = $2 AND EXISTS (SELECT 1 FROM scoped_images AS scoped WHERE scoped.id = images.id)`,
+        [JSON.stringify(hasWorkflow), normalizedId]
     );
     assertMutationMatched(result, normalizedId, 'Updating workflow hint');
 };

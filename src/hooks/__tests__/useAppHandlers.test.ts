@@ -27,8 +27,26 @@ const mockRebuildFacetCacheIncremental = vi.fn();
 const mockRefreshFacetCacheForResourcesStrict = vi.fn();
 const mockIncrementFacetCacheVersion = vi.fn();
 const mockResolveExactDuplicateGroups = vi.fn();
+const mockToggleImageIntermediate = vi.fn();
+const mockRefreshCollections = vi.fn();
+
+const mockRefreshSmartCounts = vi.fn();
+const mockFilters: { collectionId: string | null } = { collectionId: null };
+
+vi.mock('../../stores/collectionStore', () => {
+    const state = {
+        refreshCollections: (...args: unknown[]) => mockRefreshCollections(...args),
+        refreshSmartCounts: (...args: unknown[]) => mockRefreshSmartCounts(...args),
+    };
+    return { useCollectionStore: (selector: (value: typeof state) => unknown) => selector(state) };
+});
+
+vi.mock('../../stores/searchStore', () => ({
+    useSearchStore: { getState: () => ({ filters: mockFilters }) },
+}));
 
 vi.mock('../../services/db/imageRepo', () => ({
+    toggleImageIntermediate: (...args: unknown[]) => mockToggleImageIntermediate(...args),
     updateImageMetadataFields: (...args: any[]) => mockUpdateImageMetadataFields(...args),
     removeImagesFromLibrary: (...args: any[]) => mockRemoveImagesFromLibrary(...args),
     restoreRemovedImages: (...args: any[]) => mockRestoreRemovedImages(...args),
@@ -115,6 +133,10 @@ describe('useAppHandlers', () => {
         mockRemoveImagesFromLibrary.mockImplementation(async (ids: string[]) => lifecycleResult(ids));
         mockRestoreRemovedImages.mockImplementation(async (ids: string[]) => lifecycleResult(ids));
         mockRefreshHiddenAvailability.mockResolvedValue(undefined);
+        mockToggleImageIntermediate.mockResolvedValue(undefined);
+        mockRefreshCollections.mockResolvedValue(undefined);
+        mockRefreshSmartCounts.mockResolvedValue(undefined);
+        mockFilters.collectionId = null;
         mockResolveExactDuplicateGroups.mockResolvedValue({
             resolvedGroups: 1,
             removedIds: ['img2'],
@@ -147,6 +169,17 @@ describe('useAppHandlers', () => {
         expect(mockSetImages).toHaveBeenCalled();
         expect(mockUpdateImageMetadataFields).toHaveBeenCalledWith('img1', { positivePrompt: 'A cool cat' });
         expect(mockAddToast).toHaveBeenCalledWith('Updated', 'success');
+    });
+
+    // The screen must match the saved record, whose mark keeps the edit through a refresh (#686).
+    it('marks an edited image field as set by the user', async () => {
+        const { result } = renderHandlers();
+
+        await act(async () => {
+            await result.current.handleUpdateModel('img1', 'Model B');
+        });
+
+        expect(dispatchedImages[0].metadata.fieldSources).toEqual({ model: 'user_override', overrideModel: 'user_override' });
     });
 
     it('ignores unchanged prompt, model, and note values', async () => {
@@ -308,6 +341,88 @@ describe('useAppHandlers', () => {
             }
         }
     );
+
+    // The mark lives only in the database, which nothing watches, so every view that depends on it must be
+    // told to read again (#703).
+    it.each([true, false])('updates the gallery and counts when the intermediate mark becomes %s', async (isIntermediate) => {
+        let marked = !isIntermediate;
+        mockToggleImageIntermediate.mockImplementation(async (_id: string, next: boolean) => {
+            marked = next;
+        });
+        const readGallery = () => (marked ? [] : ['img1']);
+        const subscriptions = [['images', 'gallery'], ['libraryStats'], ['parameterRanges']].map((queryKey) =>
+            new QueryObserver(queryClient, {
+                queryKey,
+                queryFn: async () => readGallery(),
+                initialData: readGallery(),
+                staleTime: Infinity,
+            }).subscribe(() => undefined)
+        );
+        const { result } = renderHandlers();
+
+        try {
+            await act(async () => {
+                await expect(result.current.handleSetIntermediate(['img1'], isIntermediate)).resolves.toBe(true);
+            });
+
+            expect(mockToggleImageIntermediate).toHaveBeenCalledWith('img1', isIntermediate);
+            const expected = isIntermediate ? [] : ['img1'];
+            await vi.waitFor(() => {
+                expect(queryClient.getQueryData(['images', 'gallery'])).toEqual(expected);
+                expect(queryClient.getQueryData(['libraryStats'])).toEqual(expected);
+                expect(queryClient.getQueryData(['parameterRanges'])).toEqual(expected);
+            });
+            expect(mockRefreshHiddenAvailability).toHaveBeenCalledOnce();
+            expect(mockRefreshMaintenanceCounts).toHaveBeenCalledOnce();
+            expect(mockRefreshCollections).toHaveBeenCalledOnce();
+        } finally {
+            subscriptions.forEach((unsubscribe) => unsubscribe());
+        }
+    });
+
+    // refreshCollections leaves archived and prompt-search smart collections uncounted.
+    it('recounts the open collection after the intermediate mark changes', async () => {
+        const { result } = renderHandlers();
+
+        await act(async () => {
+            await result.current.handleSetIntermediate(['img1'], true);
+        });
+        expect(mockRefreshSmartCounts).not.toHaveBeenCalled();
+
+        mockFilters.collectionId = 'smart-1';
+        await act(async () => {
+            await result.current.handleSetIntermediate(['img1'], false);
+        });
+        expect(mockRefreshSmartCounts).toHaveBeenCalledWith({
+            collectionIds: ['smart-1'],
+            includeArchived: true,
+            includePromptSearch: true,
+            markPending: true,
+        });
+    });
+
+    it('reports a failed intermediate mark and still refreshes for the images saved before it', async () => {
+        const failure = new Error('database is locked');
+        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+        const { result } = renderHandlers();
+
+        try {
+            mockToggleImageIntermediate.mockRejectedValueOnce(failure);
+            await act(async () => {
+                await expect(result.current.handleSetIntermediate(['img1'], true)).resolves.toBe(false);
+            });
+            expect(mockAddToast).toHaveBeenCalledWith('Failed to update the intermediate mark', 'error');
+            expect(mockRefreshMaintenanceCounts).not.toHaveBeenCalled();
+
+            mockToggleImageIntermediate.mockResolvedValueOnce(undefined).mockRejectedValueOnce(failure);
+            await act(async () => {
+                await expect(result.current.handleSetIntermediate(['img1', 'img2'], false)).resolves.toBe(false);
+            });
+            expect(mockRefreshMaintenanceCounts).toHaveBeenCalledOnce();
+        } finally {
+            errorSpy.mockRestore();
+        }
+    });
 
     it('should handle delete file for removed items', async () => {
         const queryKey = ['images', { scope: 'stale-library' }] as const;
@@ -496,6 +611,160 @@ describe('useAppHandlers', () => {
         expect(mockAddToast).toHaveBeenCalledWith('Failed to save notes', 'error');
         expect(error).toHaveBeenCalledWith('[Notes] Failed to persist notes', expect.any(Error));
         error.mockRestore();
+    });
+
+    // An edit the database refused must not keep showing as saved (#498).
+    describe('failed metadata edits', () => {
+        type Handlers = ReturnType<typeof useAppHandlers>;
+        const video: AIImage = {
+            ...mockImages[0],
+            mediaType: 'video',
+            metadata: {
+                ...mockImages[0].metadata,
+                generationMode: 'text_to_video',
+                fieldSources: { positivePrompt: 'embedded', model: 'embedded', generationMode: 'embedded' },
+            },
+        };
+        const edits: [string, (h: Handlers) => Promise<void>, string][] = [
+            ['prompt', (h) => h.handleUpdatePrompt('img1', 'A dog'), 'Failed to save the prompt'],
+            ['negative prompt', (h) => h.handleUpdateNegativePrompt('img1', 'blurry'), 'Failed to save the negative prompt'],
+            ['model', (h) => h.handleUpdateModel('img1', 'Model B'), 'Failed to save the model'],
+            ['generator', (h) => h.handleUpdateTool('img1', GeneratorTool.COMFYUI), 'Failed to save the generator'],
+            ['generation mode', (h) => h.handleUpdateVideoGenerationMode('img1', 'image_to_video'), 'Failed to save the generation mode'],
+        ];
+        let errorSpy: ReturnType<typeof vi.spyOn>;
+
+        beforeEach(() => {
+            errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+        });
+        afterEach(() => errorSpy.mockRestore());
+
+        const renderFor = (image: AIImage) => {
+            dispatchedImages = [image];
+            return renderHook(() => useAppHandlers({ ...props, images: [image] }), {
+                wrapper: ({ children }: { children: React.ReactNode }) =>
+                    React.createElement(QueryClientProvider, { client: queryClient }, children),
+            }).result;
+        };
+        const deferWrite = () => {
+            let fail: (error: Error) => void = () => undefined;
+            let land: () => void = () => undefined;
+            mockUpdateImageMetadataFields.mockReturnValueOnce(
+                new Promise<void>((resolve, reject) => {
+                    land = resolve;
+                    fail = reject;
+                })
+            );
+            return { land: () => land(), fail: () => fail(new Error('database is locked')) };
+        };
+
+        it.each(edits)('puts the %s back and says it was not saved', async (_name, edit, message) => {
+            const write = deferWrite();
+            const result = renderFor(video);
+
+            let saving: Promise<void> = Promise.resolve();
+            act(() => {
+                saving = edit(result.current);
+            });
+            expect(dispatchedImages[0]).not.toEqual(video);
+            await act(async () => {
+                write.fail();
+                await saving;
+            });
+
+            // Strict: a leftover `undefined` would hide the value and source of the viewer's full record.
+            expect(dispatchedImages[0].metadata).toStrictEqual(video.metadata);
+            expect(dispatchedImages[0].originalMetadata).toBeUndefined();
+            expect(mockAddToast.mock.calls).toEqual([[message, 'error']]);
+            expect(mockRebuildFacetCacheIncremental).not.toHaveBeenCalled();
+            expect(countPendingImageFieldWritesForTests()).toBe(0);
+        });
+
+        it('keeps a favorite set while the edit was being saved', async () => {
+            const write = deferWrite();
+            const result = renderFor(mockImages[0]);
+
+            let saving: Promise<void> = Promise.resolve();
+            act(() => {
+                saving = result.current.handleUpdatePrompt('img1', 'A dog');
+            });
+            dispatchedImages = dispatchedImages.map((image) => ({ ...image, isFavorite: true }));
+            await act(async () => {
+                write.fail();
+                await saving;
+            });
+
+            expect(dispatchedImages[0].metadata.positivePrompt).toBe('A cat');
+            expect(dispatchedImages[0].isFavorite).toBe(true);
+        });
+
+        // Pasting parameters saves both prompts at once, before the screen updates in between.
+        it('keeps the other prompt, and what it was edited from, when one of two edits fails', async () => {
+            const prompt = deferWrite();
+            const negative = deferWrite();
+            const result = renderFor(mockImages[0]);
+
+            let saving: Promise<void>[] = [];
+            act(() => {
+                saving = [result.current.handleUpdatePrompt('img1', 'A dog'), result.current.handleUpdateNegativePrompt('img1', 'blurry')];
+            });
+            expect(dispatchedImages[0].metadata).toMatchObject({ positivePrompt: 'A dog', negativePrompt: 'blurry' });
+            await act(async () => {
+                prompt.fail();
+                negative.land();
+                await Promise.all(saving);
+            });
+
+            expect(dispatchedImages[0].metadata).toMatchObject({ positivePrompt: 'A cat', negativePrompt: 'blurry' });
+            expect(dispatchedImages[0].originalMetadata).toEqual(mockImages[0].metadata);
+        });
+
+        it('keeps a newer prompt when an older one fails late', async () => {
+            const older = deferWrite();
+            const newer = deferWrite();
+            const result = renderFor(mockImages[0]);
+
+            let saving: Promise<void>[] = [];
+            act(() => {
+                saving = [result.current.handleUpdatePrompt('img1', 'A dog'), result.current.handleUpdatePrompt('img1', 'A fox')];
+            });
+            await act(async () => {
+                newer.land();
+                older.fail();
+                await Promise.all(saving);
+            });
+
+            expect(dispatchedImages[0].metadata.positivePrompt).toBe('A fox');
+        });
+
+        it('returns to the image from before both when two edits fail', async () => {
+            const prompt = deferWrite();
+            const negative = deferWrite();
+            const result = renderFor(mockImages[0]);
+
+            let saving: Promise<void>[] = [];
+            act(() => {
+                saving = [result.current.handleUpdatePrompt('img1', 'A dog'), result.current.handleUpdateNegativePrompt('img1', 'blurry')];
+            });
+            await act(async () => {
+                prompt.fail();
+                negative.fail();
+                await Promise.all(saving);
+            });
+
+            expect(dispatchedImages[0]).toEqual(mockImages[0]);
+        });
+
+        it('keeps the original an earlier saved edit was made from', async () => {
+            const originalMetadata = { ...mockImages[0].metadata, positivePrompt: 'Original' };
+            mockUpdateImageMetadataFields.mockRejectedValueOnce(new Error('database is locked'));
+            const result = renderFor({ ...mockImages[0], originalMetadata });
+
+            await act(async () => result.current.handleUpdatePrompt('img1', 'A dog'));
+
+            expect(dispatchedImages[0].metadata.positivePrompt).toBe('A cat');
+            expect(dispatchedImages[0].originalMetadata).toBe(originalMetadata);
+        });
     });
 
     it('applies metadata edits to a directly opened asset outside the gallery', async () => {
@@ -738,6 +1007,204 @@ describe('useAppHandlers', () => {
         expect(mockSetImages).not.toHaveBeenCalled();
     });
 
+    // The screen must end up showing what the database holds, whatever overlaps a revert (#672).
+    describe('reverts that fail or overlap an edit', () => {
+        const original = { ...mockImages[0].metadata, positivePrompt: 'Original' };
+        const edited: AIImage = { ...mockImages[0], originalMetadata: original };
+        let stored: AIImage;
+        let errorSpy: ReturnType<typeof vi.spyOn>;
+
+        beforeEach(() => {
+            stored = edited;
+            mockGetImagesByIds.mockImplementation(async () => [stored]);
+            errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+        });
+        afterEach(() => errorSpy.mockRestore());
+
+        const renderEdited = () => {
+            dispatchedImages = [edited];
+            return renderHook(() => useAppHandlers({ ...props, images: [edited] }), {
+                wrapper: ({ children }: { children: React.ReactNode }) =>
+                    React.createElement(QueryClientProvider, { client: queryClient }, children),
+            }).result;
+        };
+        const defer = (write: ReturnType<typeof vi.fn>, metadata: AIImage['metadata']) => {
+            let land: () => void = () => undefined;
+            let fail: () => void = () => undefined;
+            write.mockReturnValueOnce(
+                new Promise<void>((resolve, reject) => {
+                    land = () => {
+                        stored = { ...stored, metadata };
+                        resolve();
+                    };
+                    fail = () => reject(new Error('database is locked'));
+                })
+            );
+            return { land: () => act(async () => land()), fail: () => act(async () => fail()) };
+        };
+
+        it('says so when the database refuses the revert, and changes nothing', async () => {
+            mockRevertImageMetadata.mockRejectedValueOnce(new Error('database is locked'));
+            const result = renderEdited();
+
+            await act(async () => result.current.handleRevertMetadata('img1'));
+
+            expect(mockAddToast.mock.calls).toEqual([['Failed to revert to the original', 'error']]);
+            expect(dispatchedImages).toEqual([edited]);
+            expect(mockRebuildFacetCacheIncremental).not.toHaveBeenCalled();
+        });
+
+        it('warns when the reverted image cannot be read back', async () => {
+            mockGetImagesByIds.mockRejectedValueOnce(new Error('database is locked'));
+            const result = renderEdited();
+
+            await act(async () => result.current.handleRevertMetadata('img1'));
+
+            expect(mockAddToast.mock.calls).toEqual([['Metadata reverted, but the image could not be refreshed.', 'warning']]);
+        });
+
+        it.each([
+            ['is saved', 'land', 'A dog'],
+            ['fails', 'fail', 'Original'],
+        ] as const)('shows what is stored when an edit made during the revert %s', async (_name, end, expected) => {
+            const revert = defer(mockRevertImageMetadata, original);
+            const edit = defer(mockUpdateImageMetadataFields, { ...original, positivePrompt: 'A dog' });
+            const result = renderEdited();
+
+            let running: Promise<void>[] = [];
+            act(() => {
+                running = [result.current.handleRevertMetadata('img1'), result.current.handleUpdatePrompt('img1', 'A dog')];
+            });
+            await revert.land();
+            await edit[end]();
+            await act(async () => {
+                await Promise.all(running);
+            });
+
+            expect(stored.metadata.positivePrompt).toBe(expected);
+            expect(dispatchedImages[0].metadata).toEqual(stored.metadata);
+            expect(dispatchedImages[0].originalMetadata).toEqual(original);
+        });
+
+        it('keeps an edit that is saved while the reverted image is being read back', async () => {
+            const revert = defer(mockRevertImageMetadata, original);
+            const edit = defer(mockUpdateImageMetadataFields, { ...original, positivePrompt: 'A dog' });
+            let finishRead: () => void = () => undefined;
+            mockGetImagesByIds.mockImplementationOnce(() => {
+                const read = [stored];
+                return new Promise((resolve) => (finishRead = () => resolve(read)));
+            });
+            const result = renderEdited();
+
+            let running: Promise<void>[] = [];
+            act(() => {
+                running = [result.current.handleRevertMetadata('img1')];
+            });
+            await revert.land();
+            act(() => {
+                running.push(result.current.handleUpdatePrompt('img1', 'A dog'));
+            });
+            await edit.land();
+            await act(async () => {
+                finishRead();
+                await Promise.all(running);
+            });
+
+            expect(dispatchedImages[0].metadata.positivePrompt).toBe('A dog');
+        });
+
+        it('keeps notes and flags changed while the revert was running', async () => {
+            const revert = defer(mockRevertImageMetadata, original);
+            const result = renderEdited();
+
+            let reverting: Promise<void> = Promise.resolve();
+            act(() => {
+                reverting = result.current.handleRevertMetadata('img1');
+            });
+            const changes = { notes: 'new note', isFavorite: true, isPinned: true, userMasked: true };
+            dispatchedImages = dispatchedImages.map((image) => ({ ...image, ...changes }));
+            await revert.land();
+            await act(async () => reverting);
+
+            expect(dispatchedImages[0]).toMatchObject({ ...changes, metadata: original });
+        });
+
+        // The gallery takes its rows from the query cache again whenever that changes, as a revert does.
+        it.each([
+            ['the saved note', () => Promise.resolve(), 'new note'],
+            ['the earlier note when the new one was refused', () => Promise.reject(new Error('database is locked')), 'old note'],
+        ])('keeps %s in the gallery cache', async (_name, saveNote, expected) => {
+            const noted = { ...edited, notes: 'old note' };
+            const queryKey = ['images', { scope: 'library' }];
+            queryClient.setQueryData(queryKey, { pages: [{ images: [noted] }], pageParams: [undefined] });
+            mockUpdateImageNotesCol.mockImplementationOnce(saveNote);
+            const { result } = renderHook(() => useAppHandlers({ ...props, images: [noted] }), {
+                wrapper: ({ children }: { children: React.ReactNode }) =>
+                    React.createElement(QueryClientProvider, { client: queryClient }, children),
+            });
+
+            await act(async () => result.current.handleUpdateNotes('img1', 'new note'));
+            await act(async () => result.current.handleRevertMetadata('img1'));
+
+            const cached = queryClient.getQueryData<{ pages: Array<{ images: AIImage[] }> }>(queryKey);
+            expect(cached?.pages[0].images[0].notes).toBe(expected);
+        });
+
+        it('keeps the saved prompt of another image in the gallery cache', async () => {
+            const other: AIImage = { ...mockImages[0], id: 'img2' };
+            const queryKey = ['images', { scope: 'library' }];
+            queryClient.setQueryData(queryKey, { pages: [{ images: [edited, other] }], pageParams: [undefined] });
+            const { result } = renderHook(() => useAppHandlers({ ...props, images: [edited, other] }), {
+                wrapper: ({ children }: { children: React.ReactNode }) =>
+                    React.createElement(QueryClientProvider, { client: queryClient }, children),
+            });
+
+            await act(async () => result.current.handleUpdatePrompt('img2', 'A dog'));
+            await act(async () => result.current.handleRevertMetadata('img1'));
+
+            const cached = queryClient.getQueryData<{ pages: Array<{ images: AIImage[] }> }>(queryKey);
+            expect(cached?.pages[0].images.map((image) => image.metadata.positivePrompt)).toEqual(['A cat', 'A dog']);
+        });
+
+        it.each([
+            ['while the first is still running', false],
+            ['while the first is read back', true],
+        ])('shows the original when a second revert starts %s and fails', async (_name, duringRead) => {
+            const first = defer(mockRevertImageMetadata, original);
+            const second = defer(mockRevertImageMetadata, original);
+            let finishRead: () => void = () => undefined;
+            if (duringRead) {
+                mockGetImagesByIds.mockImplementationOnce(() => new Promise((resolve) => (finishRead = () => resolve([stored]))));
+            }
+            const result = renderEdited();
+            const running: Promise<void>[] = [];
+            const revertAgain = () => act(() => void running.push(result.current.handleRevertMetadata('img1')));
+
+            revertAgain();
+            if (!duringRead) revertAgain();
+            await first.land();
+            if (duringRead) revertAgain();
+            await second.fail();
+            await act(async () => {
+                finishRead();
+                await Promise.all(running);
+            });
+
+            expect(dispatchedImages[0].metadata).toEqual(original);
+        });
+
+        it('leaves later edits alone once a revert is finished', async () => {
+            const result = renderEdited();
+            await act(async () => result.current.handleRevertMetadata('img1'));
+            mockGetImagesByIds.mockClear();
+
+            await act(async () => result.current.handleUpdatePrompt('img1', 'A fox'));
+
+            expect(mockGetImagesByIds).not.toHaveBeenCalled();
+            expect(dispatchedImages[0].metadata.positivePrompt).toBe('A fox');
+        });
+    });
+
     it('preserves stack data from current state when applying reverted metadata', async () => {
         const current: AIImage = { ...mockImages[0], stack: [{ ...mockImages[0], id: 'stack-child' }] };
         dispatchedImages = [current, { ...mockImages[0], id: 'other' }];
@@ -791,6 +1258,7 @@ describe('useAppHandlers', () => {
             expect(mockRestoreRemovedImages).not.toHaveBeenCalled();
             expect(mockDeleteRemovedImagesFromDisk).not.toHaveBeenCalled();
             expect(mockResolveExactDuplicateGroups).not.toHaveBeenCalled();
+            expect(mockToggleImageIntermediate).not.toHaveBeenCalled();
         };
 
         it.each([
@@ -800,6 +1268,7 @@ describe('useAppHandlers', () => {
             ['handleUpdateTool', (h: Handlers) => h.handleUpdateTool('img1', GeneratorTool.COMFYUI)],
             ['handleUpdateVideoGenerationMode', (h: Handlers) => h.handleUpdateVideoGenerationMode('img1', 'i2v')],
             ['handleUpdateNotes', (h: Handlers) => h.handleUpdateNotes('img1', 'a note')],
+            ['handleSetIntermediate', (h: Handlers) => h.handleSetIntermediate(['img1'], true)],
             ['handleRevertMetadata', (h: Handlers) => h.handleRevertMetadata('img1')],
         ])('%s refuses with a notice and edits nothing', async (_name, run) => {
             const { result } = renderHandlers();

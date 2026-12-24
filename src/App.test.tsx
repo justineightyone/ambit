@@ -72,6 +72,7 @@ type GlobalModalsProbe = {
     onExportConfirm: (name: string, folder: string) => void;
     onDeleteCollectionConfirm: () => void;
     onCollectionAction: (ids: string[], targetId: string, mode: 'add' | 'move', sourceId?: string) => Promise<void>;
+    collectionActionIds: string[] | null;
     onCloseExport: () => void;
     onSettingsSave: React.Dispatch<React.SetStateAction<AppSettings>>;
     onInvokeSync: () => void | Promise<void>;
@@ -135,6 +136,7 @@ type ViewerProbe = {
 
 type ContextMenuProbe = {
     onClose: () => void;
+    onAddToCollection: () => void;
     onMoveToCollection: () => void;
 };
 
@@ -165,6 +167,7 @@ const captured = vi.hoisted(() => ({
 
 const mocks = vi.hoisted(() => ({
     renderInvokeSurfaces: false,
+    imageViewerFades: false,
     inspectInvokeConnection: vi.fn(),
     applyInvokeConnection: vi.fn(),
     browseGallery: vi.fn(),
@@ -218,7 +221,7 @@ const mocks = vi.hoisted(() => ({
         onPersisted?.();
         return true;
     }),
-    moveImagesBetweenCollections: vi.fn().mockResolvedValue(undefined),
+    moveImagesBetweenCollections: vi.fn().mockResolvedValue(true),
     addImagesToCollection: vi.fn().mockResolvedValue(true),
     deleteCollection: vi.fn().mockResolvedValue(undefined),
     updateCollectionFilters: vi.fn().mockResolvedValue(undefined),
@@ -580,11 +583,25 @@ vi.mock('./components/ui/TitleBar', () => ({ TitleBar: () => <div data-testid="t
 vi.mock('./components/ui/DragOverlay', () => ({
     DragOverlay: ({ isVisible }: { isVisible: boolean }) => <div data-visible={isVisible} />,
 }));
-vi.mock('./features/viewer/components/ImageViewer', () => ({
-    ImageViewer: (props: ViewerProbe) => {
-        captured.viewer = props;
-        return <div data-testid="image-viewer" />;
-    },
+vi.mock('./features/viewer/components/ImageViewer', async () => {
+    const { motion } = await import('framer-motion');
+    return {
+        ImageViewer: (props: ViewerProbe) => {
+            captured.viewer = props;
+            if (!mocks.imageViewerFades) return <div data-testid="image-viewer" />;
+            return (
+                <motion.div
+                    data-testid="image-viewer"
+                    initial={false}
+                    animate={{ opacity: 1 }}
+                    exit={{ opacity: 0, transition: { duration: 0.01 } }}
+                />
+            );
+        },
+    };
+});
+vi.mock('./features/viewer/components/VideoViewer', () => ({
+    VideoViewer: ({ onClose }: { onClose: () => void }) => <button data-testid="video-viewer" onClick={onClose} />,
 }));
 
 const requireProbe = <T,>(value: T | null, name: string): T => {
@@ -597,6 +614,7 @@ describe('App orchestration', () => {
         settingsPersistenceCoordinator.reopenAdmission();
         vi.clearAllMocks();
         mocks.renderInvokeSurfaces = false;
+        mocks.imageViewerFades = false;
         mocks.applyInvokeConnection.mockReset();
         useInvokeOwnerScopeStore.getState().resetOwnerScopeState();
         useLibraryStore.setState(useLibraryStore.getInitialState(), true);
@@ -1833,6 +1851,62 @@ describe('App orchestration', () => {
         expect(mocks.addToast).not.toHaveBeenCalledWith(expect.stringContaining('from collection'), 'info');
     });
 
+    it.each([
+        { action: 'onAddToCollection' as const, selected: [] as string[], clicked: 'two', expected: ['two'] },
+        { action: 'onAddToCollection' as const, selected: ['one'], clicked: 'two', expected: ['two'] },
+        { action: 'onMoveToCollection' as const, selected: ['one'], clicked: 'two', expected: ['two'] },
+        { action: 'onAddToCollection' as const, selected: ['one', 'two'], clicked: 'two', expected: null },
+    ])(
+        '$action on "$clicked" with $selected selected acts on $expected (null = the selection)',
+        ({ action, selected, clicked, expected }) => {
+            mocks.filters = createDefaultFilters({ collectionId: 'collection-a' });
+            mocks.selectedIds = new Set(selected);
+            render(<App />);
+
+            act(() => requireProbe(captured.appLayout, 'AppLayout').handlers.setContextMenu({ x: 1, y: 2, imageId: clicked }));
+            act(() => requireProbe(captured.contextMenu, 'AppContextMenu')[action]());
+
+            const isMove = action === 'onMoveToCollection';
+            expect(mocks.modals.setAddToCollectionMode).toHaveBeenLastCalledWith(isMove ? 'move' : 'add');
+            expect(mocks.modals.setSourceCollectionId).toHaveBeenLastCalledWith(isMove ? 'collection-a' : null);
+            expect(mocks.modals.openModal).toHaveBeenCalledWith('addToCollection');
+            expect(requireProbe(captured.globalModals, 'GlobalModals').collectionActionIds).toEqual(expected);
+        }
+    );
+
+    it('acts on the selection again when the dialog is opened from the toolbar after a right-click', () => {
+        mocks.selectedIds = new Set(['one']);
+        render(<App />);
+
+        act(() => requireProbe(captured.appLayout, 'AppLayout').handlers.setContextMenu({ x: 1, y: 2, imageId: 'two' }));
+        act(() => requireProbe(captured.contextMenu, 'AppContextMenu').onAddToCollection());
+        act(() => requireProbe(captured.appLayout, 'AppLayout').handleOpenCollectionModal('add'));
+
+        expect(requireProbe(captured.globalModals, 'GlobalModals').collectionActionIds).toBeNull();
+    });
+
+    it('closes the collection dialog and deselects only the images that were added', async () => {
+        mocks.selectedIds = new Set(['one']);
+        render(<App />);
+        const clearCount = mocks.clearSelection.mock.calls.length;
+        const pick = (ids: string[]) =>
+            act(async () => requireProbe(captured.globalModals, 'GlobalModals').onCollectionAction(ids, 'target', 'add'));
+
+        mocks.addImagesToCollection.mockResolvedValueOnce(false);
+        await pick(['one']);
+        expect(mocks.modals.closeModal).toHaveBeenCalledWith('addToCollection');
+        expect(mocks.setSelectedIds).not.toHaveBeenCalled();
+
+        await pick(['one']);
+        // 'three' was selected while the add was still running, so it stays selected.
+        const updateSelection = mocks.setSelectedIds.mock.lastCall?.[0] as (prev: Set<string>) => Set<string>;
+        expect(updateSelection(new Set(['one', 'three']))).toEqual(new Set(['three']));
+        const updateLastSelected = mocks.setLastSelectedId.mock.lastCall?.[0] as (prev: string | null) => string | null;
+        expect(updateLastSelected('one')).toBeNull();
+        expect(updateLastSelected('three')).toBe('three');
+        expect(mocks.clearSelection).toHaveBeenCalledTimes(clearCount);
+    });
+
     it('routes committed navbar searches by view and opens syntax help', () => {
         render(<App />);
 
@@ -2198,6 +2272,23 @@ describe('App orchestration', () => {
         act(() => requireProbe(captured.appLayout, 'AppLayout').setSelectedImageIndex(0));
         await waitFor(() => expect(captured.viewer?.initiallyRevealed).toBe(false));
         expect(requireProbe(captured.viewer, 'ImageViewer').isMasked).toBe(true);
+    });
+
+    // #663: the video viewer's code loads on first use, while the image viewer fades out. That load must not cut the
+    // fade short, or both viewers stay open for good. This has to be the file's first video: its code loads only once.
+    it('closes the viewer after a step from an image to the first video', async () => {
+        mocks.imageViewerFades = true;
+        mocks.images = [image('one'), { ...image('clip'), mediaType: 'video' } as AIImage];
+        render(<App />);
+        act(() => requireProbe(captured.appLayout, 'AppLayout').setSelectedImageIndex(0));
+        await screen.findByTestId('image-viewer');
+
+        act(() => requireProbe(captured.viewer, 'ImageViewer').onNext());
+        const video = await screen.findByTestId('video-viewer');
+        await waitFor(() => expect(screen.queryByTestId('image-viewer')).toBeNull());
+
+        fireEvent.click(video);
+        await waitFor(() => expect(screen.queryByTestId('video-viewer')).toBeNull());
     });
 
     // #456: a card's position can be counted against a list other than the one the viewer opens
@@ -2863,8 +2954,10 @@ describe('App orchestration', () => {
         render(<App />);
         const layout = requireProbe(captured.appLayout, 'AppLayout');
 
+        // Nothing is selected, so there is nothing the dialog could add.
         act(() => layout.handleOpenCollectionModal());
-        expect(mocks.modals.setAddToCollectionMode).toHaveBeenCalledWith('add');
+        expect(mocks.modals.openModal).not.toHaveBeenCalledWith('addToCollection');
+        expect(mocks.addToast).toHaveBeenCalledWith('Select images first', 'info');
 
         act(() => layout.setExportIds(new Set()));
         requireProbe(captured.globalModals, 'GlobalModals').onExportConfirm('all', 'C:/out');

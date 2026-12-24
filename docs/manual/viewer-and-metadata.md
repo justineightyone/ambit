@@ -62,12 +62,14 @@ Use Metadata to inspect and edit catalog metadata. Prompt fields provide a forma
 The Positive Prompt section can show:
 
 - the current saved prompt
-- an Original toggle when Ambit has the imported prompt and the saved prompt differs
+- a Current/Original switch at the bottom of the prompt box when Ambit has the imported prompt and the saved prompt differs
 - Copy for the displayed prompt
 - AI Prompt Recovery when local AI features are enabled
 - Revert when local metadata edits can be restored to the imported original
 
 The Negative Prompt field supports viewing and editing negative prompt data.
+
+An "Edited" label beside a field's title marks a value you changed in Ambit.
 
 The Color Palette section under Details shows extracted colors when Ambit can derive them from the image. Select a swatch to copy its color value.
 
@@ -104,6 +106,8 @@ Image Kind offers Automatic, Generated, Photo, and Other. Automatic follows Ambi
 
 Positive Prompt and Negative Prompt fields save local prompt corrections to Ambit's catalog on blur. Unchanged fields do not create overrides. Imported original prompts remain available for read-only inspection.
 
+Your edits to prompts, model and generator stay when Ambit refreshes metadata, rescans a folder or syncs with InvokeAI, also when the file itself has changed. Revert then restores what Ambit last read from the file.
+
 Notes stores local notes for the image and saves changed text on blur.
 
 These edits update Ambit's catalog. They do not rewrite the original image file or change the original generator workflow.
@@ -116,8 +120,10 @@ Use Workflow to inspect workflow JSON as a node graph when Ambit can parse one.
 The Workflow tab can:
 
 - lazy-load workflow data from file headers if the catalog does not already have it
-- show Full Node Graph with a node count
+- show a small picture of a ComfyUI workflow; click it to open the [graph](#workflow-graph)
+- show the nodes with a count, such as **18 nodes ran · 22 in the workflow**: the list can hold only the nodes that ran, while the graph shows the whole saved workflow. Point at the count to see where the list comes from
 - search nodes by title or type
+- show only the nodes that made this image, with **Branch** in the search field
 - expand nodes to inspect simple input values
 - Copy workflow JSON
 - Download workflow JSON to a file
@@ -126,7 +132,7 @@ Some images have no recorded workflow. Some workflow data is valid JSON but not 
 
 ### Workflow Graph
 
-For a ComfyUI image or video, the **Graph** button in the Workflow tab opens the saved workflow as a full-screen node graph, drawn the way ComfyUI lays it out. The graph only shows the workflow; it never changes it. When Ambit can't draw a graph, because the file has no ComfyUI workflow or the tool isn't ComfyUI, the button stays disabled and its tooltip says why. **Back to image** or `Esc` returns to the viewer.
+For a ComfyUI image or video, the small picture at the top of the Workflow tab (**Open graph**) opens the saved workflow as a full-screen node graph, drawn the way ComfyUI lays it out. The graph only shows the workflow; it never changes it. There is no picture when the file has no ComfyUI workflow or comes from another tool. When a ComfyUI file has a workflow that Ambit can't draw, a line says so instead. **Back to image** or `Esc` returns to the viewer.
 
 The graph opens where the file saved its nodes. A file with no saved positions, such as one that only carries an API prompt, is laid out by Ambit from left to right; the top bar reads **ComfyUI API prompt** and the hint "Laid out by Ambit" says so. The right of the top bar also counts the level's nodes and wires. A very large workflow shows **Partly shown** when Ambit draws only part of it.
 
@@ -134,14 +140,14 @@ Moving around:
 
 - Drag the empty space to pan, and use the mouse wheel to zoom around the pointer.
 - **Fit** (`F`) shows the whole level. The **−** and **+** buttons, or the `-` and `+` keys, zoom out and in.
-- Zoomed far out, only the coloured group pills show, each with its node count. Closer in, the node titles appear, and close up every setting shows. Click a group's title pill to zoom to that group. The pill sits just above the group's top-left edge, so it never covers one of the group's nodes; where another group sits right above, the pill goes into its group's top-left corner instead.
-- **As saved** shows the file's own layout. **Tidy** lets Ambit lay the nodes out again, left to right.
+- Zoomed far out, only the coloured group pills show, each with its node count. Closer in, the node titles appear, and close up every setting shows. Click a group's title pill to zoom to that group. The pill sits just above the group's top-left edge, so it never covers one of the group's nodes; where another group sits right above, the pill goes into its group's top-left corner instead. Zoomed out, where two pills would overlap, only the bigger group's shows.
+- **As saved** shows the file's own layout. **Tidy** lets Ambit lay the nodes out again, left to right, in straight columns that all start on the same top line.
 
 Reading nodes:
 
 - Click a node to open its side panel. The view glides to centre the node and keeps your zoom; zoomed out, at the node titles or further, the click instead flies to the node and zooms in to 100 %. Going to a node from the search, the side panel or the picture centres it, and zooms to 100 % if its text is still faded; the zoom and the move happen together. The panel shows the node's settings, **Inputs from** (where each input comes from), **Outputs to** (where each output goes), and its raw JSON with **Copy**. Click a row under Inputs from or Outputs to to go to that node.
 - While a node is picked, the graph fades everything that is not wired straight to it: the node, the nodes wired to it and its wires stay in full (its wires drawn wider), and the other nodes, wires and groups fade back. A folded group that hides one of those nodes stays in full. This holds at every zoom. While the search shows its matches, the search's fading applies instead.
-- Bypassed and muted nodes are marked as in ComfyUI. A note node shows its text.
+- Bypassed and muted nodes are marked as in ComfyUI. A note node shows its text; a markdown note shows its headings, lists, tables and struck text, with links and pictures left out.
 - Each node and each group has a fold button. Folding a group shrinks it to one box, and its wires join at the box.
 - `/` opens the search, **Find a node or value**. It matches node titles, node types and setting values. The matching nodes light up, and the Up and Down arrows and Enter pick one from the list.
 - A subgraph node has a row under its body, **Open subgraph · N nodes inside** (and its side panel an **Open** button beside Fold and Close), which shows the subgraph as its own level. Zoomed out, the row shows as a green band along the bottom of the node. The path in the top bar starts with the image's file name (file name › subgraph name); click a step to go back up. Each level keeps its folds, layout and view while the graph stays open.

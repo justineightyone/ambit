@@ -510,6 +510,25 @@ describe('VideoViewer', () => {
         expect(view.props.onUpdateModel).not.toHaveBeenCalled();
     });
 
+    // A refused prompt edit is put back seconds later, when the user may be typing in the next field (#498).
+    it('keeps unsaved text when the saved value of that or another prompt changes', () => {
+        mocks.settings.viewerPreferredTab = 'metadata';
+        const edited = { ...video, metadata: { ...video.metadata, positivePrompt: 'edited prompt' } };
+        const view = setup(false, edited);
+        fireEvent.change(screen.getByLabelText('Negative prompt'), { target: { value: 'half-typed negative' } });
+
+        view.rerender(
+            <VideoViewer {...view.props} video={{ ...edited, metadata: { ...video.metadata, positivePrompt: 'saved prompt' } }} />
+        );
+
+        expect((screen.getByLabelText('Positive prompt') as HTMLTextAreaElement).value).toBe('saved prompt');
+        expect((screen.getByLabelText('Negative prompt') as HTMLTextAreaElement).value).toBe('half-typed negative');
+
+        fireEvent.change(screen.getByLabelText('Positive prompt'), { target: { value: 'newer text' } });
+        view.rerender(<VideoViewer {...view.props} video={{ ...video, ...edited }} />);
+        expect((screen.getByLabelText('Positive prompt') as HTMLTextAreaElement).value).toBe('newer text');
+    });
+
     it('shows video evidence and exposes explicit metadata overrides', async () => {
         const { props } = setup(false, {
             metadata: {
@@ -571,6 +590,39 @@ describe('VideoViewer', () => {
         expect(props.onRevertMetadata).toHaveBeenCalledWith(video.id);
     });
 
+    it('labels the fields the user changed and leaves the other source badges alone', () => {
+        const { rerender, props } = setup();
+        fireEvent.click(screen.getByRole('tab', { name: 'Metadata' }));
+        expect(screen.queryByRole('button', { name: /: Edited$/ })).toBeNull();
+
+        rerender(
+            <VideoViewer
+                {...props}
+                video={{
+                    ...video,
+                    metadata: {
+                        ...video.metadata,
+                        fieldSources: {
+                            positivePrompt: 'user_override',
+                            negativePrompt: 'user_override',
+                            generationMode: 'embedded',
+                            tool: 'user_override',
+                            model: 'user_override',
+                        },
+                    },
+                }}
+            />
+        );
+
+        expect(screen.getAllByRole('button', { name: /: Edited$/ }).map((label) => label.getAttribute('aria-label'))).toEqual([
+            'Positive prompt: Edited',
+            'Negative prompt: Edited',
+            'Generator software: Edited',
+            'Model: Edited',
+        ]);
+        expect(screen.getByRole('button', { name: 'Source: embedded metadata' })).toBeTruthy();
+    });
+
     it('shows the revert action only while user overrides exist', () => {
         const { rerender, props } = setup();
         fireEvent.click(screen.getByRole('tab', { name: 'Metadata' }));
@@ -589,6 +641,32 @@ describe('VideoViewer', () => {
             />
         );
         expect(screen.getByRole('button', { name: 'Revert user overrides' })).toBeTruthy();
+    });
+
+    // The gallery row does not say that the video was edited; only the full record read on opening does (#676).
+    it('stops showing an edit made before the viewer opened once it is reverted', async () => {
+        const edited: VideoAsset = {
+            ...video,
+            metadata: {
+                ...video.metadata,
+                overrideModel: 'edited.safetensors',
+                fieldSources: { overrideModel: 'user_override' },
+            },
+        };
+        const row: VideoAsset = { ...video, metadata: { ...video.metadata, fieldSources: undefined } };
+        mocks.getImageWithFullMetadata.mockResolvedValue(edited);
+        const { props } = setup(false, row);
+        fireEvent.click(screen.getByRole('tab', { name: 'Metadata' }));
+        const revert = await screen.findByRole('button', { name: 'Revert user overrides' });
+        expect(screen.getAllByText('edited').length).toBeGreaterThan(0);
+
+        vi.mocked(props.onRevertMetadata!).mockImplementation(async () => {
+            mocks.getImageWithFullMetadata.mockResolvedValue(video);
+        });
+        fireEvent.click(revert);
+
+        await waitFor(() => expect(screen.queryByRole('button', { name: 'Revert user overrides' })).toBeNull());
+        expect(screen.queryByText('edited')).toBeNull();
     });
 
     it('loads persisted collection membership when the viewer opens', async () => {
@@ -680,6 +758,115 @@ describe('VideoViewer', () => {
 
         fireEvent.keyDown(closeButton, { key: 'Escape' });
         expect(props.onClose).toHaveBeenCalledOnce();
+    });
+
+    // #668: Enter pressed the card behind the viewer and opened its item again.
+    it.each([
+        ['a video', false],
+        ['a hidden video', true],
+    ])('takes the focus from the gallery card for %s and gives it back on close', (_state, isMasked) => {
+        const card = document.createElement('button');
+        document.body.appendChild(card);
+        card.focus();
+        const { unmount } = setup(isMasked);
+
+        expect(document.activeElement).toBe(screen.getByRole('dialog'));
+        const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+        card.dispatchEvent(enter);
+        expect(enter.defaultPrevented).toBe(true);
+
+        unmount();
+        expect(document.activeElement).toBe(card);
+        card.remove();
+    });
+
+    // The viewer opened from Maintenance fills only the workspace, so the sidebar beside it stays usable.
+    it('leaves the keys to a focused button beside the viewer', () => {
+        const { props } = setup();
+        const beside = document.createElement('button');
+        document.body.appendChild(beside);
+        vi.spyOn(screen.getByRole('dialog'), 'getBoundingClientRect').mockReturnValue(new DOMRect(200, 0, 800, 600));
+        vi.spyOn(beside, 'getBoundingClientRect').mockReturnValue(new DOMRect(20, 100, 100, 20));
+
+        const space = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true });
+        beside.dispatchEvent(space);
+        expect(space.defaultPrevented).toBe(false);
+        fireEvent.keyDown(beside, { key: 'ArrowRight' });
+        expect(props.onNext).not.toHaveBeenCalled();
+        beside.remove();
+    });
+
+    // A card behind the viewer can still get the focus by Tab. A Space it receives would open its image again.
+    describe('with the focus on a button outside the viewer', () => {
+        const focusOutsideButton = (container?: { name: string; value: string }) => {
+            const parent = document.createElement('div');
+            if (container) parent.setAttribute(container.name, container.value);
+            const button = document.createElement('button');
+            parent.appendChild(button);
+            document.body.appendChild(parent);
+            button.focus();
+            return { button, remove: () => parent.remove() };
+        };
+        const pressSpace = (target: Element) => {
+            const event = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true });
+            target.dispatchEvent(event);
+            return event;
+        };
+
+        it('plays, seeks and navigates instead of leaving the keys to the gallery card', async () => {
+            const { props } = setup();
+            const player = await waitFor(() => {
+                const element = document.querySelector('video') as HTMLVideoElement | null;
+                expect(element).not.toBeNull();
+                return element as HTMLVideoElement;
+            });
+            const play = vi.spyOn(player, 'play').mockResolvedValue(undefined);
+            Object.defineProperty(player, 'paused', { configurable: true, value: true });
+            Object.defineProperty(player, 'duration', { configurable: true, value: 60 });
+            player.currentTime = 30;
+            const card = focusOutsideButton();
+
+            expect(pressSpace(card.button).defaultPrevented).toBe(true);
+            expect(play).toHaveBeenCalledOnce();
+            fireEvent.keyDown(card.button, { key: 'l' });
+            expect(player.currentTime).toBe(40);
+            fireEvent.keyDown(card.button, { key: 'ArrowLeft' });
+            fireEvent.keyDown(card.button, { key: 'ArrowRight' });
+            expect(props.onPrev).toHaveBeenCalledOnce();
+            expect(props.onNext).toHaveBeenCalledOnce();
+            card.remove();
+        });
+
+        it.each([
+            ['is hidden behind the privacy gate', true, {}],
+            ['is missing its file', false, { isMissing: true }],
+        ])('keeps Space from the gallery card when the video %s', (_state, isMasked, overrides) => {
+            setup(isMasked, overrides);
+            expect(document.querySelector('video')).toBeNull();
+            const card = focusOutsideButton();
+            expect(pressSpace(card.button).defaultPrevented).toBe(true);
+            card.remove();
+        });
+
+        it.each([
+            ['the activity dock', { name: 'data-activity-dock', value: '' }],
+            ['a toast', { name: 'data-toasts', value: '' }],
+            ['a dialog above the viewer', { name: 'role', value: 'dialog' }],
+        ])('leaves the keys to a button on %s', async (_place, container) => {
+            const { props } = setup();
+            const player = await waitFor(() => {
+                const element = document.querySelector('video') as HTMLVideoElement | null;
+                expect(element).not.toBeNull();
+                return element as HTMLVideoElement;
+            });
+            const play = vi.spyOn(player, 'play').mockResolvedValue(undefined);
+            const front = focusOutsideButton(container);
+            expect(pressSpace(front.button).defaultPrevented).toBe(false);
+            fireEvent.keyDown(front.button, { key: 'ArrowRight' });
+            expect(play).not.toHaveBeenCalled();
+            expect(props.onNext).not.toHaveBeenCalled();
+            front.remove();
+        });
     });
 
     it('leaves playback, seeking and navigation keys to the workflow graph while it is open', async () => {

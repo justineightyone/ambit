@@ -140,6 +140,108 @@ describe('scoped image writes over SQLite', () => {
         expect(value(read, OUT_OF_SCOPE)).toEqual(before);
     });
 
+    it('adds the workflow or its hint to the stored metadata', async () => {
+        const readMetadata = () => JSON.parse(value('metadata_json', IN_SCOPE) as string) as Record<string, unknown>;
+
+        await imageRepo.updateImageWorkflow(IN_SCOPE, '{"nodes":[]}');
+        expect(readMetadata()).toEqual({ seed: 1, workflowJson: '{"nodes":[]}', hasWorkflowHint: true });
+
+        await imageRepo.updateImageWorkflowHint(IN_SCOPE, false);
+        expect(readMetadata()).toEqual({ seed: 1, workflowJson: '{"nodes":[]}', hasWorkflowHint: false });
+
+        db.prepare('UPDATE images SET metadata_json = NULL WHERE id = ?').run(IN_SCOPE);
+        await imageRepo.updateImageWorkflowHint(IN_SCOPE, true);
+        expect(readMetadata()).toEqual({ hasWorkflowHint: true });
+    });
+
+    // A revert leaves no metadata when the original was never stored; the mark was then lost without an error (#696).
+    it('marks an image without metadata as intermediate and back', async () => {
+        const readMetadata = () => JSON.parse(value('metadata_json', IN_SCOPE) as string) as Record<string, unknown>;
+        // Without its source, the next metadata refresh replaces the choice with what the file says (#699).
+        const fieldSources = { isIntermediate: 'user_override' };
+        db.prepare('UPDATE images SET original_parsed_json = NULL WHERE id = ?').run(IN_SCOPE);
+        await imageRepo.revertImageMetadata(IN_SCOPE);
+        expect(value('metadata_json', IN_SCOPE)).toBeNull();
+
+        await imageRepo.toggleImageIntermediate(IN_SCOPE, true);
+        expect(readMetadata()).toEqual({ isIntermediate: 1, fieldSources });
+
+        await imageRepo.toggleImageIntermediate(IN_SCOPE, false);
+        expect(readMetadata()).toEqual({ isIntermediate: 0, fieldSources });
+
+        // An earlier edit keeps its own source.
+        await imageRepo.updateImageMetadataFields(IN_SCOPE, { positivePrompt: 'a red fox' });
+        await imageRepo.toggleImageIntermediate(IN_SCOPE, true);
+        expect(readMetadata()).toEqual({
+            isIntermediate: 1,
+            positivePrompt: 'a red fox',
+            fieldSources: { ...fieldSources, positivePrompt: 'user_override' },
+        });
+    });
+
+    // The Workflow tab looks for a missing workflow by itself, so its write can meet an edit the user saves (#692).
+    it.each([
+        { name: 'workflow', write: () => imageRepo.updateImageWorkflow(IN_SCOPE, '{"nodes":[]}') },
+        { name: 'workflow hint', write: () => imageRepo.updateImageWorkflowHint(IN_SCOPE, false) },
+    ])('keeps a metadata edit saved while the $name is written', async ({ write }) => {
+        await Promise.all([write(), imageRepo.updateImageMetadataFields(IN_SCOPE, { positivePrompt: 'a red fox' })]);
+
+        const metadata = JSON.parse(value('metadata_json', IN_SCOPE) as string) as Record<string, unknown>;
+        expect(metadata).toMatchObject({ positivePrompt: 'a red fox', fieldSources: { positivePrompt: 'user_override' } });
+        expect(metadata).toHaveProperty('hasWorkflowHint');
+    });
+
+    // Each of these edits was lost from v0.11.0 to v0.17.0: the statement named the new value twice but got it once,
+    // so the id was left unbound and no row matched. Only running the statement shows that.
+    describe.each(['image', 'video'])('a metadata edit of a stored %s', (mediaType) => {
+        const readMetadata = () => JSON.parse(value('metadata_json', IN_SCOPE) as string) as Record<string, unknown>;
+
+        beforeEach(() => {
+            db.prepare('UPDATE images SET media_type = ? WHERE id = ?').run(mediaType, IN_SCOPE);
+        });
+
+        it.each([
+            { updates: { positivePrompt: 'a red fox' }, columns: { positive_prompt: 'a red fox' }, sources: ['positivePrompt'] },
+            { updates: { negativePrompt: 'blurry' }, columns: { negative_prompt: 'blurry' }, sources: ['negativePrompt'] },
+            { updates: { tool: 'ComfyUI' }, columns: { tool: 'ComfyUI' }, sources: ['tool'] },
+            {
+                updates: { overrideModel: 'model-b' },
+                columns: { resolved_model_name: 'model-b' },
+                sources: ['overrideModel', 'model'],
+            },
+            {
+                updates: { generationMode: 'image_to_video', generationType: 'image_to_video' },
+                columns: { generation_type: 'image_to_video' },
+                sources: ['generationMode', 'generationType'],
+            },
+            {
+                updates: { positivePrompt: 'a red fox', loras: ['detail'], negativePrompt: '', seed: 42 },
+                columns: { positive_prompt: 'a red fox', negative_prompt: null, seed: 42 },
+                sources: ['positivePrompt', 'negativePrompt'],
+            },
+        ])('saves $updates', async ({ updates, columns, sources }) => {
+            await imageRepo.updateImageMetadataFields(IN_SCOPE, updates);
+
+            const fieldSources = Object.fromEntries(sources.map((field) => [field, 'user_override']));
+            // Without its mark, the next metadata refresh replaces the edit with what the file says (#686).
+            expect(readMetadata()).toEqual({ seed: 1, ...updates, fieldSources });
+            for (const [column, expected] of Object.entries(columns)) expect(value(column, IN_SCOPE)).toBe(expected);
+            expect(value('metadata_json', 'C:/library/8.png')).toBe('{"seed":1}');
+        });
+
+        it('stores the first edit of a row that has no metadata yet', async () => {
+            db.prepare('UPDATE images SET metadata_json = NULL WHERE id = ?').run(IN_SCOPE);
+
+            await imageRepo.updateImageMetadataFields(IN_SCOPE, { positivePrompt: 'a red fox' });
+
+            expect(readMetadata()).toEqual({ positivePrompt: 'a red fox', fieldSources: { positivePrompt: 'user_override' } });
+        });
+
+        it('refuses an edit of an image outside the library scope', async () => {
+            await expect(imageRepo.updateImageMetadataFields(OUT_OF_SCOPE, { positivePrompt: 'a red fox' })).rejects.toThrow('not found');
+        });
+    });
+
     it('pruneBrokenThumbnails clears missing thumbnails reading only those rows, within scope', async () => {
         db.prepare("UPDATE images SET thumbnail_path = NULL WHERE id != ? AND id != 'C:/library/8.png'").run(IN_SCOPE);
         db.prepare("UPDATE images SET thumbnail_path = 'C:/appdata/.thumbnails/hidden.webp' WHERE id = ?").run(OUT_OF_SCOPE);

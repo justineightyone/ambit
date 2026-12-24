@@ -522,7 +522,7 @@ describe('imageRepo batch removal', () => {
         const { updateImageMetadataFields } = await import('../imageRepo');
         await updateImageMetadataFields('C:/images/zero.png', { seed: 0 });
 
-        expect(db.execute).toHaveBeenCalledWith(expect.stringContaining(', seed = ?'), [0, 0, 'C:/images/zero.png']);
+        expect(db.execute).toHaveBeenCalledWith(expect.stringContaining(', seed = $2'), [0, 0, 'C:/images/zero.png']);
     });
 
     it('keeps the lightweight video generation mode synchronized with overrides', async () => {
@@ -538,7 +538,7 @@ describe('imageRepo batch removal', () => {
             generationType: 'guided_video',
         });
 
-        expect(db.execute).toHaveBeenCalledWith(expect.stringContaining(', generation_type = ?'), [
+        expect(db.execute).toHaveBeenCalledWith(expect.stringContaining(', generation_type = $3'), [
             'guided_video',
             'guided_video',
             'guided_video',
@@ -1082,12 +1082,12 @@ describe('imageRepo batch removal', () => {
         });
 
         const [sql, params] = db.execute.mock.calls[0] as [string, unknown[]];
-        expect(sql).toContain("json_set(metadata_json, '$.loras', json(?))");
+        expect(sql).toContain("json_set(COALESCE(metadata_json, '{}'), '$.loras', json($1))");
         expect(sql).toContain("'$.fieldSources.tool', 'user_override'");
-        expect(sql).toContain(', tool = ?');
-        expect(sql).toContain(', positive_prompt = ?');
-        expect(sql).toContain(', negative_prompt = ?');
-        expect(sql).toContain(', resolved_model_name = ?');
+        expect(sql).toContain(', tool = $6');
+        expect(sql).toContain(', positive_prompt = $7');
+        expect(sql).toContain(', negative_prompt = $8');
+        expect(sql).toContain(', resolved_model_name = $9');
         expect(params).toEqual([
             JSON.stringify(['detail']),
             GeneratorTool.COMFYUI,
@@ -1115,60 +1115,13 @@ describe('imageRepo batch removal', () => {
         expect(db.execute).toHaveBeenCalledWith(expect.stringContaining('SET metadata_json = NULL'), ['C:/images/no-original.png']);
     });
 
-    it('updates workflow JSON while preserving existing metadata fields', async () => {
-        const db = {
-            select: vi.fn(async () => [{ metadata_json: JSON.stringify({ model: 'Checkpoint' }) }]),
-            execute: vi.fn(),
-        };
-        getDbMock.mockResolvedValue(db);
+    // What these writes store is covered in scopedImageWrites.integration.test.ts, which runs the SQL.
+    it('rejects hidden workflow targets', async () => {
+        getDbMock.mockResolvedValue({ execute: vi.fn(async () => ({ rowsAffected: 0 })) });
 
         const { updateImageWorkflow, updateImageWorkflowHint } = await import('../imageRepo');
-        await updateImageWorkflow('C:/images/workflow.png', '{"nodes":[]}');
-        await updateImageWorkflowHint('C:/images/workflow.png', false);
-
-        const firstMetadata = JSON.parse((db.execute.mock.calls[0] as [string, unknown[]])[1][0] as string);
-        const secondMetadata = JSON.parse((db.execute.mock.calls[1] as [string, unknown[]])[1][0] as string);
-        expect(firstMetadata).toEqual({
-            model: 'Checkpoint',
-            workflowJson: '{"nodes":[]}',
-            hasWorkflowHint: true,
-        });
-        expect(secondMetadata).toEqual({
-            model: 'Checkpoint',
-            hasWorkflowHint: false,
-        });
-    });
-
-    it('rejects hidden workflow targets and skips malformed metadata JSON', async () => {
-        vi.spyOn(console, 'error').mockImplementation(() => undefined);
-        const db = {
-            select: vi
-                .fn()
-                .mockResolvedValueOnce([])
-                .mockResolvedValueOnce([{ metadata_json: '{bad json' }])
-                .mockResolvedValueOnce([])
-                .mockResolvedValueOnce([{ metadata_json: '{bad json' }]),
-            execute: vi.fn(),
-        };
-        getDbMock.mockResolvedValue(db);
-
-        const { updateImageWorkflow, updateImageWorkflowHint } = await import('../imageRepo');
-        await expect(updateImageWorkflow('C:/images/missing-workflow.png', '{"nodes":[]}')).rejects.toThrow('asset was not found');
-        await updateImageWorkflow('C:/images/bad-workflow.png', '{"nodes":[]}');
-        await expect(updateImageWorkflowHint('C:/images/missing-hint.png', true)).rejects.toThrow('asset was not found');
-        await updateImageWorkflowHint('C:/images/bad-hint.png', false);
-
-        expect(db.execute).not.toHaveBeenCalled();
-        expect(console.error).toHaveBeenCalledWith(
-            '[DB] Failed to parse workflow metadata for image',
-            'C:/images/bad-workflow.png',
-            expect.any(SyntaxError)
-        );
-        expect(console.error).toHaveBeenCalledWith(
-            '[DB] Failed to parse workflow hint metadata for image',
-            'C:/images/bad-hint.png',
-            expect.any(SyntaxError)
-        );
+        await expect(updateImageWorkflow('C:/images/missing-workflow.png', '{"nodes":[]}')).rejects.toThrow('not found');
+        await expect(updateImageWorkflowHint('C:/images/missing-hint.png', true)).rejects.toThrow('not found');
     });
 
     it('retries thumbnail path updates once when SQLite is briefly locked', async () => {
@@ -1360,7 +1313,7 @@ describe('imageRepo batch removal', () => {
             )
         ).toBe(true);
         expect(sqlCalls).toContain(
-            "UPDATE images SET metadata_json = json_set(metadata_json, '$.isIntermediate', $1) WHERE id = $2 AND EXISTS (SELECT 1 FROM scoped_images AS scoped WHERE scoped.id = images.id)"
+            "UPDATE images SET metadata_json = json_set(COALESCE(metadata_json, '{}'), '$.isIntermediate', $1, '$.fieldSources.isIntermediate', 'user_override') WHERE id = $2 AND EXISTS (SELECT 1 FROM scoped_images AS scoped WHERE scoped.id = images.id)"
         );
         expect(sqlCalls).toContain(
             'UPDATE images SET is_favorite = $1 WHERE id = $2 AND EXISTS (SELECT 1 FROM scoped_images AS scoped WHERE scoped.id = images.id)'
@@ -1520,6 +1473,63 @@ describe('imageRepo batch removal', () => {
         expect(image?.metadata.positivePrompt).toBe('rescanned prompt');
         expect(scanImageNativeMock).toHaveBeenCalledWith('C:/images/a1111.png', '', true, true);
         expect(db.execute).not.toHaveBeenCalled();
+    });
+
+    // An image opened through a reference link shows this record as it is (#692).
+    it('keeps the edited fields when it recovers A1111 metadata from the file', async () => {
+        const fieldSources = {
+            positivePrompt: 'user_override',
+            negativePrompt: 'user_override',
+            overrideModel: 'user_override',
+            model: 'user_override',
+            isIntermediate: 'user_override',
+        };
+        const db = {
+            select: vi.fn(async () => [
+                {
+                    id: 'C:/images/a1111.png',
+                    path: 'C:/images/a1111.png',
+                    metadata_json: JSON.stringify({
+                        ...liveImportMetadata,
+                        tool: GeneratorTool.AUTOMATIC1111,
+                        rawParameters: undefined,
+                        positivePrompt: 'edited prompt',
+                        negativePrompt: '',
+                        model: 'stored model',
+                        overrideModel: 'edited model',
+                        isIntermediate: 1,
+                        fieldSources,
+                    }),
+                },
+            ]),
+            execute: vi.fn(),
+        };
+        getDbMock.mockResolvedValue(db);
+        scanImageNativeMock.mockResolvedValueOnce({
+            metadata: {
+                rawParameters: 'prompt\nSteps: 20',
+                positivePrompt: 'file prompt',
+                negativePrompt: 'file negative',
+                model: 'file model',
+                sampler: 'file sampler',
+                isIntermediate: false,
+            },
+        });
+
+        const { getImageWithFullMetadata } = await import('../imageRepo');
+        const image = await getImageWithFullMetadata('C:/images/a1111.png');
+
+        expect(image?.metadata).toMatchObject({
+            isIntermediate: 1,
+            positivePrompt: 'edited prompt',
+            negativePrompt: '',
+            model: 'stored model',
+            overrideModel: 'edited model',
+            fieldSources,
+            // Not edited, so the file's value is the better one.
+            sampler: 'file sampler',
+            rawParameters: 'prompt\nSteps: 20',
+        });
     });
 
     it('returns null for missing full-metadata reads and maps removed image lookups in chunks', async () => {
@@ -1908,7 +1918,7 @@ describe('imageRepo batch removal', () => {
         await expect(getAllImages(undefined, 0, false, false, false)).resolves.toHaveLength(1);
         await expect(getImageWithFullMetadata('C:/images/a1111.png')).resolves.toBeTruthy();
 
-        expect(db.execute).toHaveBeenCalledWith(expect.stringContaining('resolved_model_name = ?'), [
+        expect(db.execute).toHaveBeenCalledWith(expect.stringContaining('resolved_model_name = $2'), [
             'override',
             'override',
             'C:/images/a.png',
@@ -2106,7 +2116,7 @@ describe('imageRepo batch removal', () => {
             [1, 'C:/a.png']
         );
         expect(db.execute).toHaveBeenCalledWith(
-            "UPDATE images SET metadata_json = json_set(metadata_json, '$.isIntermediate', $1) WHERE id = $2 AND EXISTS (SELECT 1 FROM scoped_images AS scoped WHERE scoped.id = images.id)",
+            "UPDATE images SET metadata_json = json_set(COALESCE(metadata_json, '{}'), '$.isIntermediate', $1, '$.fieldSources.isIntermediate', 'user_override') WHERE id = $2 AND EXISTS (SELECT 1 FROM scoped_images AS scoped WHERE scoped.id = images.id)",
             [0, 'C:/a.png']
         );
         expect(db.execute).toHaveBeenCalledWith(
@@ -2450,7 +2460,7 @@ describe('imageRepo batch removal', () => {
         await expect(getImageWithFullMetadata('C:/read.png')).resolves.toBeTruthy();
         await expect(getImageWithFullMetadata('C:/a1111.png')).resolves.toBeTruthy();
 
-        expect(db.execute).toHaveBeenCalledWith(expect.stringContaining('positive_prompt = ?'), [
+        expect(db.execute).toHaveBeenCalledWith(expect.stringContaining('positive_prompt = $6'), [
             null,
             'snake',
             null,

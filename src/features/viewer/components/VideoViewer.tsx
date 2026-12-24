@@ -21,6 +21,7 @@ import { MetadataField } from './metadata/MetadataField';
 import { MetadataParameterList } from './metadata/MetadataParameterList';
 import { ResourcesSection } from './metadata/ResourcesSection';
 import { getModelPresentation } from './metadata/modelPresentation';
+import { useViewerFocus } from '../hooks/useViewerFocus';
 import { useViewerKeyboard } from '../hooks/useViewerKeyboard';
 import { MetadataGeneratorField } from './metadata/MetadataGeneratorField';
 import { MetadataModelField } from './metadata/MetadataModelField';
@@ -54,7 +55,8 @@ interface VideoViewerProps {
     onUpdateModel?: (id: string, model: string) => void;
     onUpdateTool?: (id: string, tool: GeneratorTool) => void;
     onUpdateGenerationMode?: (id: string, mode: VideoGenerationMode) => void;
-    onRevertMetadata?: (id: string) => void;
+    /** Settles once the revert is saved; the viewer then reads the full record again. */
+    onRevertMetadata?: (id: string) => void | Promise<void>;
     onSearch?: (term: string) => void;
     onSetCollectionMembership?: (assetId: string, collectionId: string, shouldBelong: boolean) => Promise<boolean>;
     modelOptions?: readonly string[];
@@ -104,6 +106,7 @@ export const VideoViewer: React.FC<VideoViewerProps> = ({
     const [positivePromptState, setPositivePromptState] = React.useState({ videoId: video.id, value: video.metadata.positivePrompt });
     const [negativePromptState, setNegativePromptState] = React.useState({ videoId: video.id, value: video.metadata.negativePrompt });
     const [fullVideo, setFullVideo] = React.useState<VideoAsset | null>(null);
+    const [reverts, setReverts] = React.useState(0);
     const ownerSwitchPending = useInvokeOwnerScopeStore(isOwnerSwitchPending);
     const playbackStatus = playbackState.videoId === video.id ? playbackState.status : video.playbackStatus;
     const playbackUrl = playbackState.videoId === video.id ? playbackState.url : null;
@@ -127,12 +130,32 @@ export const VideoViewer: React.FC<VideoViewerProps> = ({
         }));
     }
 
-    const [handledDrafts, setHandledDrafts] = React.useState({ videoId: video.id, notes: video.notes, metadata: video.metadata });
-    if (handledDrafts.videoId !== video.id || handledDrafts.notes !== video.notes || handledDrafts.metadata !== video.metadata) {
-        setHandledDrafts({ videoId: video.id, notes: video.notes, metadata: video.metadata });
-        setNotesState({ videoId: video.id, value: video.notes ?? '' });
-        setPositivePromptState({ videoId: video.id, value: video.metadata.positivePrompt });
-        setNegativePromptState({ videoId: video.id, value: video.metadata.negativePrompt });
+    const drafts = {
+        videoId: video.id,
+        notes: video.notes,
+        positivePrompt: video.metadata.positivePrompt,
+        negativePrompt: video.metadata.negativePrompt,
+    };
+    const [handledDrafts, setHandledDrafts] = React.useState(drafts);
+    const isOtherVideo = handledDrafts.videoId !== video.id;
+    if (
+        isOtherVideo ||
+        handledDrafts.notes !== drafts.notes ||
+        handledDrafts.positivePrompt !== drafts.positivePrompt ||
+        handledDrafts.negativePrompt !== drafts.negativePrompt
+    ) {
+        setHandledDrafts(drafts);
+        // Text typed since the last saved value stays: a failed save is put back late (#498).
+        const follow = (draft: string, was: string, now: string) => (isOtherVideo || draft === was ? now : draft);
+        setNotesState({ videoId: video.id, value: follow(notes, handledDrafts.notes ?? '', drafts.notes ?? '') });
+        setPositivePromptState({
+            videoId: video.id,
+            value: follow(positivePrompt, handledDrafts.positivePrompt, drafts.positivePrompt),
+        });
+        setNegativePromptState({
+            videoId: video.id,
+            value: follow(negativePrompt, handledDrafts.negativePrompt, drafts.negativePrompt),
+        });
     }
 
     const fullVideoBlocked = !revealed || video.isMissing === true;
@@ -158,7 +181,16 @@ export const VideoViewer: React.FC<VideoViewerProps> = ({
         return () => {
             cancelled = true;
         };
-    }, [fullVideoBlocked, ownerSwitchPending, video.id]);
+    }, [fullVideoBlocked, ownerSwitchPending, video.id, reverts]);
+
+    // The gallery row cannot say that an edit is gone, so the full record from before the revert would keep
+    // showing it (#676). That record stays on screen until the new one arrives.
+    const handleRevertMetadata =
+        onRevertMetadata &&
+        (async () => {
+            await onRevertMetadata(video.id);
+            setReverts((count) => count + 1);
+        });
 
     const metadataVideo = React.useMemo<VideoAsset>(() => {
         if (fullVideo?.id !== video.id) return video;
@@ -218,17 +250,22 @@ export const VideoViewer: React.FC<VideoViewerProps> = ({
         player.currentTime = Math.min(player.duration, Math.max(0, currentTime + seconds));
     }, []);
 
+    const isGated = !revealed && !video.isMissing;
+    const { viewerRef, isOnVisibleButton } = useViewerFocus({ isOpen: true, view: isGated ? 'gate' : 'media', isShortcutBlocked });
+
     const handleViewerKeyDown = React.useCallback(
         (event: KeyboardEvent) => {
             if (event.key === 'Escape') {
                 onClose();
                 return;
             }
-            if (event.target instanceof Element && event.target.closest('button')) return;
+            // A focused button owns its keys, but not a gallery card behind the viewer, which Tab can still reach.
+            if (isOnVisibleButton(event.target)) return;
             if (event.key === ' ') {
+                // Also without a player: Space would click that card and open its image again.
+                event.preventDefault();
                 const player = playerRef.current;
                 if (!player) return;
-                event.preventDefault();
                 if (player.paused) void player.play().catch(() => undefined);
                 else player.pause();
             } else if (event.key === 'ArrowRight' && canNavigateNext) onNext();
@@ -241,7 +278,7 @@ export const VideoViewer: React.FC<VideoViewerProps> = ({
                 seekBy(10);
             }
         },
-        [canNavigateNext, canNavigatePrevious, onClose, onNext, onPrev, seekBy]
+        [canNavigateNext, canNavigatePrevious, isOnVisibleButton, onClose, onNext, onPrev, seekBy]
     );
 
     useViewerKeyboard({
@@ -279,9 +316,16 @@ export const VideoViewer: React.FC<VideoViewerProps> = ({
         if (result.status === 'error') addToast(result.error, 'error');
     };
 
-    if (!revealed && !video.isMissing) {
+    if (isGated) {
         return (
-            <div role="dialog" aria-modal="true" aria-label="Hidden video" className="fixed inset-0 z-[100] flex bg-black text-white">
+            <div
+                ref={viewerRef}
+                role="dialog"
+                aria-modal="true"
+                aria-label="Hidden video"
+                tabIndex={-1}
+                className="fixed inset-0 z-[100] flex bg-black text-white outline-none"
+            >
                 <MaskedViewerGate mediaLabel="video" onReveal={() => setRevealedVideoId(video.id)} onClose={onClose} />
             </div>
         );
@@ -289,10 +333,12 @@ export const VideoViewer: React.FC<VideoViewerProps> = ({
 
     return (
         <div
+            ref={viewerRef}
             role="dialog"
             aria-modal="true"
             aria-label={`Video viewer: ${video.filename}`}
-            className="fixed inset-0 z-[100] flex bg-black text-white"
+            tabIndex={-1}
+            className="fixed inset-0 z-[100] flex bg-black text-white outline-none"
         >
             <main
                 className="relative flex min-w-0 flex-1 items-center justify-center bg-black"
@@ -616,10 +662,10 @@ export const VideoViewer: React.FC<VideoViewerProps> = ({
                                 ))}
                             </section>
                         )}
-                        {onRevertMetadata && hasUserOverrides ? (
+                        {handleRevertMetadata && hasUserOverrides ? (
                             <button
                                 type="button"
-                                onClick={() => onRevertMetadata(video.id)}
+                                onClick={() => void handleRevertMetadata()}
                                 className="w-full rounded-lg border border-gray-200 px-3 py-2 font-bold hover:bg-gray-100 dark:border-white/10 dark:hover:bg-white/10"
                             >
                                 Revert user overrides
